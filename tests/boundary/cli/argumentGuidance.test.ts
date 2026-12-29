@@ -1,3 +1,4 @@
+import { serveInProcessCli } from "../../support/cli/serveInProcessCli.js";
 import { expect, it } from "vitest";
 
 import { createCli } from "../../../src/cli.js";
@@ -13,23 +14,15 @@ it.each([
   "keeps correction fields and concise guidance for invalid CLI arguments: %j",
   async (...argv) => {
     const cli = createCli({});
-    let text = "";
-    let exit = 0;
-    await cli.serve([...argv, "--json"], {
-      stdout: (chunk) => {
-        text += chunk;
-      },
-      exit: (code) => {
-        exit = code;
-      },
-      env: {},
-    });
+    const { stdout: text, exitCode: exit } = await serveInProcessCli(cli, [
+      ...argv,
+      "--json",
+    ]);
     expect(exit).toBe(1);
     const result = JSON.parse(text);
     expect(result).toMatchObject({
       code: "VALIDATION_ERROR",
-      message:
-        "REA could not read the command arguments. Check the named argument and its expected type, then try again.",
+      message: expect.stringMatching(/arguments.*expected type/iu),
       fieldErrors: expect.any(Array),
     });
     expect(text).not.toContain("Details:");

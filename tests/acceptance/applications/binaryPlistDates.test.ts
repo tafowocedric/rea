@@ -1,19 +1,26 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { build, buildBinary, parseBinary } from "plist";
 import { expect } from "vitest";
 
-import { toolContract } from "../../../src/contracts/toolContracts.js";
+import { contractNamed } from "../../../src/cli/contractCliDescription.js";
+import { ARTIFACT_TOOL_CONTRACTS } from "../../../src/contracts/artifactToolContracts.js";
+import { SESSION_TOOL_CONTRACTS } from "../../../src/contracts/sessionToolContracts.js";
 import { interfaceBuilderAnalysisSchema } from "../../../src/domain/apple/interfaceBuilderGraph.js";
 import { keyedArchiveResultSchema } from "../../../src/domain/apple/keyedArchive.js";
-import { thinMach } from "../../../src/domain/binaryTarget.fixture.js";
+import { writeInterfaceBuilderBundle } from "../../fixtures/interfaceBuilderBundle.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
 import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { embedSubmillisecondDateInWideIntegerPayload } from "../../fixtures/binaryPlistScalarAlias.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
+
+const keyedArchiveOutput = contractNamed(
+  ARTIFACT_TOOL_CONTRACTS,
+  "inspect_keyed_archive",
+).outputSchema;
 
 const MUTATION_SOURCE_SECONDS = 0.2;
 const SUBMILLISECOND_SECONDS = 0.1005;
@@ -64,16 +71,9 @@ const dateValues = (value: unknown): unknown[] => {
 
 const makeApp = async (root: string, bytes: Buffer): Promise<string> => {
   const app = join(root, "DateFixture.app");
-  const contents = join(app, "Contents");
-  const resources = join(contents, "Resources");
-  await mkdir(resources, { recursive: true });
-  await mkdir(join(contents, "MacOS"));
-  await writeFile(
-    join(contents, "MacOS", "Fixture"),
-    thinMach(0xfeedfacf, 0x0100000c),
-  );
-  await writeFile(
-    join(contents, "Info.plist"),
+  const resources = await writeInterfaceBuilderBundle(
+    app,
+    "Fixture",
     build({ CFBundleExecutable: "Fixture" }),
   );
   await writeFile(join(resources, "Main.nib"), bytes);
@@ -116,8 +116,10 @@ cliTest(
         { $plist_type: "date", iso8601: null },
       ]),
     );
-    expect(archiveResult.limitations).toContain(
-      '1 date value(s) are reported as { "$plist_type": "date", "iso8601": null } because the decoder could not represent their timestamps.',
+    expect(archiveResult.limitations).toContainEqual(
+      expect.stringMatching(
+        /\b1 date value.*iso8601.*null.*decoder could not represent.*timestamps/iu,
+      ),
     );
 
     const malformedOutput = await cli.run({
@@ -157,8 +159,10 @@ cliTest(
         reason: "one_or_more_archives_invalid",
       }),
     );
-    expect(ibResult.limitations).toContain(
-      'Contents/Resources/Main.nib: 1 date value(s) are reported as { "$plist_type": "date", "iso8601": null } because the decoder could not represent their timestamps.',
+    expect(ibResult.limitations).toContainEqual(
+      expect.stringMatching(
+        /Contents\/Resources\/Main\.nib.*\b1 date value.*iso8601.*null.*decoder could not represent.*timestamps/iu,
+      ),
     );
     expect(ibResult.limitations).toContainEqual(
       expect.stringContaining(
@@ -177,9 +181,9 @@ cliTest(
     );
     const archiveMcp = await call("inspect_keyed_archive", {});
     expect(archiveMcp.isError, JSON.stringify(archiveMcp)).not.toBe(true);
-    const validatedArchive = toolContract(
-      "inspect_keyed_archive",
-    ).outputSchema.parse(archiveMcp.structuredContent);
+    const validatedArchive = keyedArchiveOutput.parse(
+      archiveMcp.structuredContent,
+    );
     expect(
       keyedArchiveResultSchema.parse(
         parseEvidence(validatedArchive).normalized_result,
@@ -190,12 +194,14 @@ cliTest(
       path: malformedApp,
     });
     expect(openedBundle.isError, JSON.stringify(openedBundle)).not.toBe(true);
-    toolContract("open_bundle_resources").outputSchema.parse(
-      openedBundle.structuredContent,
-    );
+    contractNamed(
+      SESSION_TOOL_CONTRACTS,
+      "open_bundle_resources",
+    ).outputSchema.parse(openedBundle.structuredContent);
     const ibMcp = await call("decode_interface_builder", {});
     expect(ibMcp.isError, JSON.stringify(ibMcp)).not.toBe(true);
-    const validatedIb = toolContract(
+    const validatedIb = contractNamed(
+      ARTIFACT_TOOL_CONTRACTS,
       "decode_interface_builder",
     ).outputSchema.parse(ibMcp.structuredContent);
     expect(
@@ -221,7 +227,6 @@ cliTest(
       ibResult.documents[0]?.archive_sha256,
     );
   },
-  60_000,
 );
 
 cliTest(
@@ -265,14 +270,11 @@ cliTest(
     );
     const response = await call("inspect_keyed_archive", {});
     expect(response.isError, JSON.stringify(response)).not.toBe(true);
-    const validated = toolContract("inspect_keyed_archive").outputSchema.parse(
-      response.structuredContent,
-    );
+    const validated = keyedArchiveOutput.parse(response.structuredContent);
     const mcpResult = keyedArchiveResultSchema.parse(
       parseEvidence(validated).normalized_result,
     );
     expect(mcpResult).toEqual(cliResult);
     expect(Buffer.compare(await readFile(archivePath), bytes)).toBe(0);
   },
-  60_000,
 );

@@ -1,13 +1,13 @@
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { expect, it, onTestFinished } from "vitest";
+import { providerlessMcp } from "../../support/mcp/providerlessMcp.js";
+import { availableFixtureProvider } from "../../fixtures/analysisExecution.js";
+import type { RequestAnalysisPort } from "../../../src/ports/AnalysisProvider.js";
+import type { PcapRequest } from "../../../src/domain/pcap/pcapAnalysis.js";
+import { expect, it } from "vitest";
 
-import type { PcapAnalysisPort } from "../../../src/application/pcap/PcapAnalysisPort.js";
-import { createAnalysisExecution } from "../../../src/application/AnalysisProvider.js";
+import { createAnalysisExecution } from "../../../src/ports/AnalysisProvider.js";
 import { assertAdvertisedMcpContracts } from "./mcpContractHarness.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
 import { ok } from "../../../src/domain/result.js";
-import { createServer } from "../../../src/server/createServer.js";
-import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { parseMcpEvidenceBundle } from "../../fixtures/mcpEvidenceBundle.js";
 
 const identity = { id: "pcap", name: "Packet capture analysis", version: null };
@@ -28,10 +28,8 @@ const clientIdentity = {
 };
 
 it("advertises exact valid pcap schemas and records inline evidence through MCP", async () => {
-  const provider: PcapAnalysisPort = {
-    async inspectAvailability() {
-      return { status: "available", code: null, reason: null, diagnostics: {} };
-    },
+  const provider: RequestAnalysisPort<PcapRequest> = {
+    inspectAvailability: async () => availableFixtureProvider(),
     async close() {},
     async execute(request) {
       if (request.operation === "inspect_pcap_client")
@@ -62,6 +60,7 @@ it("advertises exact valid pcap schemas and records inline evidence through MCP"
             dns_queries: [
               {
                 query: "example.com",
+                query_labels_hex: ["6578616d706c65", "636f6d"],
                 response_addresses: ["93.184.216.34"],
                 response_address_count: 1,
               },
@@ -87,20 +86,7 @@ it("advertises exact valid pcap schemas and records inline evidence through MCP"
       );
     },
   };
-  const session = createTestBinarySession(() => {
-    throw new Error("deep provider must not start");
-  });
-  const server = createServer(
-    { kind: "session", session },
-    { pcapAnalysis: provider },
-  );
-  onTestFinished(() => server.close());
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: "pcap-boundary", version: "0.0.0" });
-  onTestFinished(() => client.close());
-  await client.connect(clientTransport);
+  const { client } = await providerlessMcp({ pcapAnalysis: provider });
 
   const { tools } = await client.listTools();
   assertAdvertisedMcpContracts(

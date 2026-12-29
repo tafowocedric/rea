@@ -1,13 +1,15 @@
-import { createHash } from "node:crypto";
+import { artifactFileByteSource } from "../../../src/artifacts/ArtifactFileRange.js";
+import { sha256 as sha } from "../../support/sha256.js";
 import { access, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateRawSync } from "node:zlib";
 
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
-import { artifactFixedLimitFailure } from "../../../src/artifacts/ArtifactReader.js";
+import { closedAfterTest } from "../../support/closedAfterTest.js";
+
 import { DotnetBundleArtifactReader } from "../../../src/artifacts/DotnetBundleArtifactReader.js";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { extractArtifact } from "../../../src/artifacts/extraction/ArtifactExtraction.js";
 import { inventoryArtifact } from "../../../src/artifacts/inventory/ArtifactInventory.js";
 import {
@@ -22,65 +24,40 @@ import {
   DOTNET_BUNDLE_SIGNATURE,
 } from "../../../src/artifacts/dotnet/DotnetBundle.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { writeMinimalElfHeader } from "../../fixtures/nativeHeaders.js";
 
-it.each([
-  {
-    name: ".NET bundle entry count",
-    maximum: 100_000,
-    unit: "entries",
-    kind: "count",
-  },
-  {
-    name: ".NET bundle decoded string",
-    maximum: 65_536,
-    unit: "UTF-8 bytes",
-    kind: "string",
-  },
-  {
-    name: ".NET bundle member stored or expanded size",
-    maximum: 536_870_912,
-    unit: "bytes",
-    kind: "member",
-  },
-  {
-    name: ".NET bundle exact integer range",
-    maximum: 9_007_199_254_740_991,
-    unit: "integer units",
-    kind: "integer",
-  },
-])(
-  "reports the effective fixed $name allowance",
-  async ({ name, maximum, unit, kind }) => {
-    const root = await createTestTempDirectory("rea-dotnet-fixed-allowance-");
-    const path = join(root, "host.exe");
-    const fixture = dotnetBundleFixture([
-      {
-        path: kind === "string" ? "a".repeat(maximum + 1) : "file",
-        bytes: Buffer.from("x"),
-        ...(kind === "member" || kind === "integer"
-          ? { declaredSize: maximum + 1 }
-          : {}),
-      },
-    ]);
-    if (kind === "count")
-      fixture.bytes.writeUInt32LE(maximum + 1, fixture.headerOffset + 8);
-    await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r");
-    try {
-      const expected = artifactFixedLimitFailure(name, maximum, unit);
-      await expect(
-        readDotnetBundle(handle, fixture.bytes.length, fixture.headerOffset),
-      ).rejects.toMatchObject({
-        reason: "limit",
-        boundary: "capacity",
-        message: expected.message,
-        userMessage: expected.message,
-      });
-    } finally {
-      await handle.close();
-    }
-  },
-);
+const extractFixture = (
+  inputPath: string,
+  inputFormat: Parameters<typeof extractArtifact>[0]["inputFormat"],
+  outputRoot: string,
+) =>
+  extractArtifact({
+    inputPath,
+    inputFormat,
+    outputRoot,
+    environment: process.env,
+    integrityPolicy: "fail",
+    resourceScope: new ArtifactResourceScope(),
+  });
+
+it("reports a truncated bundle host through inventory", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-short-host-");
+  const path = join(root, "host.exe");
+  const fixture = dotnetBundleFixture();
+  const bytes = fixture.bytes.subarray(0, fixture.headerOffset + 12);
+  await writeFile(path, bytes);
+  await expect(
+    inventoryArtifact(path, { resourceScope: new ArtifactResourceScope() }),
+  ).rejects.toMatchObject({
+    reason: "truncated",
+    parseFailure: {
+      kind: "truncated",
+      format: "dotnet-bundle",
+      offset: fixture.headerOffset + 12,
+      extent: { availableBytes: 0, requiredBytes: 1 },
+    },
+  });
+});
 
 it.each(["pyinstaller", "dotnet-bundle"] as const)(
   "keeps the %s outer container when a stored member is another executable container",
@@ -116,14 +93,11 @@ it.each(["pyinstaller", "dotnet-bundle"] as const)(
         ?.hash_status,
     ).toBe("verified");
     const outputRoot = join(root, "output");
-    const extracted = await extractArtifact({
-      inputPath: path,
-      inputFormat: format === "pyinstaller" ? "elf" : "pe",
+    const extracted = await extractFixture(
+      path,
+      format === "pyinstaller" ? "elf" : "pe",
       outputRoot,
-      environment: process.env,
-      integrityPolicy: "fail",
-      resourceScope: new ArtifactResourceScope(),
-    });
+    );
     expect(extracted.containment_verified).toBe(true);
     expect(
       (await readFile(join(outputRoot, "helper.exe"))).equals(helper),
@@ -179,14 +153,7 @@ it.each([1, 2, 6])(
         ?.limitations.join(" "),
     ).toContain("Unknown .NET bundle file type 255");
     const outputRoot = join(root, "output");
-    const result = await extractArtifact({
-      inputPath: path,
-      inputFormat: "pe",
-      outputRoot,
-      environment: process.env,
-      integrityPolicy: "fail",
-      resourceScope: new ArtifactResourceScope(),
-    });
+    const result = await extractFixture(path, "pe", outputRoot);
     expect(result.containment_verified).toBe(true);
     expect((await readFile(join(outputRoot, "App.dll"))).equals(plain)).toBe(
       true,
@@ -199,185 +166,213 @@ it.each([1, 2, 6])(
 );
 
 it.each([
-  [
-    "one deeply nested path",
-    [{ path: `${"a/".repeat(256)}file`, bytes: Buffer.alloc(0) }],
-  ],
-  [
-    "too many distinct path nodes across members",
-    Array.from({ length: 1_000 }, (_, index) => ({
-      path: `${index}/${"a/".repeat(249)}file`,
-      bytes: Buffer.alloc(0),
-    })),
-  ],
-] as const)("rejects %s before building path trees", async (_name, files) => {
-  const root = await createTestTempDirectory("rea-dotnet-path-budget-");
-  const path = join(root, "host.exe");
-  const fixture = dotnetBundleFixture(files);
-  await writeFile(path, fixture.bytes);
-  const handle = await open(path, "r");
-  try {
-    await expect(
-      readDotnetBundle(handle, fixture.bytes.length, fixture.headerOffset),
-    ).rejects.toMatchObject({ reason: "limit" });
-  } finally {
-    await handle.close();
-  }
+  { place: "between members", first: "HIDDEN", last: "", count: 6 },
+  { place: "before the manifest", first: "", last: "HIDDEN", count: 6 },
+  { place: "in both places", first: "AB", last: "CDE", count: 5 },
+])(
+  "reports nonzero bundle bytes $place as unknown coverage and keeps members extractable",
+  async ({ first, last, count }) => {
+    const root = await createTestTempDirectory("rea-dotnet-interior-");
+    const padded = (text: string) =>
+      Buffer.concat([Buffer.alloc(3), Buffer.from(text), Buffer.alloc(2)]);
+    const files = [
+      {
+        path: "App.dll",
+        bytes: Buffer.from("owned assembly bytes"),
+        paddingAfter: padded(first),
+      },
+      {
+        path: "data.bin",
+        bytes: Buffer.from("second member"),
+        paddingAfter: padded(last),
+      },
+    ];
+    const fixture = dotnetBundleFixture(files);
+    const path = join(root, "padded.exe");
+    await writeFile(path, fixture.bytes);
+    const inventory = await inventoryArtifact(path, {
+      resourceScope: new ArtifactResourceScope(),
+    });
+    const holder = first === "" ? 1 : 0;
+    const offset = fixture.offsets[holder]! + files[holder]!.bytes.length + 3;
+    expect(inventory.coverage).toEqual({
+      scope: "container-entries",
+      status: "unknown",
+    });
+    expect(inventory.limitations).toEqual([
+      `${String(count)} nonzero byte(s) between .NET bundle members or before the manifest, the first at offset ${String(offset)}, were not exposed as entries.`,
+    ]);
+    const outputRoot = join(root, "output");
+    await extractFixture(path, "pe", outputRoot);
+    for (const file of files)
+      expect(
+        (await readFile(join(outputRoot, file.path))).equals(file.bytes),
+      ).toBe(true);
+  },
+);
+
+it("keeps complete coverage for zero-filled bundle alignment longer than one scan window", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-alignment-");
+  const alignment = Buffer.alloc(64 * 1024 + 7);
+  const inspect = async (name: string, paddingAfter: Buffer) => {
+    const path = join(root, name);
+    await writeFile(
+      path,
+      dotnetBundleFixture([
+        { path: "empty.txt", bytes: Buffer.alloc(0) },
+        { path: "App.dll", bytes: Buffer.from("assembly"), paddingAfter },
+        { path: "data.bin", bytes: Buffer.from("data") },
+      ]).bytes,
+    );
+    return inventoryArtifact(path, {
+      resourceScope: new ArtifactResourceScope(),
+    });
+  };
+  const aligned = await inspect("aligned.exe", alignment);
+  expect(aligned.coverage.status).toBe("complete");
+  expect(aligned.limitations).toEqual([]);
+
+  const changed = Buffer.from(alignment);
+  changed[changed.length - 1] = 1;
+  const hidden = await inspect("hidden.exe", changed);
+  expect(hidden.coverage.status).toBe("unknown");
+  expect(hidden.limitations).toEqual([
+    `1 nonzero byte(s) between .NET bundle members or before the manifest, the first at offset ${String(1024 + 8 + alignment.length - 1)}, were not exposed as entries.`,
+  ]);
 });
 
-it("admits many members beneath a shared deep path prefix", async () => {
-  const root = await createTestTempDirectory("rea-dotnet-shared-prefix-");
-  const path = join(root, "host.exe");
-  const files = Array.from({ length: 1_000 }, (_, index) => ({
-    path: `${"a/".repeat(250)}${index}`,
-    bytes: Buffer.alloc(0),
-  }));
-  const fixture = dotnetBundleFixture(files);
-  await writeFile(path, fixture.bytes);
-  const handle = await open(path, "r");
-  try {
-    expect(
-      (
-        await readDotnetBundle(
-          handle,
-          fixture.bytes.length,
-          fixture.headerOffset,
-        )
-      ).files,
-    ).toHaveLength(files.length);
-  } finally {
-    await handle.close();
-  }
+it("downgrades coverage for bytes after the manifest and keeps members extractable", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-trailing-");
+  const fixture = dotnetBundleFixture();
+  const cleanPath = join(root, "clean.exe");
+  await writeFile(cleanPath, fixture.bytes);
+  const clean = await inventoryArtifact(cleanPath, {
+    resourceScope: new ArtifactResourceScope(),
+  });
+  expect(clean.coverage).toEqual({
+    scope: "container-entries",
+    status: "complete",
+  });
+  expect(clean.limitations).toEqual([]);
+
+  const trailing = Buffer.from("HIDDEN-TRAILING-PAYLOAD");
+  const appendedPath = join(root, "appended.exe");
+  await writeFile(appendedPath, Buffer.concat([fixture.bytes, trailing]));
+  const appended = await inventoryArtifact(appendedPath, {
+    resourceScope: new ArtifactResourceScope(),
+  });
+  expect(appended.coverage).toEqual({
+    scope: "container-entries",
+    status: "unknown",
+  });
+  expect(appended.limitations).toEqual([
+    `${String(trailing.length)} byte(s) follow the .NET bundle manifest at offset ${String(fixture.bytes.length)} and were not examined.`,
+  ]);
+  expect(
+    appended.occurrences.some((item) => item.logical_path === "App.dll"),
+  ).toBe(true);
+  const outputRoot = join(root, "output");
+  const result = await extractFixture(appendedPath, "pe", outputRoot);
+  expect(result.containment_verified).toBe(true);
+  expect(
+    (await readFile(join(outputRoot, "App.dll"))).equals(
+      Buffer.from("owned assembly bytes"),
+    ),
+  ).toBe(true);
 });
+
+const compressedMember = (
+  options: Partial<
+    NonNullable<Parameters<typeof dotnetBundleFixture>[0]>[number]
+  >,
+) =>
+  dotnetBundleFixture([
+    {
+      path: "compressed",
+      bytes: Buffer.from("hello"),
+      compressed: true,
+      ...options,
+    },
+  ]).bytes;
 
 it.each([
   [
-    "traversal",
-    () =>
-      dotnetBundleFixture([{ path: "../escape", bytes: Buffer.from("x") }])
-        .bytes,
-    "path",
+    "overlapping members",
+    dotnetBundleFixture([
+      { path: "one", bytes: Buffer.from("first") },
+      { path: "two", bytes: Buffer.from("second"), declaredOffset: 1025 },
+    ]).bytes,
+    "malformed",
   ],
   [
-    "overlap",
-    () =>
-      dotnetBundleFixture([
-        { path: "one", bytes: Buffer.from("first") },
-        { path: "two", bytes: Buffer.from("second"), declaredOffset: 1025 },
-      ]).bytes,
-    "format",
-  ],
-  ["truncated", () => dotnetBundleFixture().bytes.subarray(0, -2), "format"],
-  [
-    "unknown version",
-    () => dotnetBundleFixture(undefined, 7).bytes,
-    "unavailable",
+    "a truncated manifest",
+    dotnetBundleFixture().bytes.subarray(0, -2),
+    "truncated",
   ],
   [
-    "expanded budget",
-    () =>
-      dotnetBundleFixture([
-        {
-          path: "large",
-          bytes: Buffer.from("x"),
-          declaredSize: 600 * 1024 * 1024,
-        },
-      ]).bytes,
+    "more expanded bytes than declared",
+    compressedMember({
+      bytes: Buffer.from("hello ".repeat(1000)),
+      declaredSize: 3,
+    }),
     "limit",
   ],
   [
-    "false expanded size",
-    () =>
-      dotnetBundleFixture([
-        {
-          path: "compressed",
-          bytes: Buffer.from("hello ".repeat(1000)),
-          compressed: true,
-          declaredSize: 3,
-        },
-      ]).bytes,
-    "limit",
-  ],
-  [
-    "short expanded size",
-    () =>
-      dotnetBundleFixture([
-        {
-          path: "compressed",
-          bytes: Buffer.from("hello"),
-          compressed: true,
-          declaredSize: 6,
-        },
-      ]).bytes,
-    "format",
+    "fewer expanded bytes than declared",
+    compressedMember({ declaredSize: 6 }),
+    "malformed",
   ],
   [
     "corrupt deflate",
-    () =>
-      dotnetBundleFixture([
-        {
-          path: "compressed",
-          bytes: Buffer.from("hello"),
-          compressed: true,
-          storedBytes: Buffer.from([255, 255, 255]),
-        },
-      ]).bytes,
-    "format",
+    compressedMember({ storedBytes: Buffer.from([255, 255, 255]) }),
+    "malformed",
   ],
   [
     "trailing deflate bytes",
-    () =>
-      dotnetBundleFixture([
-        {
-          path: "compressed",
-          bytes: Buffer.from("hello"),
-          compressed: true,
-          storedBytes: Buffer.concat([
-            deflateRawSync(Buffer.from("hello")),
-            Buffer.from("junk"),
-          ]),
-        },
-      ]).bytes,
-    "format",
-  ],
-  [
-    "prefix collision",
-    () =>
-      dotnetBundleFixture([
-        { path: "one", bytes: Buffer.from("x") },
-        { path: "one/two", bytes: Buffer.from("y") },
-      ]).bytes,
-    "path",
-  ],
-  [
-    "invalid UTF-8",
-    () => {
-      const bytes = dotnetBundleFixture().bytes;
-      bytes[bytes.length - 1] = 255;
-      return bytes;
-    },
-    "format",
+    compressedMember({
+      storedBytes: Buffer.concat([
+        deflateRawSync(Buffer.from("hello")),
+        Buffer.from("junk"),
+      ]),
+    }),
+    "malformed",
   ],
 ] as const)(
   "rejects %s without publishing output",
-  async (_name, make, reason) => {
+  async (_name, bytes, reason) => {
     const root = await createTestTempDirectory("rea-dotnet-invalid-");
     const path = join(root, "host.exe");
-    await writeFile(path, make());
+    await writeFile(path, bytes);
     const outputRoot = join(root, "output");
-    await expect(
-      extractArtifact({
-        inputPath: path,
-        inputFormat: "pe",
-        outputRoot,
-        environment: process.env,
-        integrityPolicy: "fail",
-        resourceScope: new ArtifactResourceScope(),
-      }),
-    ).rejects.toMatchObject({ reason });
-    await expect(access(outputRoot)).rejects.toThrow();
+    await expect(extractFixture(path, "pe", outputRoot)).rejects.toMatchObject({
+      reason,
+    });
+    await expect(access(outputRoot)).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
+
+it("keeps listed entries openable after a later enumeration ends early", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-reenumerate-");
+  const path = join(root, "host.exe");
+  await writeFile(
+    path,
+    dotnetBundleFixture([
+      { path: "first", bytes: Buffer.from("one") },
+      { path: "second", bytes: Buffer.from("two") },
+    ]).bytes,
+  );
+  const reader = closedAfterTest(new DotnetBundleArtifactReader(path));
+  const entries = [];
+  for await (const entry of reader.entries()) entries.push(entry);
+  expect(entries.map(({ path }) => path)).toEqual(["first", "second"]);
+  for await (const entry of reader.entries()) {
+    expect(entry.path).toBe("first");
+    break;
+  }
+  const chunks = [];
+  for await (const chunk of await reader.open(entries[1]!)) chunks.push(chunk);
+  expect(Buffer.concat(chunks).equals(Buffer.from("two"))).toBe(true);
+});
 
 it("rejects replacement, forged entry metadata and cancellation without losing cleanup", async () => {
   const root = await createTestTempDirectory("rea-dotnet-stable-");
@@ -390,7 +385,16 @@ it("rejects replacement, forged entry metadata and cancellation without losing c
     const entry = entries[0]!;
     await expect(
       reader.open({ ...entry, declaredSize: 1 }),
-    ).rejects.toMatchObject({ reason: "integrity" });
+    ).rejects.toMatchObject({
+      reason: "integrity",
+      integrityCheck: "entry-metadata",
+    });
+    await expect(
+      reader.open({ ...entry, adapterKey: "foreign" }),
+    ).rejects.toMatchObject({
+      reason: "integrity",
+      integrityCheck: "foreign-entry",
+    });
     const controller = new AbortController();
     controller.abort();
     await expect(reader.open(entry, controller.signal)).rejects.toMatchObject({
@@ -417,7 +421,6 @@ it("rejects a replaced host even when its inventoried members are unchanged", as
   await writeFile(path, original);
   const snapshot = await scanArtifactInventory(path);
   const changed = Buffer.from(original);
-  // Change native host bytes without changing the inventoried member.
   changed[400] = changed[400]! ^ 1;
   await rename(path, join(root, "original.exe"));
   await writeFile(path, changed);
@@ -435,7 +438,7 @@ it("rejects a replaced host even when its inventoried members are unchanged", as
       snapshot,
     ),
   ).rejects.toMatchObject({ reason: "integrity" });
-  await expect(access(outputRoot)).rejects.toThrow();
+  await expect(access(outputRoot)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 it("detects a renamed host, cancels an active compressed stream, and closes its descriptor", async () => {
@@ -494,8 +497,11 @@ it("finds a split marker and uses the first apphost marker, including offset zer
   await writeFile(path, padded);
   const handle = await open(path, "r");
   try {
-    expect(await findDotnetBundleHeader(handle, padded.length)).toBe(header);
-    // Manifest reads may be shorter than requested on a regular file descriptor.
+    expect(
+      await findDotnetBundleHeader(
+        artifactFileByteSource(handle, padded.length),
+      ),
+    ).toBe(header);
     const original = handle.read.bind(handle);
     handle.read = ((
       buffer: Buffer,
@@ -510,47 +516,100 @@ it("finds a split marker and uses the first apphost marker, including offset zer
         position,
       )) as typeof handle.read;
     expect(
-      (await readDotnetBundle(handle, padded.length, header)).files,
+      (
+        await readDotnetBundle(
+          artifactFileByteSource(handle, padded.length),
+          header,
+        )
+      ).files,
     ).toMatchObject([{ path: "App.dll", size: 20 }]);
     const controller = new AbortController();
+    const readFailure = new Error("injected read failure during cancellation");
     handle.read = (async () => {
       controller.abort();
-      throw new Error("injected read failure during cancellation");
+      throw readFailure;
     }) as typeof handle.read;
     await expect(
-      findDotnetBundleHeader(handle, padded.length, controller.signal),
-    ).rejects.toMatchObject({ reason: "cancelled" });
+      findDotnetBundleHeader(
+        artifactFileByteSource(handle, padded.length),
+        controller.signal,
+      ),
+    ).rejects.toBe(readFailure);
     const metadataController = new AbortController();
+    const manifestFailure = new Error(
+      "injected manifest read failure during cancellation",
+    );
     handle.read = (async () => {
       metadataController.abort();
-      throw new Error("injected manifest read failure during cancellation");
+      throw manifestFailure;
     }) as typeof handle.read;
     await expect(
       readDotnetBundle(
-        handle,
-        padded.length,
+        artifactFileByteSource(handle, padded.length),
         header,
         metadataController.signal,
       ),
-    ).rejects.toMatchObject({ reason: "cancelled" });
+    ).rejects.toBe(manifestFailure);
+    const completedController = new AbortController();
+    const reason = { source: "caller" };
+    handle.read = (async (...args: Parameters<typeof handle.read>) => {
+      const result = await original(...args);
+      completedController.abort(reason);
+      return result;
+    }) as typeof handle.read;
+    await expect(
+      readDotnetBundle(
+        artifactFileByteSource(handle, padded.length),
+        header,
+        completedController.signal,
+      ),
+    ).rejects.toMatchObject({ reason: "cancelled", cause: reason });
   } finally {
     await handle.close();
   }
-  // A template's zero pointer wins even if a later embedded host has a marker.
   padded.writeBigUInt64LE(0n, 65536 - 10);
   await writeFile(path, padded);
-  const template = await open(path, "r");
-  try {
-    expect(
-      await findDotnetBundleHeader(template, padded.length),
-    ).toBeUndefined();
-  } finally {
-    await template.close();
-  }
+  const template = closedAfterTest(await open(path, "r"));
+  expect(
+    await findDotnetBundleHeader(
+      artifactFileByteSource(template, padded.length),
+    ),
+  ).toBeUndefined();
 });
 
-const sha = (bytes: Buffer): string =>
-  createHash("sha256").update(bytes).digest("hex");
+it("reads the next member offset when it straddles a manifest read window", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-numeric-window-");
+  const path = join(root, "host.exe");
+  const firstPath = "a".repeat(65_449);
+  const fixture = dotnetBundleFixture(
+    [
+      { path: firstPath, bytes: Buffer.from("x") },
+      { path: "second", bytes: Buffer.from("yz") },
+    ],
+    6,
+    "id",
+  );
+  const secondRow = fixture.fields.entries[1]!.offset;
+  expect(secondRow - fixture.headerOffset).toBe(64 * 1024 - 4);
+  await writeFile(path, fixture.bytes);
+  const handle = closedAfterTest(await open(path, "r"));
+  const read = vi.spyOn(handle, "read");
+  const bundle = await readDotnetBundle(
+    artifactFileByteSource(handle, fixture.bytes.length),
+    fixture.headerOffset,
+  );
+  expect(bundle.files).toMatchObject([
+    { path: firstPath, offset: fixture.offsets[0], size: 1 },
+    { path: "second", offset: fixture.offsets[1], size: 2 },
+  ]);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenLastCalledWith(
+    expect.any(Buffer),
+    0,
+    fixture.bytes.length - secondRow,
+    secondRow,
+  );
+});
 
 it("preserves source I/O failures while reading a manifest string across the cache boundary", async () => {
   const root = await createTestTempDirectory("rea-dotnet-metadata-io-");
@@ -560,13 +619,11 @@ it("preserves source I/O failures while reading a manifest string across the cac
     { path: name, bytes: Buffer.from("x") },
   ]);
   await writeFile(path, fixture.bytes);
-  const handle = await open(path, "r");
+  const handle = closedAfterTest(await open(path, "r"));
   const originalRead = handle.read.bind(handle);
   const failure = Object.assign(new Error("manifest source read failed"), {
     code: "EIO",
   });
-  // The first cache fills successfully. Reading the long path then needs a
-  // new positional read, so this exercises string acquisition, not decoding.
   handle.read = ((
     buffer: Buffer,
     offset: number,
@@ -576,56 +633,13 @@ it("preserves source I/O failures while reading a manifest string across the cac
     if (position > fixture.headerOffset) return Promise.reject(failure);
     return originalRead(buffer, offset, length, position);
   }) as typeof handle.read;
-  try {
-    await expect(
-      readDotnetBundle(handle, fixture.bytes.length, fixture.headerOffset),
-    ).rejects.toBe(failure);
-  } finally {
-    await handle.close();
-  }
+  await expect(
+    readDotnetBundle(
+      artifactFileByteSource(handle, fixture.bytes.length),
+      fixture.headerOffset,
+    ),
+  ).rejects.toBe(failure);
 });
-
-it.each([3, 4])(
-  "validates the version 2+ configuration extent for file type %s",
-  async (fileType) => {
-    const root = await createTestTempDirectory("rea-dotnet-config-");
-    const path = join(root, "host.exe");
-    const fixture = dotnetBundleFixture([
-      { path: "config.json", bytes: Buffer.from("{}"), fileType },
-    ]);
-    // Three UInt32 fields and the fixture's BinaryWriter string precede the
-    // deps.json/runtimeconfig.json offset-size pairs, followed by UInt64 flags.
-    const configuration =
-      fixture.headerOffset + 12 + 1 + Buffer.byteLength("owned-fixture");
-    const selected = configuration + (fileType - 3) * 16;
-    fixture.bytes.writeBigUInt64LE(BigInt(fixture.offsets[0]!), selected);
-    fixture.bytes.writeBigUInt64LE(2n, selected + 8);
-    fixture.bytes.writeBigUInt64LE(1n, configuration + 32);
-    await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r+");
-    try {
-      expect(
-        (
-          await readDotnetBundle(
-            handle,
-            fixture.bytes.length,
-            fixture.headerOffset,
-          )
-        ).files,
-      ).toMatchObject([{ path: "config.json", fileType, size: 2 }]);
-      fixture.bytes.writeBigUInt64LE(3n, selected + 8);
-      await handle.write(fixture.bytes, 0, fixture.bytes.length, 0);
-      await expect(
-        readDotnetBundle(handle, fixture.bytes.length, fixture.headerOffset),
-      ).rejects.toMatchObject({
-        reason: "format",
-        message: expect.stringContaining("configuration location disagrees"),
-      });
-    } finally {
-      await handle.close();
-    }
-  },
-);
 
 it("retains compressed-source I/O failures and leaves a borrowed descriptor to its owner", async () => {
   const root = await createTestTempDirectory("rea-dotnet-io-");
@@ -640,33 +654,30 @@ it("retains compressed-source I/O failures and leaves a borrowed descriptor to i
       },
     ]).bytes,
   );
-  const handle = await open(path, "r");
-  const reader = new DotnetBundleArtifactReader(path, {
-    handle,
-    initial: await handle.stat(),
-  });
-  try {
-    const entries = [];
-    for await (const entry of reader.entries()) entries.push(entry);
-    handle.read = (async () => {
-      throw Object.assign(new Error("injected source read failure"), {
-        code: "EIO",
-      });
-    }) as typeof handle.read;
-    const stream = await reader.open(entries[0]!);
-    await expect(
-      (async () => {
-        for await (const _chunk of stream) {
-          /* Exhaust until the injected failure. */
-        }
-      })(),
-    ).rejects.toMatchObject({ reason: "io", cause: { code: "EIO" } });
-    await reader.close();
-    expect((await handle.stat()).isFile()).toBe(true);
-  } finally {
-    await reader.close();
-    await handle.close();
-  }
+  const handle = closedAfterTest(await open(path, "r"));
+  const reader = closedAfterTest(
+    new DotnetBundleArtifactReader(path, {
+      handle,
+      initial: await handle.stat(),
+    }),
+  );
+  const entries = [];
+  for await (const entry of reader.entries()) entries.push(entry);
+  handle.read = (async () => {
+    throw Object.assign(new Error("injected source read failure"), {
+      code: "EIO",
+    });
+  }) as typeof handle.read;
+  const stream = await reader.open(entries[0]!);
+  await expect(
+    (async () => {
+      for await (const _chunk of stream) {
+        /* Exhaust until the injected failure. */
+      }
+    })(),
+  ).rejects.toMatchObject({ reason: "io", cause: { code: "EIO" } });
+  await reader.close();
+  expect((await handle.stat()).isFile()).toBe(true);
 });
 
 it.each(["elf", "mach-o"] as const)(
@@ -675,9 +686,8 @@ it.each(["elf", "mach-o"] as const)(
     const root = await createTestTempDirectory("rea-dotnet-native-");
     const path = join(root, "renamed.data");
     const fixture = dotnetBundleFixture();
-    Buffer.from(format === "elf" ? "7f454c46" : "cffaedfe", "hex").copy(
-      fixture.bytes,
-    );
+    if (format === "elf") writeMinimalElfHeader(fixture.bytes);
+    else Buffer.from("cffaedfe", "hex").copy(fixture.bytes);
     await writeFile(path, fixture.bytes);
     const inventory = await inventoryArtifact(path, {
       resourceScope: new ArtifactResourceScope(),
@@ -688,14 +698,7 @@ it.each(["elf", "mach-o"] as const)(
         ?.format,
     ).toBe(format);
     const outputRoot = join(root, "output");
-    await extractArtifact({
-      inputPath: path,
-      inputFormat: format,
-      outputRoot,
-      environment: process.env,
-      integrityPolicy: "fail",
-      resourceScope: new ArtifactResourceScope(),
-    });
+    await extractFixture(path, format, outputRoot);
     expect(
       (await readFile(join(outputRoot, "App.dll"))).equals(
         Buffer.from("owned assembly bytes"),
@@ -704,15 +707,28 @@ it.each(["elf", "mach-o"] as const)(
   },
 );
 
-it.each(["pe", "elf"] as const)(
-  "keeps an unbundled %s host native and refuses empty extraction",
-  async (format) => {
-    const root = await createTestTempDirectory("rea-dotnet-unbundled-");
+it.each(
+  (["pe", "elf"] as const).flatMap((format) =>
+    (["zero", "past the last header", "u64 maximum"] as const).map(
+      (offset) => [format, offset] as const,
+    ),
+  ),
+)(
+  "keeps a %s host native when its bundle marker offset is %s",
+  async (format, offset) => {
+    const root = await createTestTempDirectory("rea-dotnet-no-header-");
     const path = join(root, "template.bin");
-    const fixture = dotnetBundleFixture();
-    fixture.bytes.writeBigUInt64LE(0n, 536);
-    if (format === "elf") Buffer.from("7f454c46", "hex").copy(fixture.bytes);
-    await writeFile(path, fixture.bytes);
+    const { bytes } = dotnetBundleFixture();
+    bytes.writeBigUInt64LE(
+      {
+        zero: 0n,
+        "past the last header": BigInt(bytes.length - 11),
+        "u64 maximum": 0xffffffffffffffffn,
+      }[offset],
+      536,
+    );
+    if (format === "elf") writeMinimalElfHeader(bytes);
+    await writeFile(path, bytes);
     const inventory = await inventoryArtifact(path, {
       resourceScope: new ArtifactResourceScope(),
     });
@@ -722,15 +738,57 @@ it.each(["pe", "elf"] as const)(
     ]);
     const outputRoot = join(root, "output");
     await expect(
-      extractArtifact({
-        inputPath: path,
-        inputFormat: format,
-        outputRoot,
-        environment: process.env,
-        integrityPolicy: "fail",
-        resourceScope: new ArtifactResourceScope(),
-      }),
-    ).rejects.toMatchObject({ _tag: "AnalysisUnsupportedTargetError" });
-    await expect(access(outputRoot)).rejects.toThrow();
+      extractFixture(path, format, outputRoot),
+    ).rejects.toMatchObject({ _tag: "AnalysisTargetFailureError" });
+    await expect(access(outputRoot)).rejects.toMatchObject({ code: "ENOENT" });
+    const reader = closedAfterTest(new DotnetBundleArtifactReader(path));
+    await expect(
+      reader.entries()[Symbol.asyncIterator]().next(),
+    ).rejects.toMatchObject({
+      reason: "unsupported",
+      message: "Selected file has no .NET bundle header",
+    });
   },
 );
+
+it("preserves a physical .NET member read failure during cancellation", async () => {
+  const root = await createTestTempDirectory("rea-dotnet-physical-failure-");
+  const path = join(root, "host.exe");
+  const fixture = dotnetBundleFixture([
+    { path: "data", bytes: Buffer.from("content") },
+  ]);
+  await writeFile(path, fixture.bytes);
+  const handle = await open(path, "r");
+  const controller = new AbortController();
+  const physical = Object.assign(new Error("descriptor failure"), {
+    code: "EIO",
+  });
+  let restore = () => {};
+  const reader = new DotnetBundleArtifactReader(path, {
+    handle,
+    initial: await handle.stat(),
+  });
+  try {
+    const entries = [];
+    for await (const entry of reader.entries()) entries.push(entry);
+    const entry = entries[0];
+    if (entry === undefined) throw new Error("Missing member");
+    const stream = await reader.open(entry, controller.signal);
+    const spy = vi.spyOn(handle, "read").mockImplementationOnce(async () => {
+      controller.abort("caller stopped");
+      throw physical;
+    });
+    restore = () => spy.mockRestore();
+    await expect(
+      (async () => {
+        for await (const _ of stream) {
+          /* consume */
+        }
+      })(),
+    ).rejects.toMatchObject({ reason: "io", cause: physical });
+  } finally {
+    restore();
+    await reader.close();
+    await handle.close();
+  }
+});

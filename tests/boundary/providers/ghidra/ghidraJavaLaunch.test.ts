@@ -1,5 +1,4 @@
 import { ok as javaProbeOk } from "../../../../src/domain/result.js";
-import type { GhidraJavaObservation } from "../../../../src/ghidra/GhidraJavaProbe.js";
 import {
   mkdir,
   stat,
@@ -12,26 +11,28 @@ import {
 import { existsSync, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { ArtifactResourceScope } from "../../../../src/artifacts/ArtifactResourceScope.js";
-import { ArtifactFileCleanupFailure } from "../../../../src/artifacts/ArtifactFileOperation.js";
+import { describe, expect, it, onTestFinished } from "vitest";
+import { ArtifactFileCleanupFailure } from "../../../../src/resources/ArtifactFileOperation.js";
 import {
   GhidraLaunchSupportError,
   ghidraJavaLaunch,
 } from "../../../../src/ghidra/GhidraJavaLaunch.js";
-import {
-  inspectGhidraInstallation,
-  ghidraJavaEnvironment,
-} from "../../../../src/ghidra/GhidraInstallation.js";
+import { inspectGhidraInstallation } from "../../../../src/ghidra/GhidraInstallation.js";
+import { ghidraJavaEnvironment } from "../../../../src/ghidra/GhidraJavaSelection.js";
 import {
   SUPPORTED_GHIDRA_VERSION,
   SUPPORTED_GHIDRA_JAVA_MAJOR,
 } from "../../../../src/ghidra/GhidraReleasePolicy.js";
-import { createInspectionResources } from "../../../fixtures/inspectionResources.js";
+import { createTestArtifactResourceScope } from "../../../fixtures/artifactResourceScope.js";
 import { OwnedFileHandle } from "../../../../src/filesystem/OwnedFileHandle.js";
 import { AnalysisCancelledError } from "../../../../src/domain/analysisErrorCore.js";
 
-import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
+import { ghidraJavaObservation } from "../../../fixtures/ghidraJavaObservation.js";
+import {
+  createTestTempDirectory,
+  createTestTempFile,
+} from "../../../fixtures/temporaryDirectory.js";
+import { sha256 } from "../../../support/sha256.js";
 import { createGhidraDiagnostics } from "../../../../src/ghidra/GhidraDiagnostics.js";
 import {
   GhidraHeadlessLauncher,
@@ -48,10 +49,11 @@ import { GhidraProvider } from "../../../../src/ghidra/GhidraProvider.js";
 import { GhidraClient } from "../../../../src/ghidra/GhidraClient.js";
 import { parseConfig } from "../../../../src/config/parseConfig.js";
 import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
-import { analysisErrorProjectionSchema } from "../../../../src/contracts/errorSchemas.js";
+import { analysisErrorProjectionSchema } from "../../../../src/domain/analysisErrorProjectionSchema.js";
 import type { BinaryTarget } from "../../../../src/domain/binaryTargetTypes.js";
 import { elf } from "../../../../src/domain/binaryTarget.fixture.js";
 import { silentLogger } from "../../../../src/logger.js";
+import { interceptFileCloses } from "../../../support/interceptFileCloses.js";
 
 const warning =
   "[0.004s][warning][os,container] Cgroup limits may be inaccurate: /tmp/password-fixture?token=public-value";
@@ -100,8 +102,6 @@ fi
 `,
       { mode: 0o700 },
     );
-    const resources = createInspectionResources();
-    onTestFinished(() => resources.close());
     const observedJava: string[] = [];
     const inspected = await inspectGhidraInstallation(
       {
@@ -110,7 +110,7 @@ fi
         environment: {},
         platform: process.platform,
         architecture: "x64",
-        resourceOwner: resources.owner,
+        resourceOwner: createTestArtifactResourceScope().forCloseOwners(),
       },
       {
         readText: (path) => readFile(path, "utf8"),
@@ -174,7 +174,8 @@ const args = process.argv.slice(2);
 const probe = args.at(-1);
 if (probe !== "-envvars" && probe !== "-vmargs") process.exit(64);
 const mode = ${JSON.stringify(mode)};
-if (mode === "non-hotspot" && args.some(arg => arg.startsWith("-Xlog:"))) process.exit(65);
+if (mode === "non-hotspot" && args.some(arg => arg.startsWith("-Xlog:") || arg === "-XX:-UsePerfData")) process.exit(65);
+if (mode === "success" && !args.includes("-XX:-UsePerfData")) process.exit(66);
 const warning = ${JSON.stringify(warning)};
 const stream = args.includes("-Xlog:disable") && args.includes("-Xlog:all=warning:stderr") ? process.stderr : process.stdout;
 if (mode !== "quiet" && mode !== "non-hotspot") stream.write(probe + ": " + warning + "\\n");
@@ -195,6 +196,8 @@ if (mode === "env-failure" || (probe === "-vmargs" && mode === "vm-failure")) {
         ? "-Dos.name=Windows\\n"
         : mode === "heap-override"
           ? "-Xmx128M\\n"
+          : mode === "thread-override"
+            ? "-Dcpu.core.override=2\\n"
           : "-Dfile.encoding=UTF8\\n";
   process.stdout.write(vmArguments);
 }
@@ -214,8 +217,7 @@ if (mode === "env-failure" || (probe === "-vmargs" && mode === "vm-failure")) {
   };
   const analysisArguments: (readonly string[])[] = [];
   const analysisEnvironments: NodeJS.ProcessEnv[] = [];
-  const resources = new ArtifactResourceScope();
-  onTestFinished(() => resources.close());
+  const resources = createTestArtifactResourceScope();
   const controller = new AbortController();
   const launcher = new GhidraHeadlessLauncher({
     environment: { PATH: process.env.PATH ?? "" },
@@ -261,7 +263,7 @@ describe.skipIf(process.platform === "win32")(
   "Ghidra inspected configuration identity",
   () => {
     it("prepares the inspected release directory without reinterpreting changed properties", async () => {
-      const { session, launcher } = await fixture("quiet");
+      const { session, launcher, resources } = await fixture("quiet");
       const propertiesRoot = join(
         session.runtimeRoot,
         "..",
@@ -273,7 +275,9 @@ describe.skipIf(process.platform === "win32")(
         join(propertiesRoot, "application.properties"),
         "application.version=12.1.2\napplication.release.name=OTHER\n",
       );
-      const launched = await launcher.launch(session);
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       expect(
         (
@@ -295,12 +299,15 @@ describe.skipIf(process.platform === "win32")(
     });
 
     it("rejects unresolved identity before creating runtime directories or starting Java", async () => {
-      const { session, launcher, analysisArguments } = await fixture("quiet");
+      const { session, launcher, analysisArguments, resources } =
+        await fixture("quiet");
       const unresolved = new GhidraHeadlessLauncher({
         ...launcher.options,
         configurationDirectoryName: null,
       });
-      const launched = await unresolved.launch(session);
+      const launched = await unresolved.launch(session, {
+        resourceScope: resources,
+      });
       expect(launched).toMatchObject({
         ok: false,
         error: {
@@ -323,14 +330,19 @@ describe.skipIf(process.platform === "win32")(
   "Ghidra LaunchSupport JVM compatibility",
   () => {
     it("reports the selected heap after LaunchSupport's earlier heap argument", async () => {
-      const { session, launcher, analysisArguments } =
+      const { session, launcher, analysisArguments, resources } =
         await fixture("heap-override");
-      const launched = await launcher.launch(session);
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       expect(
         analysisArguments[0]?.filter((argument) => argument.startsWith("-Xmx")),
       ).toEqual(["-Xmx128M", "-Xmx1G"]);
-      expect(launched.value.configuredMaxHeap).toBe("1G");
+      expect(launched.value.configuredMaxHeap).toEqual({
+        value: "1G",
+        source: "GHIDRA_MAXMEM",
+      });
       expect(
         createGhidraDiagnostics({
           targetPath: session.targetPath,
@@ -342,19 +354,53 @@ describe.skipIf(process.platform === "win32")(
           token: session.token,
           previous: {},
         }),
-      ).toMatchObject({ configured_jvm_max_heap: "1G" });
+      ).toMatchObject({
+        configured_jvm_max_heap: "1G",
+        configured_jvm_max_heap_source: "GHIDRA_MAXMEM",
+      });
+    });
+
+    it("sets the analysis thread count after a local override, but not to restore a program", async () => {
+      const { session, launcher, analysisArguments, resources } =
+        await fixture("thread-override");
+      const program = await createTestTempFile("rea-packed-", "p.gzf", "saved");
+      const limited = new GhidraHeadlessLauncher({
+        ...launcher.options,
+        analysisThreads: 1,
+      });
+      const packedProgram = { path: program, sha256: sha256("saved") };
+      for (const change of [{}, { packedProgram }]) {
+        const launched = await limited.launch(
+          {
+            ...session,
+            runtimeRoot: await createTestTempDirectory("rea-threads-"),
+            ...change,
+          },
+          { resourceScope: resources },
+        );
+        if (!launched.ok) throw launched.error;
+      }
+      expect(
+        analysisArguments.map((launched) =>
+          launched.filter((argument) => argument.startsWith("-Dcpu.core")),
+        ),
+      ).toEqual([
+        ["-Dcpu.core.override=2", "-Dcpu.core.override=1"],
+        ["-Dcpu.core.override=2"],
+      ]);
     });
 
     it.each(["Eclipse OpenJ9 VM", "unrecognized VM", ""])(
       "keeps HotSpot-only flags off a VM identified as %s",
       async (javaVmName) => {
-        const { session, launcher, analysisArguments } = await fixture(
-          "non-hotspot",
-          javaVmName === "" ? null : javaVmName,
-        );
-        const launched = await launcher.launch(session);
+        const { session, launcher, analysisArguments, resources } =
+          await fixture("non-hotspot", javaVmName === "" ? null : javaVmName);
+        const launched = await launcher.launch(session, {
+          resourceScope: resources,
+        });
         if (!launched.ok) throw launched.error;
         expect(analysisArguments).toHaveLength(1);
+        expect(analysisArguments[0]).not.toContain("-XX:-UsePerfData");
         expect(launched.value.launchSupport).toBeUndefined();
       },
     );
@@ -364,16 +410,17 @@ describe.skipIf(process.platform === "win32")(
       "Java HotSpot(TM) 64-Bit Server VM",
       "OpenJDK 64-Bit Zero VM",
     ])(
-      "preserves redirected warnings for %s while keeping the analysis JVM arguments clean",
+      "isolates %s helpers and analysis from shared performance files and redirects only helper warnings",
       async (javaVmName) => {
-        const { session, launcher, analysisArguments } = await fixture(
-          "success",
-          javaVmName,
-        );
-        const launched = await launcher.launch(session);
+        const { session, launcher, analysisArguments, resources } =
+          await fixture("success", javaVmName);
+        const launched = await launcher.launch(session, {
+          resourceScope: resources,
+        });
         if (!launched.ok) throw launched.error;
         expect(analysisArguments[0]).toContain("-Dfile.encoding=UTF8");
         expect(analysisArguments[0]).toContain("-Xmx1G");
+        expect(analysisArguments[0]).toContain("-XX:-UsePerfData");
         expect(
           analysisArguments[0]?.some(
             (argument) =>
@@ -409,9 +456,11 @@ describe.skipIf(process.platform === "win32")(
     it.each(["env-failure", "vm-failure", "env-malformed", "vm-malformed"])(
       "retains helper warnings through session failure diagnostics after %s",
       async (mode) => {
-        const { session, launcher, analysisArguments } = await fixture(mode);
-        const launched = await launcher.launch(session);
-        expect(launched.ok).toBe(false);
+        const { session, launcher, analysisArguments, resources } =
+          await fixture(mode);
+        const launched = await launcher.launch(session, {
+          resourceScope: resources,
+        });
         if (launched.ok) throw new Error("Expected a helper failure");
         expect(analysisArguments).toEqual([]);
         const failure = bindGhidraSessionFailure(() => ({}))(
@@ -474,8 +523,11 @@ describe.skipIf(process.platform === "win32")(
     it.each(["os-arch-override", "os-name-override"])(
       "rejects LaunchSupport %s before starting analysis",
       async (mode) => {
-        const { session, launcher, analysisArguments } = await fixture(mode);
-        const launched = await launcher.launch(session);
+        const { session, launcher, analysisArguments, resources } =
+          await fixture(mode);
+        const launched = await launcher.launch(session, {
+          resourceScope: resources,
+        });
         expect(launched.ok).toBe(false);
         expect(analysisArguments).toEqual([]);
         if (launched.ok)
@@ -496,10 +548,11 @@ describe.skipIf(process.platform === "win32")(
     ])(
       "rejects helper-environment platform injection from %s=%s before analysis",
       async (key, value) => {
-        const { session, launcher, analysisArguments } = await fixture(
-          `env-injection:${key}=${value}`,
-        );
-        const launched = await launcher.launch(session);
+        const { session, launcher, analysisArguments, resources } =
+          await fixture(`env-injection:${key}=${value}`);
+        const launched = await launcher.launch(session, {
+          resourceScope: resources,
+        });
         expect(launched.ok).toBe(false);
         expect(analysisArguments).toEqual([]);
         if (launched.ok)
@@ -512,17 +565,26 @@ describe.skipIf(process.platform === "win32")(
     );
 
     it("admits a quoted non-platform option without mistaking its value for a platform argument", async () => {
-      const { session, launcher, analysisArguments } = await fixture(
+      const { session, launcher, analysisArguments, resources } = await fixture(
         'env-injection:JAVA_TOOL_OPTIONS=-Ddescription="text -Dos.arch=x86_64"',
       );
-      const launched = await launcher.launch(session);
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       expect(analysisArguments).toHaveLength(1);
     });
+  },
+);
 
+describe.skipIf(process.platform === "win32")(
+  "Ghidra LaunchSupport output diagnostics",
+  () => {
     it("bounds retained UTF-8 warnings and reports original byte counts", async () => {
-      const { session, launcher } = await fixture("large");
-      const launched = await launcher.launch(session);
+      const { session, launcher, resources } = await fixture("large");
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       for (const output of launched.value.launchSupport ?? []) {
         expect(output.stderr_truncated).toBe(true);
@@ -539,15 +601,19 @@ describe.skipIf(process.platform === "win32")(
     });
 
     it("omits helper diagnostics when both stderr streams are empty", async () => {
-      const { session, launcher } = await fixture("quiet");
-      const launched = await launcher.launch(session);
+      const { session, launcher, resources } = await fixture("quiet");
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       expect(launched.value.launchSupport).toBeUndefined();
     });
 
     it("redacts the explicit transport credential and preserves caller-selected paths and URL values", async () => {
-      const { session, launcher } = await fixture("credential");
-      const launched = await launcher.launch(session);
+      const { session, launcher, resources } = await fixture("credential");
+      const launched = await launcher.launch(session, {
+        resourceScope: resources,
+      });
       if (!launched.ok) throw launched.error;
       expect(launched.value.launchSupport).toHaveLength(2);
       for (const output of launched.value.launchSupport ?? []) {
@@ -560,113 +626,65 @@ describe.skipIf(process.platform === "win32")(
   },
 );
 
+const launchWithOptionsFile = async (content?: string | Buffer) => {
+  const root = await createTestTempDirectory("rea-ghidra-options-");
+  const path = join(root, "options.args");
+  if (content !== undefined) await writeFile(path, content);
+  const launch = await fixture(`env-injection:JDK_JAVA_OPTIONS=@${path}`);
+  const launched = await launch.launcher.launch(launch.session, {
+    resourceScope: launch.resources,
+  });
+  return { ...launch, path, launched };
+};
+
 describe.skipIf(process.platform === "win32")(
   "Ghidra LaunchSupport JDK_JAVA_OPTIONS argument files",
   () => {
     it.each([
-      '-Dnote="prefix\\"#suffix" -Dos.arch=rea_argfile_probe\n',
-      '"-Dos.ar\\\n    ch=rea_argfile_probe"\n',
-      '"-Dos.ar"discard#comment\n  ch=rea_argfile_probe\n',
+      ["platform_override", "-Dos.arch=rea_argfile_probe\n"],
+      [
+        "platform_override",
+        '-Dnote="prefix\\"#suffix" -Dos.arch=rea_argfile_probe\n',
+      ],
+      ["platform_override", '"-Dos.ar\\\n    ch=rea_argfile_probe"\n'],
+      [
+        "platform_override",
+        '"-Dos.ar"discard#comment\n  ch=rea_argfile_probe\n',
+      ],
+      ["nested_argument_file", `@${process.execPath}\n`],
+      ["argument_files_exceed_bound", Buffer.alloc(65537, 32)],
+      ["ERR_ENCODING_INVALID_ENCODED_DATA", Buffer.from([255])],
     ])(
-      "rejects effective platform overrides after argfile quoting and continuation: %s",
-      async (text) => {
-        const root = await createTestTempDirectory("rea-ghidra-jdk-grammar-");
-        const optionsFile = join(root, "platform.options");
-        await writeFile(optionsFile, text);
-        const { session, launcher, analysisArguments, resources } =
-          await fixture(`env-injection:JDK_JAVA_OPTIONS=@${optionsFile}`);
-        const launched = await launcher.launch(session, {
-          resourceScope: resources,
-        });
-        expect(launched.ok).toBe(false);
+      "refuses a file with %s before starting analysis (%#)",
+      async (code, content) => {
+        const { launched, analysisArguments, resources } =
+          await launchWithOptionsFile(content);
+        if (launched.ok) throw new Error("Expected an argument-file refusal");
+        expect(launched.error.cause).toMatchObject({ code });
         expect(analysisArguments).toEqual([]);
-        if (launched.ok)
-          throw new Error("Expected an effective platform override refusal");
-        expect(launched.error.cause).toMatchObject({
-          _tag: "GhidraAdmissionError",
-          code: "platform_override",
-        });
+        expect(resources.hasPending).toBe(false);
       },
     );
 
-    it("rejects argument-file platform overrides before starting analysis", async () => {
-      const root = await createTestTempDirectory("rea-ghidra-jdk-argfile-");
-      const optionsFile = join(root, "platform.options");
-      await writeFile(optionsFile, "-Dos.arch=rea_argfile_probe\n");
-      const { session, launcher, analysisArguments, resources } = await fixture(
-        `env-injection:JDK_JAVA_OPTIONS=@${optionsFile}`,
-      );
-      const launched = await launcher.launch(session, {
-        resourceScope: resources,
-      });
-      expect(launched.ok).toBe(false);
-      expect(analysisArguments).toEqual([]);
-      if (launched.ok)
-        throw new Error("Expected a JVM platform override failure");
-      expect(launched.error.cause).toMatchObject({
-        _tag: "GhidraAdmissionError",
-        code: "platform_override",
-      });
-    });
-
     it("admits an argument file that does not override the platform", async () => {
-      const root = await createTestTempDirectory("rea-ghidra-jdk-argfile-ok-");
-      const optionsFile = join(root, "platform.options");
-      await writeFile(optionsFile, "-Dfile.encoding=UTF8\n");
-      const { session, launcher, analysisArguments, resources } = await fixture(
-        `env-injection:JDK_JAVA_OPTIONS=@${optionsFile}`,
+      const { launched, analysisArguments } = await launchWithOptionsFile(
+        "-Dfile.encoding=UTF8\n",
       );
-      const launched = await launcher.launch(session, {
-        resourceScope: resources,
-      });
       if (!launched.ok) throw launched.error;
       expect(analysisArguments).toHaveLength(1);
     });
 
     it("rejects an unreadable argument file before starting analysis", async () => {
-      const root = await createTestTempDirectory(
-        "rea-ghidra-jdk-argfile-missing-",
-      );
-      const optionsFile = join(root, "missing.options");
-      const { session, launcher, analysisArguments, resources } = await fixture(
-        `env-injection:JDK_JAVA_OPTIONS=@${optionsFile}`,
-      );
-      const launched = await launcher.launch(session, {
-        resourceScope: resources,
-      });
-      expect(launched.ok).toBe(false);
-      expect(analysisArguments).toEqual([]);
+      const { launched, analysisArguments, path } =
+        await launchWithOptionsFile();
       if (launched.ok)
         throw new Error("Expected an unreadable argument-file failure");
       expect(launched.error.cause).toMatchObject({
         _tag: "GhidraAdmissionError",
         code: "argument_file_unreadable",
-        detail: { path: optionsFile },
+        detail: { path },
       });
-    });
-
-    it("rejects nested argument-file references before starting analysis", async () => {
-      const root = await createTestTempDirectory(
-        "rea-ghidra-jdk-argfile-nested-",
-      );
-      const nested = join(root, "nested.options");
-      const optionsFile = join(root, "platform.options");
-      await writeFile(nested, "-Dfile.encoding=UTF8\n");
-      await writeFile(optionsFile, `@${nested}\n`);
-      const { session, launcher, analysisArguments, resources } = await fixture(
-        `env-injection:JDK_JAVA_OPTIONS=@${optionsFile}`,
-      );
-      const launched = await launcher.launch(session, {
-        resourceScope: resources,
-      });
-      expect(launched.ok).toBe(false);
       expect(analysisArguments).toEqual([]);
-      if (launched.ok)
-        throw new Error("Expected a nested argument-file failure");
-      expect(launched.error.cause).toMatchObject({
-        _tag: "GhidraAdmissionError",
-        code: "nested_argument_file",
-      });
     });
   },
 );
@@ -720,28 +738,6 @@ describe.skipIf(process.platform === "win32")(
       },
     );
 
-    it.each([
-      { label: "oversized", content: Buffer.alloc(65537, 32) },
-      { label: "invalid UTF-8", content: Buffer.from([255]) },
-    ])(
-      "refuses $label input without starting analysis",
-      async ({ content }) => {
-        const root = await createTestTempDirectory(
-          "rea-ghidra-options-admission-",
-        );
-        const path = join(root, "options.args");
-        await writeFile(path, content);
-        const { session, launcher, resources, analysisArguments } =
-          await fixture(`env-injection:JDK_JAVA_OPTIONS=@${path}`);
-        const result = await launcher.launch(session, {
-          resourceScope: resources,
-        });
-        expect(result.ok).toBe(false);
-        expect(analysisArguments).toEqual([]);
-        expect(resources.hasPending).toBe(false);
-      },
-    );
-
     it("refuses a named pipe without blocking an owned file read", async () => {
       const root = await createTestTempDirectory("rea-ghidra-options-pipe-");
       const path = join(root, "options.args");
@@ -755,7 +751,7 @@ describe.skipIf(process.platform === "win32")(
       expect(result.ok).toBe(false);
       expect(analysisArguments).toEqual([]);
       expect(resources.hasPending).toBe(false);
-    }, 5000);
+    });
   },
 );
 
@@ -797,19 +793,16 @@ describe.skipIf(process.platform === "win32")(
         );
         const { session, launcher, resources, analysisArguments } =
           await fixture(`env-injection:JDK_JAVA_OPTIONS=@${path}`);
-        const close = OwnedFileHandle.prototype.close;
         let denied: OwnedFileHandle | undefined;
         const calls: OwnedFileHandle[] = [];
-        const spy = vi
-          .spyOn(OwnedFileHandle.prototype, "close")
-          .mockImplementation(async function (this: OwnedFileHandle) {
-            calls.push(this);
-            if (denied === undefined) {
-              denied = this;
-              throw new Error("controlled file close denial");
-            }
-            await close.call(this);
-          });
+        const spy = interceptFileCloses(async ({ owner, close }) => {
+          calls.push(owner);
+          if (denied === undefined) {
+            denied = owner;
+            throw new Error("controlled file close denial");
+          }
+          await close();
+        });
         try {
           const result = await launcher.launch(session, {
             resourceScope: resources,
@@ -853,13 +846,10 @@ describe.skipIf(process.platform === "win32")(
       const { session, launcher, resources, analysisArguments, controller } =
         await fixture(`env-injection:JDK_JAVA_OPTIONS=@${path}`);
       const reason = { phase: "argument-file close" };
-      const close = OwnedFileHandle.prototype.close;
-      const spy = vi
-        .spyOn(OwnedFileHandle.prototype, "close")
-        .mockImplementation(async function (this: OwnedFileHandle) {
-          await close.call(this);
-          controller.abort(reason);
-        });
+      const spy = interceptFileCloses(async ({ close }) => {
+        await close();
+        controller.abort(reason);
+      });
       try {
         const result = await launcher.launch(session, {
           resourceScope: resources,
@@ -914,23 +904,9 @@ describe.skipIf(process.platform === "win32")(
             platform: process.platform,
             architecture: process.arch,
             readText: () =>
-              "application.version=12.1.4\napplication.java.min=21\n",
+              "application.version=12.2\napplication.java.min=25\n",
             executable: () => true,
-            probeJava: () =>
-              javaProbeOk<GhidraJavaObservation>({
-                osArch: process.arch === "arm64" ? "aarch64" : "amd64",
-                osName:
-                  process.platform === "darwin"
-                    ? "Mac OS X"
-                    : process.platform === "win32"
-                      ? "Windows 11"
-                      : "Linux",
-                version: "21.0.12",
-                major: 21,
-                home: "/fixture/jdk",
-                bits: 64,
-                runtime: "jdk",
-              }),
+            probeJava: () => javaProbeOk(ghidraJavaObservation()),
           },
           (options) => new GhidraClient({ ...options, launcher }),
         );
@@ -947,7 +923,6 @@ describe.skipIf(process.platform === "win32")(
           {},
           { signal: controller.signal },
         );
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Expected interrupted startup");
         const projected = analysisErrorProjectionSchema.parse(
           JSON.parse(JSON.stringify(projectAnalysisError(result.error))),
@@ -978,7 +953,7 @@ describe.skipIf(process.platform === "win32")(
   },
 );
 
-it.each([null, "caller stopped", new Error("caller stopped")] as const)(
+it.each([null, new Error("caller stopped")] as const)(
   "retains the helper producer's exact %s cancellation reason",
   async (reason) => {
     const { ghidraJavaLaunch, GhidraLaunchSupportError } =

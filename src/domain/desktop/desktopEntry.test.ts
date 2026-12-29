@@ -9,8 +9,43 @@ import {
   tokenizeDesktopExec,
   unwrapDesktopCommand,
 } from "./desktopEntry.js";
+import { DESKTOP_LAUNCH_CASES } from "./desktopLaunchSyntax.fixture.js";
 
 describe("parseDesktopEntry", () => {
+  it("uses the last main-group declarations, including repeated groups and empty values", () => {
+    const text = `[Desktop Entry]
+Type=Link
+Name=Earlier
+Exec=old-app
+Path=/old
+Icon=old-icon
+Categories=Old;
+Terminal=false
+[Desktop Action New]
+Name=Action
+Exec=action-app
+[Desktop Entry]
+Type=Application
+Name=Current
+Exec=current-app %F
+Path=
+Icon=current-icon
+Categories=A\\;B;Current;
+Terminal=true
+`;
+    expect(parseDesktopEntry(text)).toMatchObject({
+      ok: true,
+      value: {
+        type: "Application",
+        name: "Current",
+        exec: "current-app %F",
+        path: "",
+        icon: "current-icon",
+        categories: ["A;B", "Current"],
+        terminal: true,
+      },
+    });
+  });
   it("reads the main group and ignores localized keys and other groups", () => {
     const parsed = parseDesktopEntry(
       [
@@ -42,6 +77,7 @@ describe("parseDesktopEntry", () => {
         categories: ["Utility", "TextEditor", "GTK"],
         mime_types: ["text/plain"],
         terminal: false,
+        hidden: false,
       },
     });
   });
@@ -59,6 +95,60 @@ describe("parseDesktopEntry", () => {
       ok: false,
       error: "missing_desktop_entry_group",
     });
+  });
+
+  it.each(["\u2028", "\u2029"])(
+    "keeps Unicode separator %j inside string and list values",
+    (separator) => {
+      const parsed = parseDesktopEntry(
+        `[Desktop Entry]\nType=Application\nName=${separator}Notes${separator}\nExec=notes --title "A${separator}B"\nCategories=Utility;A${separator}B;\n`,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        value: {
+          name: `${separator}Notes${separator}`,
+          exec: `notes --title "A${separator}B"`,
+          categories: ["Utility", `A${separator}B`],
+        },
+      });
+    },
+  );
+  it.each(["\u00a0", "\u3000", "\ufeff"])(
+    "refuses a key indented with %j, which GLib keeps inside the key",
+    (padding) => {
+      const parsed = parseDesktopEntry(
+        `[Desktop Entry]\nType=Application\n${padding}Name=Injected\n`,
+      );
+      expect(parsed).toMatchObject({
+        ok: true,
+        value: { name: null, malformed_line: 3 },
+      });
+    },
+  );
+
+  it.each(["\u00a0", "\u3000", "\ufeff"])(
+    "does not read a %j line as a blank or a comment",
+    (padding) => {
+      const blank = parseDesktopEntry(
+        `[Desktop Entry]\nType=Application\nName=Notes\n${padding}\n`,
+      );
+      expect(blank).toMatchObject({ ok: true, value: { malformed_line: 4 } });
+      const comment = parseDesktopEntry(
+        `[Desktop Entry]\nType=Application\nName=Notes\n${padding}# Hidden=true\n`,
+      );
+      expect(comment).toMatchObject({ ok: true, value: { malformed_line: 4 } });
+    },
+  );
+
+  it("keeps accepting keys indented with ASCII spaces and tabs", () => {
+    const parsed = parseDesktopEntry(
+      "[Desktop Entry]\nType=Application\n \tName=Notes\n  Exec=notes\n \t # note\n",
+    );
+    expect(parsed).toMatchObject({
+      ok: true,
+      value: { name: "Notes", exec: "notes" },
+    });
+    expect(parsed.ok && parsed.value).not.toHaveProperty("malformed_line");
   });
 });
 
@@ -98,9 +188,6 @@ describe("formatDesktopExec", () => {
     const program = "/opt/app\\dir\\";
     const quoted = 'say "hi"\\';
     const argv = [program, "--title", quoted, "%U"];
-    // Command quoting doubles each backslash; the value layer doubles them
-    // again, which is the form gio accepts. One fewer level leaves a trailing
-    // backslash that escapes the closing quote.
     const escaped = String.raw`Exec="/opt/app\\\\dir\\\\" --title "say \\"hi\\"\\\\" %U`;
     const text = `[Desktop Entry]\nType=Application\nName=App\n${escaped}\n`;
 
@@ -141,25 +228,107 @@ describe("expandDesktopExec", () => {
         context,
         ["/home/ada/notes.txt"],
       ),
-    ).toEqual([
-      "editor",
-      "--icon",
-      "editor",
-      "--class=Editor",
-      "--from=/e.desktop",
-      "100%",
-      "/home/ada/notes.txt",
-    ]);
+    ).toEqual({
+      ok: true,
+      value: {
+        argv: [
+          "editor",
+          "--icon",
+          "editor",
+          "--class=Editor",
+          "--from=/e.desktop",
+          "100%",
+          "/home/ada/notes.txt",
+        ],
+        fileArgument: { kind: "standalone", index: 1 },
+      },
+    });
   });
 
   it("leaves out %i when the entry has no icon", () => {
     expect(
       expandDesktopExec(["editor", "%i"], { ...context, icon: null }, []),
-    ).toEqual(["editor"]);
+    ).toMatchObject({ ok: true, value: { argv: ["editor"] } });
   });
+
+  it.each(["%f", "%u"])(
+    "keeps caller arguments separate from an embedded %s",
+    (field) => {
+      expect(
+        expandDesktopExec(
+          ["editor", `--file=${field}`, "--title=Notes"],
+          context,
+          ["--read-only"],
+        ),
+      ).toEqual({
+        ok: true,
+        value: {
+          argv: ["editor", "--file=", "--title=Notes", "--read-only"],
+          fileArgument: {
+            kind: "embedded",
+            index: 1,
+            prefix: "--file=",
+            suffix: "",
+          },
+        },
+      });
+    },
+  );
+
+  it("removes deprecated codes and keeps literal percent sequences", () => {
+    expect(
+      expandDesktopExec(
+        ["editor", "%d", "%D", "%n", "%N", "%v", "%m", "%%u", "title=%dnotes"],
+        context,
+        [],
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { argv: ["editor", "%u", "title=notes"] },
+    });
+  });
+
+  it.each(["%q", "%1", "%-", "%"])(
+    "refuses an invalid field code %j",
+    (field) => {
+      expect(
+        expandDesktopExec(["editor", `--name=${field}`], context, []),
+      ).toEqual({ ok: false, error: { code: field } });
+    },
+  );
 });
 
 describe("unwrapDesktopCommand", () => {
+  it.each(DESKTOP_LAUNCH_CASES)(
+    "reads $name from an authored Exec value",
+    ({
+      prefix,
+      program,
+      suffix,
+      decodedProgram,
+      environment,
+      clear,
+      unsets,
+      chdir,
+    }) => {
+      const parsed = parseDesktopEntry(
+        `[Desktop Entry]\nExec=${prefix}${program}${suffix}\n`,
+      );
+      if (!parsed.ok) throw new Error(parsed.error);
+      const tokens = tokenizeDesktopExec(parsed.value.exec ?? "");
+      if (!tokens.ok) throw new Error(tokens.error);
+      const command = unwrapDesktopCommand(tokens.value);
+      expect(command.kind).toBe("direct");
+      expect(command.program).toBe(decodedProgram);
+      expect(tokens.value[command.index]).toBe(decodedProgram);
+      expect(command.argumentIndex).toBe(command.index + 1);
+      expect(command.environment).toEqual(environment);
+      expect(command.clearEnvironment).toBe(clear);
+      expect(command.unsetEnvironment).toEqual(unsets);
+      expect(command.invalidUnset).toBeUndefined();
+      expect(command.chdir).toEqual(chdir);
+    },
+  );
   it("keeps env assignments as the program's environment", () => {
     expect(
       unwrapDesktopCommand([
@@ -173,6 +342,7 @@ describe("unwrapDesktopCommand", () => {
       kind: "direct",
       program: "notes",
       index: 4,
+      argumentIndex: 5,
       environment: {
         BAMF_DESKTOP_FILE_HINT: "/x.desktop",
         PATH: "/opt/notes/bin",
@@ -199,6 +369,8 @@ describe("unwrapDesktopCommand", () => {
     ).toEqual({
       kind: "flatpak",
       program: "/usr/bin/flatpak",
+      index: 0,
+      argumentIndex: 5,
       environment: {},
       application_id: "net.cozic.joplin_desktop",
     });
@@ -209,6 +381,8 @@ describe("unwrapDesktopCommand", () => {
     [["--filesystem", "home", "-d", "--command", "notes", "org.example.Notes"]],
     [["--user", "org.example.Notes//beta", "--new"]],
     [["--", "org.example.Notes/x86_64/stable"]],
+    [["--", "app/org.example.Notes/x86_64/stable", "--new"]],
+    [["--user", "app/org.example.Notes//beta"]],
   ])(
     "reads the flatpak application id after option values: %j",
     (arguments_) => {
@@ -221,9 +395,55 @@ describe("unwrapDesktopCommand", () => {
     },
   );
 
+  it.each([
+    "runtime/org.example.Sdk/x86_64/stable",
+    "app/",
+    "app//x86_64/stable",
+    "app/./x86_64/stable",
+    "app/../x86_64/stable",
+  ])("leaves the Flatpak application id unknown for %s", (ref) => {
+    expect(unwrapDesktopCommand(["flatpak", "run", ref, "arg"])).toMatchObject({
+      kind: "flatpak",
+      application_id: null,
+      argumentIndex: 3,
+    });
+  });
+
   it("leaves the flatpak application id unknown when no operand names one", () => {
     expect(
       unwrapDesktopCommand(["flatpak", "run", "--branch", "stable"]),
     ).toMatchObject({ kind: "flatpak", application_id: null });
   });
 });
+
+it.each([
+  ["1", true],
+  ["0", false],
+  ["\f1\t", true],
+  ["1\r ", true],
+  ["1\u00a0", false],
+  ["1\v", false],
+  ["true\u2028", false],
+  [String.raw`1\s`, false],
+] as const)("reads GLib's terminal flag %j as %s", (flag, terminal) => {
+  expect(
+    parseDesktopEntry(
+      `[Desktop Entry]\nName=Editor\nType=Application\nExec=editor\nTerminal=${flag}\n`,
+    ),
+  ).toMatchObject({ ok: true, value: { terminal } });
+});
+
+it.each(["%F", "%U", "%i"])(
+  "refuses an embedded standalone Exec field %s",
+  (code) => {
+    const context = { name: "Notes", icon: "notes", location: null };
+    expect(
+      expandDesktopExec(["editor", `--selection=${code}`], context, [
+        "--read-only",
+      ]),
+    ).toEqual({
+      ok: false,
+      error: { code },
+    });
+  },
+);

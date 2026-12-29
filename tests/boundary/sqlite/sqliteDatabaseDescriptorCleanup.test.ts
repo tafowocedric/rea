@@ -1,14 +1,13 @@
-import { Cli } from "incur";
+import { createCommandCli } from "../../support/cli/commandCli.js";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 
 import { SqliteDatabaseService } from "../../../src/application/sqlite/SqliteDatabaseService.js";
-import { ArtifactFileCleanupFailure } from "../../../src/artifacts/ArtifactFileOperation.js";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactFileCleanupFailure } from "../../../src/resources/ArtifactFileOperation.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { registerSqliteCommands } from "../../../src/cli/sqliteCommands.js";
 import { createSqliteDatabaseService } from "../../../src/composition/sqlite.js";
 import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
@@ -23,6 +22,7 @@ import {
   createSqliteDatabaseFixture,
   SQLITE_NATIVE_LIMITS_AVAILABLE,
 } from "../../fixtures/sqlite/database.js";
+import { launchSqliteWorker } from "../../fixtures/sqlite/worker.js";
 import {
   createTestWorkspace,
   removeTestWorkspace,
@@ -56,7 +56,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         descriptorCleanup.handles.push(handle);
         const close = handle.close.bind(handle);
         handle.close = async () => {
-          // FileHandle.close also asks attached streams to close the invalidated handle.
           if (handle.fd < 0) {
             await close();
             return;
@@ -111,19 +110,7 @@ const fixture = async (
             spawn.arguments[2] ?? "",
           ],
         });
-      return spawnOwnedProviderProcess({
-        ...spawn,
-        arguments: spawn.arguments.map((argument, index) =>
-          index === 1
-            ? fileURLToPath(
-                new URL(
-                  "../../../dist/sqlite/SqliteDatabaseWorker.js",
-                  import.meta.url,
-                ),
-              )
-            : argument,
-        ),
-      });
+      return launchSqliteWorker(spawn);
     },
     async () => {
       const root = await PrivateRuntimeRoot.create({ parent: workspace.root });
@@ -170,7 +157,7 @@ const serveInspection = async (
   vi.mocked(createSqliteDatabaseService).mockReturnValue(
     new SqliteDatabaseService(provider),
   );
-  const cli = Cli.create("rea-sqlite-cleanup-test", { sync: false });
+  const cli = createCommandCli();
   registerSqliteCommands(cli, silentLogger, {});
   let stdout = "";
   await cli.serve(["inspect-sqlite-database", path, "--json"], {
@@ -386,8 +373,6 @@ it("retains reply-read cancellation and retries the failed reply descriptor clos
       },
     },
   };
-  // Windows cannot remove a private root while the reply descriptor is open;
-  // the retained cancellation is then reported as the root cleanup's cause.
   expect(projectAnalysisError(result.error)).toMatchObject(
     process.platform === "win32"
       ? {
@@ -464,8 +449,7 @@ nativeInspectionTest.each([
       parameters: input,
       subject: {
         local_path: input.path,
-        format: "file",
-        digest: { sha256: databaseDigest },
+        identity: { format: "file", sha256: databaseDigest },
       },
       normalized_result: {
         artifact: {

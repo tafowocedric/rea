@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { availableParallelism } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { describe, expect, it } from "vitest";
@@ -15,76 +16,71 @@ import {
 } from "../../../scripts/lib/development-tests.mjs";
 
 import {
-  execFileOutput,
-  execFileOutputFailure,
-} from "../../../src/process/ExecFileOutput.js";
+  processTest,
+  type TestProcesses,
+} from "../../support/process/processFixture.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { writeRepositoryOxlintConfiguration } from "../../fixtures/oxlintConfiguration.js";
 
 const repository = process.cwd();
 const oxlint = join(repository, "node_modules/oxlint/bin/oxlint");
-const oxlintConfig = join(repository, ".oxlintrc.json");
+
+function readTrackedTests() {
+  const files = execFileSync("git", ["ls-files", "-z", "--", "*.test.ts"], {
+    cwd: repository,
+    encoding: "utf8",
+  })
+    .split("\0")
+    .filter(Boolean);
+  const groupCounts = new Map<string, number>();
+  const firstByProject = new Map<string, string>();
+  for (const file of files) {
+    const { group, name } = projectForTest(file);
+    groupCounts.set(group, (groupCounts.get(group) ?? 0) + 1);
+    if (!firstByProject.has(name)) firstByProject.set(name, file);
+  }
+  return { total: files.length, groupCounts, firstByProject };
+}
+
+let inventory: ReturnType<typeof readTrackedTests> | undefined;
+function trackedTests() {
+  return (inventory ??= readTrackedTests());
+}
 
 const runOxlint = async (
+  processes: TestProcesses,
   cwd: string,
   config: string,
   files: readonly string[],
 ) => {
-  let stdout: string;
-  let exitCode: string | number = 0;
-  try {
-    ({ stdout } = await execFileOutput(
-      process.execPath,
-      [oxlint, "--threads=1", "--config", config, "--format", "json", ...files],
-      {
-        cwd,
-        timeout: 60_000,
-        maxBuffer: 8 * 1024 * 1024,
-        stopSignal: "SIGTERM",
-      },
-    ));
-  } catch (cause) {
-    const failure = execFileOutputFailure(cause);
-    if (
-      failure === undefined ||
-      failure.code !== 1 ||
-      failure.signal !== null ||
-      failure.killed ||
-      failure.outputTruncated
-    )
-      throw cause;
-    stdout = failure.stdout;
-    exitCode = failure.code;
-  }
+  const result = await processes.run(
+    process.execPath,
+    [oxlint, "--threads=1", "--config", config, "--format", "json", ...files],
+    { cwd },
+  );
+  expect(result.signal, result.stderr).toBeNull();
+  expect([0, 1], result.stderr).toContain(result.exitCode);
   return {
-    exitCode,
-    report: JSON.parse(stdout) as {
-      diagnostics?: Array<{ code?: string; severity: string }>;
+    exitCode: result.exitCode,
+    report: JSON.parse(result.stdout) as {
+      diagnostics?: Array<{
+        code?: string;
+        severity: string;
+        filename: string;
+        labels?: Array<{ span: { line: number } }>;
+      }>;
     },
   };
 };
 
 describe("canonical test-project ownership", () => {
   it("assigns every tracked test file exactly once to source or built", () => {
-    const files = execFileSync("git", ["ls-files", "*.test.ts"], {
-      cwd: repository,
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n")
-      .filter(Boolean);
-    const grouped = new Map<string, string[]>();
-    for (const file of files) {
-      const project = projectForTest(file);
-      grouped.set(project.group, [...(grouped.get(project.group) ?? []), file]);
-    }
-
-    expect(grouped.get("source")).not.toBeUndefined();
-    expect(grouped.get("built")).not.toBeUndefined();
-    expect(
-      (grouped.get("source")?.length ?? 0) +
-        (grouped.get("built")?.length ?? 0),
-    ).toBe(files.length);
+    const { total, groupCounts } = trackedTests();
+    const source = groupCounts.get("source") ?? 0;
+    const built = groupCounts.get("built") ?? 0;
+    expect(source).toBeGreaterThan(0);
+    expect(built).toBeGreaterThan(0);
+    expect(source + built).toBe(total);
     expect(
       SOURCE_TEST_PROJECTS.reduce(
         (count, project) => count + project.include.length,
@@ -97,6 +93,26 @@ describe("canonical test-project ownership", () => {
     expect(() => projectForTest("tests/unowned/example.test.ts")).toThrow(
       "No test project owns",
     );
+  });
+
+  it("preserves include and exclude matches across repeated separators", () => {
+    expect(projectForTest("tests/boundary//cli/example.test.ts")).toBe(
+      projectForTest("tests/boundary/cli/example.test.ts"),
+    );
+  });
+
+  it("matches only the listed directories in grouped source globs", () => {
+    expect(projectForTest("src//domain/sub/example.test.ts")).toBe(
+      projectForTest("src/domain/sub/example.test.ts"),
+    );
+    expect(projectForTest("src/cli/example.test.ts").name).toBe("adapters");
+    for (const path of [
+      "src/clients/example.test.ts",
+      "src/domain/.hidden/example.test.ts",
+    ])
+      expect(() => projectForTest(path)).toThrow(
+        `No test project owns ${path}`,
+      );
   });
 
   it("owns the Hopper real-provider conformance test as built and requires preparation", () => {
@@ -114,55 +130,58 @@ describe("canonical test-project ownership", () => {
   });
 });
 
-describe("Vitest project configuration", () => {
-  it("uses canonical test-project selectors in Vitest", async () => {
-    const root = await createTestTempDirectory("rea-vitest-project-selectors-");
-    const script = join(root, "project-selectors.mjs");
-    await writeFile(
-      script,
-      `
-      const { default: config } = await import(process.argv[2]);
-      console.log(JSON.stringify(config.test.projects.map(({ test }) => ({
-        name: test.name,
-        include: test.include,
-        exclude: test.exclude ?? [],
-      }))));
-    `,
-    );
-    const result = await execFileOutput(
-      process.execPath,
-      [
-        "--import",
-        "tsx",
-        script,
-        pathToFileURL(join(repository, "vitest.config.ts")).href,
-      ],
-      {
-        cwd: repository,
-        timeout: 10_000,
-        maxBuffer: 64 * 1024,
-        stopSignal: "SIGTERM",
-      },
-    );
-    const selectors = JSON.parse(result.stdout) as Array<{
-      name: string;
-      include: string[];
-      exclude: string[];
-    }>;
-    const canonical = [...SOURCE_TEST_PROJECTS, ...BUILT_TEST_PROJECTS].map(
-      ({ name, include, exclude }) => ({
-        name,
-        include,
-        exclude: exclude ?? [],
-      }),
-    );
-    expect(selectors.sort((a, b) => a.name.localeCompare(b.name))).toEqual(
-      canonical.sort((a, b) => a.name.localeCompare(b.name)),
-    );
-  });
+async function readWorkerPolicies(
+  processes: TestProcesses,
+  hosted: boolean,
+  flags: readonly string[][],
+): Promise<readonly unknown[]> {
+  const root = await createTestTempDirectory("rea-vitest-worker-policy-");
+  const script = join(root, "worker-policy.mjs");
+  await writeFile(
+    script,
+    `
+    const url = new URL(${JSON.stringify(pathToFileURL(join(repository, "vitest.config.ts")).href)});
+    const policies = [];
+    for (const [index, flags] of ${JSON.stringify(flags)}.entries()) {
+      process.argv.splice(2, process.argv.length - 2, ...flags);
+      url.searchParams.set("policy", String(index));
+      const { default: config } = await import(url.href);
+      const project = (name) => config.test.projects.find(project => project.test.name === name).test;
+      const deadlines = (name) => [project(name).testTimeout, project(name).hookTimeout];
+      policies.push({
+        fsModuleCachePath: config.test.fsModuleCachePath,
+        execArgv: project('cli-boundary').execArgv,
+        deadlines: {
+          default: [config.test.testTimeout, config.test.hookTimeout],
+          source: deadlines('domain'),
+          built: deadlines('cli-boundary'),
+          longRunning: config.test.tags.find(tag => tag.name === 'long-running').timeout,
+        },
+        lines: config.test.coverage.thresholds.lines,
+        workers: config.test.maxWorkers,
+      });
+    }
+    console.log(JSON.stringify(policies));
+  `,
+  );
+  const result = await processes.run(
+    process.execPath,
+    ["--import", "tsx", script],
+    {
+      cwd: repository,
+      env: { ...process.env, GITHUB_ACTIONS: hosted ? "true" : "" },
+    },
+  );
+  expect(result.exitCode, result.stderr).toBe(0);
+  const policies: unknown = JSON.parse(result.stdout);
+  if (!Array.isArray(policies) || policies.length !== flags.length)
+    throw new Error("Missing Vitest worker policy results");
+  return policies;
+}
 
-  it.each([
-    { flags: [], timeout: 30_000, lines: 68 },
+describe("Vitest project configuration", () => {
+  const cases = [
+    { flags: [], timeout: 30_000, lines: 68, alsoHosted: true },
     { flags: ["--coverage"], timeout: 60_000, lines: 68 },
     { flags: ["--coverage.enabled"], timeout: 60_000, lines: 68 },
     { flags: ["--coverage=false"], timeout: 30_000, lines: 68 },
@@ -180,46 +199,45 @@ describe("Vitest project configuration", () => {
       flags: ["--coverage.enabled", "--shard", "1/6"],
       timeout: 60_000,
       lines: 0,
+      alsoHosted: true,
     },
     {
       flags: ["--coverage.enabled=false", "--shard=1/6"],
       timeout: 30_000,
       lines: 0,
     },
-  ])(
-    "resolves worker resources from actual CLI options: $flags",
-    async ({ flags, timeout, lines }) => {
-      const root = await createTestTempDirectory("rea-vitest-worker-policy-");
-      const script = join(root, "worker-policy.mjs");
-      await writeFile(
-        script,
-        `
-      import config from ${JSON.stringify(pathToFileURL(join(repository, "vitest.config.ts")).href)};
-      const project = config.test.projects.find(project => project.test.name === 'cli-boundary');
-      console.log(JSON.stringify({
-        execArgv: project.test.execArgv,
-        timeout: config.test.testTimeout,
-        lines: config.test.coverage.thresholds.lines,
-      }));
-    `,
-      );
-      const result = await execFileOutput(
-        process.execPath,
-        ["--import", "tsx", script, ...flags],
-        {
-          cwd: repository,
-          timeout: 10_000,
-          maxBuffer: 64 * 1024,
-          stopSignal: "SIGTERM",
-        },
-      );
-      expect(JSON.parse(result.stdout)).toEqual({
-        execArgv: ["--max-old-space-size=512"],
-        timeout,
-        lines,
-      });
-    },
-  );
+  ];
+  for (const { hosted, workers, scale } of [
+    { hosted: false, workers: 2, scale: 1 },
+    { hosted: true, workers: 4, scale: 2 },
+  ]) {
+    const policies = cases.filter(({ alsoHosted }) => !hosted || alsoHosted);
+    let results: Promise<readonly unknown[]> | undefined;
+    processTest.for(
+      policies.map((policy, index) => ({ ...policy, hosted, index })),
+    )(
+      "resolves worker resources from actual CLI options: $flags (hosted: $hosted)",
+      async ({ index, timeout, lines }, { processes }) => {
+        results ??= readWorkerPolicies(
+          processes,
+          hosted,
+          policies.map(({ flags }) => flags),
+        );
+        expect((await results)[index]).toEqual({
+          fsModuleCachePath: join(repository, ".cache", "vitest"),
+          execArgv: ["--max-old-space-size=512"],
+          deadlines: {
+            default: [timeout * scale, timeout * scale],
+            source: [timeout * scale, timeout * scale],
+            built: [4 * timeout * scale, 4 * timeout * scale],
+            longRunning: 10 * timeout * scale,
+          },
+          lines,
+          workers: Math.min(workers, availableParallelism()),
+        });
+      },
+    );
+  }
 });
 
 describe("test module isolation", () => {
@@ -238,85 +256,99 @@ describe("test module isolation", () => {
     expect(projectForTest(path)).toMatchObject({ name, group });
   });
 
-  it("uses one isolation policy for Vitest and binding-aware mock lint", async () => {
-    const files = execFileSync("git", ["ls-files", "*.test.ts"], {
-      cwd: repository,
-      encoding: "utf8",
-    })
-      .trim()
-      .split("\n")
-      .filter(Boolean);
-    const root = await createTestTempDirectory("rea-vitest-project-policy-");
-    const script = join(root, "project-isolation.mjs");
-    await writeFile(
-      script,
-      `
+  processTest(
+    "uses canonical project selectors and module isolation in Vitest",
+    async ({ processes }) => {
+      const root = await createTestTempDirectory("rea-vitest-project-policy-");
+      const script = join(root, "project-policy.mjs");
+      await writeFile(
+        script,
+        `
       import config from ${JSON.stringify(pathToFileURL(join(repository, "vitest.config.ts")).href)};
-      console.log(JSON.stringify(Object.fromEntries(
-        config.test.projects.map(project => [project.test.name, project.test.isolate]),
-      )));
+      console.log(JSON.stringify(config.test.projects.map(({ test }) => ({
+        name: test.name,
+        include: test.include,
+        exclude: test.exclude ?? [],
+        isolate: test.isolate,
+      }))));
     `,
-    );
-    const result = await execFileOutput(
-      process.execPath,
-      ["--import", "tsx", script],
-      {
-        cwd: repository,
-        timeout: 10_000,
-        maxBuffer: 64 * 1024,
-        stopSignal: "SIGTERM",
-      },
-    );
-    const isolated = JSON.parse(result.stdout) as Record<string, boolean>;
-    expect(files.length).toBeGreaterThan(0);
-    expect(
-      files.filter((file) => {
-        const project = projectForTest(file);
-        return isolated[project.name] !== (project.isolate !== false);
-      }),
-    ).toEqual([]);
+      );
+      const result = await processes.run(
+        process.execPath,
+        ["--import", "tsx", script],
+        { cwd: repository },
+      );
+      expect(result.exitCode, result.stderr).toBe(0);
+      const canonical = [...SOURCE_TEST_PROJECTS, ...BUILT_TEST_PROJECTS].map(
+        ({ name, include, exclude, isolate }) => ({
+          name,
+          include,
+          exclude: exclude ?? [],
+          isolate: isolate !== false,
+        }),
+      );
+      const configured = JSON.parse(result.stdout) as typeof canonical;
+      expect(configured.sort((a, b) => a.name.localeCompare(b.name))).toEqual(
+        canonical.sort((a, b) => a.name.localeCompare(b.name)),
+      );
+    },
+  );
 
-    const { report } = await runOxlint(repository, oxlintConfig, files);
-    expect(
-      report.diagnostics?.filter(
-        ({ code, severity }) =>
-          code === "rea(no-shared-module-mock)" && severity === "error",
-      ),
-    ).toEqual([]);
-  });
-
-  it("rejects actual Vitest module-mock aliases only in shared projects", async () => {
-    const root = await createTestTempDirectory("rea-vitest-mock-probe-");
-    const sharedDirectory = join(root, "tests/evaluation");
-    const isolatedDirectory = join(root, "tests/process-global");
-    await mkdir(sharedDirectory, { recursive: true });
-    await mkdir(isolatedDirectory, { recursive: true });
-    const config = await writeRepositoryOxlintConfiguration(root);
-    const probe = async (directory: string, source: string) => {
-      const path = join(directory, "mock-probe.test.ts");
-      await writeFile(path, source);
-      return runOxlint(root, config, [path]);
-    };
-    const shared = await probe(
-      sharedDirectory,
-      'import { vi as testing } from "vitest"; testing.mock("./dependency.js");',
-    );
-    const isolated = await probe(
-      isolatedDirectory,
-      'import * as testing from "vitest"; testing.vi.doMock("./dependency.js");',
-    );
-    expect(shared.exitCode).toBe(1);
-    expect(
-      shared.report.diagnostics?.filter(
-        ({ code, severity }) =>
-          code === "rea(no-shared-module-mock)" && severity === "error",
-      ),
-    ).toHaveLength(1);
-    expect(isolated.exitCode).toBe(0);
-    expect(
-      isolated.report.diagnostics?.filter(
-        ({ code }) => code === "rea(no-shared-module-mock)",
-      ),
-    ).toEqual([]);
-  });
+  processTest(
+    "enforces configured module-mock isolation across every canonical project",
+    async ({ processes }) => {
+      const root = await createTestTempDirectory("rea-vitest-mock-probe-");
+      const config = await writeRepositoryOxlintConfiguration(root);
+      const { firstByProject } = trackedTests();
+      const probes = [...SOURCE_TEST_PROJECTS, ...BUILT_TEST_PROJECTS].map(
+        (project) => {
+          const path = firstByProject.get(project.name);
+          if (path === undefined)
+            throw new Error(`No tracked test in ${project.name}`);
+          return { path, isolated: project.isolate !== false };
+        },
+      );
+      for (const probe of probes) {
+        const path = join(root, probe.path);
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(
+          path,
+          [
+            'import { vi, vi as testing } from "vitest";',
+            'import * as namespace from "vitest";',
+            'vi.mock("./dependency.js");',
+            'testing.doMock("./other.js");',
+            'namespace.vi.mock("./third.js");',
+            'namespace.vi.doMock("./fourth.js");',
+            'const local = { mock() {}, doMock() {} }; local.mock("unrelated"); local.doMock("unrelated");',
+          ].join("\n"),
+        );
+      }
+      const { exitCode, report } = await runOxlint(
+        processes,
+        root,
+        config,
+        probes.map(({ path }) => path),
+      );
+      expect(exitCode).toBe(1);
+      const errors =
+        report.diagnostics?.filter(
+          ({ code, severity }) =>
+            code === "rea(no-shared-module-mock)" && severity === "error",
+        ) ?? [];
+      expect(errors).toHaveLength(
+        4 * probes.filter(({ isolated }) => !isolated).length,
+      );
+      for (const probe of probes) {
+        const lines = errors
+          .filter(
+            ({ filename }) =>
+              resolve(root, filename) === resolve(root, probe.path),
+          )
+          .flatMap(({ labels }) => labels?.map(({ span }) => span.line) ?? [])
+          .sort((a, b) => a - b);
+        expect(lines, probe.path).toEqual(probe.isolated ? [] : [3, 4, 5, 6]);
+      }
+    },
+  );
 });

@@ -1,32 +1,62 @@
 import { createHash } from "node:crypto";
 
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { windowsInspectionDefaults } from "../../tests/fixtures/windowsNativeObservation.js";
 import { windowsNativeArtifactFixture } from "../../tests/fixtures/windowsNativeArtifact.js";
 import { inspectWindowsNativeReadiness } from "../process/WindowsAuthority.js";
+import { WindowsNativeProjectionError } from "./WindowsNativeProjection.js";
+import { HOST_PLATFORM } from "../platform/HostPlatform.js";
 import {
   loadWindowsNativeAuthority,
+  windowsNativeFailureRemediation,
   type WindowsNativeLoadHost,
 } from "./WindowsNativeLoader.js";
 
 const fixture = (
   capabilities: {
+    filesystem?: string;
     protocolStdin?: boolean;
     jobMemoryLimit?: unknown;
+    runtimeWriteTransient?: unknown;
+    processSample?: unknown;
+    configPathOwnership?: unknown;
+    nativeUi?: unknown;
     privateBridgeDescriptorAccess?: unknown;
   } = {},
 ) => {
   const { bytes, manifest } = windowsNativeArtifactFixture();
+  const { filesystem = "NTFS", ...inspectionCapabilities } = capabilities;
   const identity = {
     requestedPath: "D:\\fixture\\runtime",
     finalPath: "\\\\?\\D:\\fixture\\runtime",
-    filesystem: "NTFS",
+    filesystem,
     volumeSerial: "0123456789abcdef",
     fileId: "0123456789abcdef0123456789abcdef",
     size: 0,
     directory: true,
   };
   let loads = 0;
+  const imagePath = "C:\\Temp\\rea-native-fixture\\rea-windows-x64.node";
+  const calls: { operation: string; arguments_: readonly unknown[] }[] = [];
+  const behavior: {
+    image: Buffer;
+    verify?: () => unknown;
+    openedFileId?: string;
+    read?: () => unknown;
+    inspected: Record<string, unknown>;
+  } = {
+    image: bytes,
+    inspected: {
+      ...windowsInspectionDefaults,
+      filesystem: identity,
+      loadedImageBinding: true,
+      ...inspectionCapabilities,
+    },
+  };
+  const projected: Buffer[] = [];
+  const loadedPaths: string[] = [];
+  const handle = { kind: "image" };
   const host: WindowsNativeLoadHost = {
     platform: "win32",
     architecture: "x64",
@@ -34,27 +64,76 @@ const fixture = (
     packageVersion: "1.0.0",
     readManifest: () => manifest,
     readArtifact: () => bytes,
-    loadArtifact: () => {
+    projectArtifact: (artifact) => {
+      projected.push(artifact);
+      return imagePath;
+    },
+    loadArtifact: (path) => {
       loads++;
+      loadedPaths.push(path);
       return {
-        call: () => ({
-          abiVersion: 1,
-          nodeApiVersion: 8,
-          architecture: "x64",
-          filesystem: identity,
-          privateDacl: true,
-          privateBridgeDescriptorAccess: true,
-          atomicJobAssignment: true,
-          killOnOwnerClose: true,
-          ...capabilities,
-        }),
+        call: (operation: string, arguments_: readonly unknown[]) => {
+          calls.push({ operation, arguments_ });
+          if (operation === "inspect") return behavior.inspected;
+          if (operation === "loaded_image_verify")
+            return (
+              behavior.verify?.() ?? {
+                ...identity,
+                requestedPath: imagePath,
+                directory: false,
+                size: behavior.image.length,
+              }
+            );
+          if (operation === "open")
+            return {
+              ...identity,
+              requestedPath: imagePath,
+              directory: false,
+              size: behavior.image.length,
+              fileId: behavior.openedFileId ?? identity.fileId,
+              handle,
+            };
+          if (operation === "read") {
+            const [, offset, length] = arguments_ as [unknown, number, number];
+            return (
+              behavior.read?.() ??
+              behavior.image.subarray(offset, offset + length)
+            );
+          }
+          return null;
+        },
       };
     },
   };
-  return { host, manifest, bytes, loads: () => loads };
+  return {
+    host,
+    manifest,
+    bytes,
+    loads: () => loads,
+    calls,
+    behavior,
+    projected,
+    loadedPaths,
+    imagePath,
+    handle,
+  };
 };
 
 describe("packaged Windows native compatibility", () => {
+  it.each(["NTFS", "ReFS"])("admits %s filesystem identities", (filesystem) => {
+    const result = loadWindowsNativeAuthority(fixture({ filesystem }).host);
+    expect(result).toMatchObject({
+      available: true,
+      authority: { inspection: { filesystem: { filesystem } } },
+    });
+  });
+
+  it("rejects an unsupported filesystem identity", () => {
+    expect(
+      loadWindowsNativeAuthority(fixture({ filesystem: "exFAT" }).host),
+    ).toMatchObject({ available: false, failureStage: "inspection" });
+  });
+
   it.each([true, false])(
     "preserves protocol stdin capability %s alongside existing job controls",
     (protocolStdin) => {
@@ -71,39 +150,41 @@ describe("packaged Windows native compatibility", () => {
       });
     },
   );
-  it("admits the Job Object memory limit control only as an affirmative observation", () => {
-    expect(
-      loadWindowsNativeAuthority(fixture({ jobMemoryLimit: true }).host),
-    ).toMatchObject({
-      available: true,
-      authority: { inspection: { jobMemoryLimit: true } },
-    });
-    // Earlier artifacts omit the control; callers must refuse a limit then.
-    const earlier = loadWindowsNativeAuthority(fixture().host);
-    if (!earlier.available) throw new Error(earlier.reason);
-    expect(earlier.authority.inspection.jobMemoryLimit).toBeUndefined();
-    expect(
-      loadWindowsNativeAuthority(fixture({ jobMemoryLimit: false }).host)
-        .available,
-    ).toBe(false);
-  });
-  it("loads only after compatibility and digest checks, preserving producer identity", () => {
-    const value = fixture();
-    expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
-      available: true,
-      authority: {
-        inspection: { filesystem: { requestedPath: "D:\\fixture\\runtime" } },
-      },
-    });
-    expect(value.loads()).toBe(1);
-  });
+
+  it.each([
+    "jobMemoryLimit",
+    "runtimeWriteTransient",
+    "processSample",
+    "configPathOwnership",
+    "nativeUi",
+  ] as const)(
+    "reports optional control %s only when the artifact affirms it",
+    (control) => {
+      expect(
+        loadWindowsNativeAuthority(fixture({ [control]: true }).host),
+      ).toMatchObject({
+        available: true,
+        authority: { inspection: { [control]: true, privateDacl: true } },
+      });
+      const earlier = loadWindowsNativeAuthority(fixture().host);
+      if (!earlier.available) throw new Error(earlier.reason);
+      expect(earlier.authority.inspection).not.toHaveProperty(control);
+      for (const claimed of [false, "true", 1, null])
+        expect(
+          loadWindowsNativeAuthority(fixture({ [control]: claimed }).host),
+        ).toMatchObject({
+          available: false,
+          failureStage: "inspection",
+          reason: expect.stringContaining(control),
+        });
+    },
+  );
 
   it.each([
     [{ platform: "linux" as const }, "host"],
     [{ architecture: "arm64" }, "host"],
     [{ nodeApiVersion: "7" }, "host"],
     [{ nodeApiVersion: undefined }, "host"],
-    [{ packageVersion: "2.0.0" }, "artifact"],
   ] as const)(
     "rejects incompatible host metadata before loading: %j",
     (override, failureStage) => {
@@ -115,27 +196,97 @@ describe("packaged Windows native compatibility", () => {
     },
   );
 
-  it("names the absent packaged manifest and matching-version recovery", () => {
+  it("names both versions and the replacement recovery for a stale manifest", () => {
     const value = fixture();
-    const missing = Object.assign(new Error("file absent"), {
-      code: "ENOENT",
-    });
     expect(
-      loadWindowsNativeAuthority({
-        ...value.host,
-        readManifest: () => {
-          throw missing;
-        },
-      }),
-    ).toMatchObject({
+      loadWindowsNativeAuthority({ ...value.host, packageVersion: "2.0.0" }),
+    ).toEqual({
       available: false,
       failureStage: "artifact",
-      reason: expect.stringMatching(
-        /Missing packaged Windows native file native\/windows\/build\/manifest\.json \(ENOENT\).*native\/windows\/build\/rea-windows-x64\.node.*native\/windows\/README\.md/u,
-      ),
+      reason: `REA Windows native controls are unavailable: Windows native artifact belongs to another REA version: its manifest declares packageVersion "1.0.0" and this REA package is "2.0.0". ${windowsNativeFailureRemediation("artifact")}`,
     });
     expect(value.loads()).toBe(0);
   });
+
+  it("carries the replacement recovery when the manifest cannot be parsed or read", () => {
+    const value = fixture();
+    for (const cause of [
+      new SyntaxError("Unexpected token } in JSON at position 12"),
+      Object.assign(new Error("permission denied"), { code: "EACCES" }),
+    ]) {
+      expect(
+        loadWindowsNativeAuthority({
+          ...value.host,
+          readManifest: () => {
+            throw cause;
+          },
+        }),
+      ).toMatchObject({
+        available: false,
+        failureStage: "artifact",
+        reason: expect.stringMatching(
+          /\. Use the matching published Windows x64 REA package\./u,
+        ),
+      });
+    }
+    expect(value.loads()).toBe(0);
+  });
+
+  it("refuses an oversized manifest packageVersion without echoing it", () => {
+    const value = fixture();
+    const result = loadWindowsNativeAuthority({
+      ...value.host,
+      readManifest: () => ({
+        ...value.manifest,
+        packageVersion: "9".repeat(100_000),
+      }),
+    });
+    expect(result).toMatchObject({
+      available: false,
+      failureStage: "artifact",
+      reason: expect.stringContaining("invalid packageVersion"),
+    });
+    if (!result.available) expect(result.reason.length).toBeLessThan(2_000);
+    expect(value.loads()).toBe(0);
+  });
+
+  it.each([
+    { file: "manifest.json", port: "readManifest" },
+    { file: "rea-windows-x64.node", port: "readArtifact" },
+  ] as const)(
+    "names the absent packaged $file and both files to restore",
+    ({ file, port }) => {
+      const value = fixture();
+      const result = loadWindowsNativeAuthority({
+        ...value.host,
+        [port]: () => {
+          throw Object.assign(new Error("file absent"), { code: "ENOENT" });
+        },
+      });
+      expect(result).toMatchObject({
+        available: false,
+        failureStage: "artifact",
+        reason: expect.stringMatching(
+          new RegExp(
+            `native/windows/build/${file} \\(ENOENT\\).*manifest\\.json.*rea-windows-x64\\.node.*native/windows/README\\.md`,
+            "u",
+          ),
+        ),
+      });
+      if (result.available) throw new Error("Expected a missing file");
+      for (const recovery of [
+        result.reason,
+        windowsNativeFailureRemediation("artifact"),
+      ])
+        expect(recovery).toMatch(/version alone.*source checkout/u);
+      expect(inspectWindowsNativeReadiness("win32", result)).toMatchObject({
+        failureStage: "artifact",
+        code: "runtime_missing",
+        remediation: windowsNativeFailureRemediation("artifact"),
+      });
+      expect(value.loads()).toBe(0);
+    },
+  );
 });
 
 describe("packaged Windows native artifact validation", () => {
@@ -145,7 +296,9 @@ describe("packaged Windows native artifact validation", () => {
     expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
       available: false,
       failureStage: "artifact",
-      reason: expect.stringContaining("SHA-256"),
+      reason: expect.stringMatching(
+        /SHA-256.*\. Use the matching published Windows x64 REA package\./u,
+      ),
     });
     expect(value.loads()).toBe(0);
   });
@@ -210,6 +363,7 @@ describe("packaged Windows native artifact validation", () => {
       retryable: true,
       reason: expect.stringContaining("private DACL: access denied"),
     });
+    expect(windowsNativeFailureRemediation("self-test")).toContain("NTFS/ReFS");
   });
 
   it("explains an OS policy refusal of the verified artifact without file-restore advice", () => {
@@ -257,5 +411,170 @@ describe("packaged Windows native artifact validation", () => {
       available: false,
       reason: expect.stringContaining("privateBridgeDescriptorAccess"),
     });
+  });
+});
+
+describe("loaded image binding", () => {
+  it("loads the projected path for the validated bytes and exposes it", () => {
+    const value = fixture();
+    const result = loadWindowsNativeAuthority(value.host);
+    expect(value.projected).toEqual([value.bytes]);
+    expect(value.loadedPaths).toEqual([value.imagePath]);
+    expect(value.loads()).toBe(1);
+    expect(result).toMatchObject({
+      available: true,
+      authority: {
+        imagePath: value.imagePath,
+        imageIdentity: {
+          volumeSerial: "0123456789abcdef",
+          fileId: "0123456789abcdef0123456789abcdef",
+        },
+      },
+    });
+    expect(value.calls.map(({ operation }) => operation)).toEqual([
+      "inspect",
+      "loaded_image_verify",
+      "open",
+      "read",
+      "close",
+    ]);
+    expect(value.calls[1]?.arguments_).toEqual([value.imagePath]);
+  });
+
+  it("fails at the artifact stage without loading when projection throws", () => {
+    const value = fixture();
+    expect(
+      loadWindowsNativeAuthority({
+        ...value.host,
+        projectArtifact: () => {
+          throw new Error("temp directory is read-only");
+        },
+      }),
+    ).toMatchObject({
+      available: false,
+      failureStage: "artifact",
+      reason: expect.stringContaining("temp directory is read-only"),
+    });
+    expect(value.loads()).toBe(0);
+  });
+
+  it.each([
+    ["access", undefined],
+    ["powershell", true],
+    ["write", true],
+  ] as const)(
+    "maps a %s projection refusal to the projection stage without loading",
+    (check, retryable) => {
+      const value = fixture();
+      const loaded = loadWindowsNativeAuthority({
+        ...value.host,
+        projectArtifact: () => {
+          throw new WindowsNativeProjectionError(check, "C:\\root", "detail");
+        },
+      });
+      expect(loaded).toMatchObject({
+        available: false,
+        failureStage: "projection",
+        reason: expect.stringContaining(`failed check: ${check}`),
+      });
+      expect(loaded.available === false ? loaded.retryable : "available").toBe(
+        retryable,
+      );
+      expect(windowsNativeFailureRemediation("projection")).toContain(
+        "~/.rea/cache/native/windows",
+      );
+      expect(value.loads()).toBe(0);
+    },
+  );
+
+  it.each([undefined, false])(
+    "refuses loadedImageBinding %j",
+    (loadedImageBinding) => {
+      const value = fixture();
+      value.behavior.inspected.loadedImageBinding = loadedImageBinding;
+      expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
+        available: false,
+        failureStage: "inspection",
+        reason: expect.stringContaining("loadedImageBinding"),
+      });
+    },
+  );
+
+  it("withholds authority when loaded_image_verify throws", () => {
+    const value = fixture();
+    value.behavior.verify = () => {
+      throw new Error("Loaded native image is not the expected projection");
+    };
+    expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
+      available: false,
+      failureStage: "inspection",
+      reason: expect.stringContaining("not the expected projection"),
+    });
+  });
+
+  it("refuses an opened file other than the loaded image", () => {
+    const value = fixture();
+    value.behavior.openedFileId = "fedcba9876543210fedcba9876543210";
+    expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
+      available: false,
+      failureStage: "inspection",
+      reason: expect.stringContaining("not the loaded image"),
+    });
+    expect(value.calls.at(-1)?.operation).toBe("close");
+  });
+
+  it("refuses bytes read back that differ from the manifest digest", () => {
+    const value = fixture();
+    value.behavior.image = Buffer.from(value.bytes);
+    value.behavior.image[127] = (value.behavior.image[127] ?? 0) ^ 1;
+    expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
+      available: false,
+      failureStage: "inspection",
+      reason: expect.stringContaining("SHA-256"),
+    });
+  });
+
+  it("closes the image handle when reading throws", () => {
+    const value = fixture();
+    value.behavior.read = () => {
+      throw new Error("read denied");
+    };
+    expect(loadWindowsNativeAuthority(value.host)).toMatchObject({
+      available: false,
+      failureStage: "inspection",
+      reason: expect.stringContaining("read denied"),
+    });
+    expect(value.calls.at(-1)).toEqual({
+      operation: "close",
+      arguments_: [value.handle],
+    });
+  });
+});
+
+describe("system authority cache", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+  const systemAuthority = async () =>
+    (await import("./WindowsNativeLoader.js")).systemWindowsNativeAuthority;
+  const other = {
+    platform: HOST_PLATFORM.platform === "win32" ? "linux" : "win32",
+    architecture: "x64",
+  } as const;
+
+  it("keeps the host result after another host is injected", async () => {
+    const authority = await systemAuthority();
+    const host = authority();
+    const injected = authority(other);
+    expect(injected).not.toEqual(host);
+    expect(authority()).toEqual(host);
+  });
+
+  it("never caches an injected host's result for the host", async () => {
+    const authority = await systemAuthority();
+    const injected = authority(other);
+    const host = authority();
+    expect(host).not.toEqual(injected);
+    expect(authority()).toEqual(host);
   });
 });

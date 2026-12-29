@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { failedInspectionDescriptor } from "../../tests/fixtures/processInspectionCleanup.js";
 
 import type {
   ProcessIdentityObservation,
@@ -11,7 +12,6 @@ interface FakeProcess extends ProcessTableEntry {
   readonly runId?: string;
 }
 
-/** A process table whose members exit when SIGTERM reaches them, unless they ignore it. */
 const fakeHost = (
   processes: readonly FakeProcess[],
   ignoresTerm: ReadonlySet<number> = new Set(),
@@ -77,6 +77,35 @@ const row = (
 });
 
 describe("terminateTokenOwnedProcesses", () => {
+  it.each(["before signal", "during exit polling"] as const)(
+    "preserves the failed descriptor and signal outcome %s",
+    async (stage) => {
+      const file = await failedInspectionDescriptor();
+      const { host, signalGroup, signalProcess } = fakeHost(
+        [row(100, 100, "run")],
+        new Set([100]),
+      );
+      const polling = stage === "during exit polling";
+      const listing = vi.spyOn(host.ownership, "listProcesses");
+      const identities = host.ownership.processIdentities!;
+      host.ownership.processIdentities = async (...args) => {
+        if (!polling || signalGroup.mock.calls.length > 0) throw file.failure;
+        return identities(...args);
+      };
+      const result = await terminateTokenOwnedProcesses(
+        { runId: "run", processGroupId: 100 },
+        polling ? 1_000 : 0,
+        host,
+      );
+      if (result.ok) throw new Error("Inspection failure must remain explicit");
+      expect(result.error.launchGroupSignalled).toBe(polling);
+      expect(result.error.cause).toBe(file.failure);
+      expect(listing).toHaveBeenCalledOnce();
+      expect(signalGroup.mock.calls).toEqual(polling ? [[100, "SIGTERM"]] : []);
+      expect(signalProcess).not.toHaveBeenCalled();
+      expect(file.handle.fd).toBeGreaterThanOrEqual(0);
+    },
+  );
   it("sends SIGTERM to the launch group and to token carriers that left it, never to others", async () => {
     const { host, signalGroup, signalProcess } = fakeHost([
       row(100, 100, "run"),
@@ -92,7 +121,7 @@ describe("terminateTokenOwnedProcesses", () => {
         1_000,
         host,
       ),
-    ).toEqual({ launchGroupSignalled: true });
+    ).toEqual({ ok: true, value: { launchGroupSignalled: true } });
 
     expect(signalGroup.mock.calls).toEqual([[100, "SIGTERM"]]);
     expect(signalProcess.mock.calls).toEqual([[200, "SIGTERM"]]);
@@ -110,10 +139,10 @@ describe("terminateTokenOwnedProcesses", () => {
     expect(
       await terminateTokenOwnedProcesses(
         { runId: "run", processGroupId: 100 },
-        1_000,
+        0,
         host,
       ),
-    ).toEqual({ launchGroupSignalled: false });
+    ).toEqual({ ok: true, value: { launchGroupSignalled: false } });
 
     expect(signalGroup).not.toHaveBeenCalled();
     expect(signalProcess.mock.calls).toEqual([[200, "SIGTERM"]]);
@@ -129,13 +158,34 @@ describe("terminateTokenOwnedProcesses", () => {
     expect(
       await terminateTokenOwnedProcesses(
         { runId: "run", processGroupId: 100 },
-        1_000,
+        0,
         host,
       ),
-    ).toEqual({ launchGroupSignalled: false });
+    ).toEqual({ ok: true, value: { launchGroupSignalled: false } });
 
     expect(signalGroup).not.toHaveBeenCalled();
     expect(signalProcess.mock.calls).toEqual([[100, "SIGTERM"]]);
+  });
+
+  it("does not report a refused group signal as delivered and still stops other token carriers", async () => {
+    const { host, signalGroup } = fakeHost([
+      row(100, 100, "run"),
+      row(200, 200, "run"),
+    ]);
+    signalGroup.mockImplementation(() => {
+      throw Object.assign(new Error("Signal refused"), { code: "EPERM" });
+    });
+
+    expect(
+      await terminateTokenOwnedProcesses(
+        { runId: "run", processGroupId: 100 },
+        0,
+        host,
+      ),
+    ).toEqual({ ok: true, value: { launchGroupSignalled: false } });
+    expect(
+      (await host.ownership.listProcesses()).map(({ pid }) => pid),
+    ).toEqual([100]);
   });
 
   it("waits for the grace period when a process ignores SIGTERM", async () => {

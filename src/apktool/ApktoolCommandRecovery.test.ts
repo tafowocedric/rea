@@ -1,10 +1,10 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
-import { awaitAcknowledgement } from "../../tests/fixtures/lifecycleAcknowledgement.js";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { withVerifierCleanup } from "../../scripts/lib/verifier-cleanup.mjs";
 import { afterEach, expect, it, vi } from "vitest";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
+import { phaseGate } from "../../tests/support/lifecycleHarness.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import { DarwinProcessOwnershipInspectionError } from "../process/DarwinProcessRunTokenReader.js";
@@ -15,6 +15,7 @@ import {
 } from "../process/OwnedCommand.js";
 import type { ProviderProcessSupervisor } from "../process/ProviderProcess.js";
 import { ApktoolProvider } from "./ApktoolProvider.js";
+import { releaseOwnedCleanup } from "../../tests/support/cleanupRelease.js";
 
 vi.mock("../process/OwnedCommand.js", async (original) => ({
   ...(await original<typeof import("../process/OwnedCommand.js")>()),
@@ -26,14 +27,18 @@ afterEach(() => {
   vi.mocked(prepareOwnedCommand).mockReset().mockResolvedValue(undefined);
   vi.useRealTimers();
 });
+const AUTHORED_APKTOOL =
+  process.platform === "win32" ? "C:\\authored\\apktool" : "/authored/apktool";
 const provider = () =>
   new ApktoolProvider({
-    environment: { REA_APKTOOL_COMMAND: "/authored/apktool" },
+    environment: { REA_APKTOOL_COMMAND: AUTHORED_APKTOOL },
   });
 const version = {
-  stdout: { text: "2.9.3\n" },
-  stderr: { text: "" },
-} as Awaited<ReturnType<typeof runOwnedCommand>>;
+  stdout: { text: "2.9.3\n", bytes: 6, observedBytes: 6 },
+  stderr: { text: "", bytes: 0, observedBytes: 0 },
+  exitCode: 0,
+  signal: null,
+};
 const inspect = (client: ApktoolProvider, signal?: AbortSignal) =>
   client.execute(
     { operation: "inspect_apktool_client", input: {} },
@@ -59,7 +64,7 @@ it.each(["process", "helper"] as const)(
     );
     const helperClose = vi.fn(async () => {
       if (denied) throw helperCleanup;
-      helperCleanup.resolveCleanup();
+      releaseOwnedCleanup(helperCleanup);
     });
     const compilerOutput = {
       stdout: "authored compiler stdout",
@@ -147,23 +152,24 @@ it("keeps a physical version failure primary when cancellation arrives after the
 it("finishes independent preparation before giving the version process its twenty-second deadline", async () => {
   vi.useFakeTimers();
   const client = provider();
-  const ready = createDeferred<void>();
-  vi.mocked(prepareOwnedCommand).mockImplementationOnce(() => ready.promise);
+  const ready = phaseGate();
+  vi.mocked(prepareOwnedCommand).mockImplementationOnce(() => ready.hold());
   vi.mocked(runOwnedCommand).mockImplementation(async (_spawn, limits) => {
     limits.observeCompleted?.(version);
     return version;
   });
   const pending = inspect(client);
   try {
+    await ready.reached(pending, "version preparation");
     await vi.advanceTimersByTimeAsync(21_000);
     expect(runOwnedCommand).not.toHaveBeenCalled();
-    ready.resolve();
+    ready.release();
     expect((await pending).ok).toBe(true);
     expect(vi.mocked(runOwnedCommand).mock.lastCall?.[1].timeoutMs).toBe(
       20_000,
     );
   } finally {
-    ready.resolve();
+    ready.release();
     await pending;
     await client.close();
   }
@@ -255,8 +261,8 @@ it("attributes prerequisite cleanup to decode and preserves its live recovery", 
   try {
     const result = await client.execute({
       operation: "decode_android_resources",
-      input: {},
-    } as never);
+      input: { path: "/fixture/input.apk", include_strings: false },
+    });
     if (result.ok) throw new Error("Expected prerequisite failure");
     expect(result.error).toMatchObject({
       operation: "decode_android_resources",
@@ -274,7 +280,7 @@ it("retries failed command peers without repeating successful helper cleanup", a
   const commands = new ApktoolCommandCleanup();
   const helper = new ProviderCleanupError("process-ownership", ["helper"], {});
   const close = vi.fn(async () => {
-    helper.resolveCleanup();
+    releaseOwnedCleanup(helper);
   });
   let denied = true;
   const stop = vi.fn(async () =>
@@ -319,35 +325,29 @@ it("retries failed command peers without repeating successful helper cleanup", a
 
 it("joins preparation during close and retains a late helper handoff", async () => {
   const client = provider();
-  const ready = createDeferred<void>();
-  const entered = createDeferred<void>();
+  const ready = phaseGate();
   const cleanup = new ProviderCleanupError(
     "process-ownership",
     ["late-helper"],
     {},
   );
   const close = vi.fn(async () => {
-    cleanup.resolveCleanup();
+    releaseOwnedCleanup(cleanup);
   });
   vi.mocked(prepareOwnedCommand).mockImplementationOnce(async () => {
-    entered.resolve();
-    await ready.promise;
+    await ready.hold();
     throw new DarwinProcessOwnershipInspectionError(
       "physical preparation failure",
       { cleanupFailure: cleanup, cleanupOwner: { close } },
     );
   });
   const pending = inspect(client);
-  let closed = false;
   let closing: Promise<void> | undefined;
   await withVerifierCleanup(async () => {
-    await awaitAcknowledgement(entered.promise, pending, "command preparation");
-    closing = client.close().then(() => {
-      closed = true;
-    });
-    await Promise.resolve();
-    expect(closed).toBe(false);
-    ready.resolve();
+    await ready.reached(pending, "command preparation");
+    closing = client.close();
+    expect(await Promise.race([closing, nextTurn("waiting")])).toBe("waiting");
+    ready.release();
     const result = await pending;
     if (result.ok) throw new Error("Expected preparation failure");
     expect(result.error._tag).not.toBe("AnalysisCancelledError");
@@ -356,13 +356,9 @@ it("joins preparation during close and retains a late helper handoff", async () 
     expect(result.error.cleanupIncomplete).toBe(false);
     expect(runOwnedCommand).not.toHaveBeenCalled();
   }, [
-    () => ready.resolve(),
-    async () => {
-      await pending;
-    },
-    async () => {
-      await closing;
-    },
+    () => ready.release(),
+    () => pending,
+    () => closing,
     () => client.close(),
   ]);
 });
@@ -457,17 +453,17 @@ it.each([
       if (result.ok) throw new Error("Expected authored failure");
       if (kind === "refusal") {
         expect(result.error).toMatchObject({
-          _tag: "AnalysisUnsupportedTargetError",
+          _tag: "AnalysisTargetFailureError",
           path,
         });
         expect(result.error.message).toContain(path);
-        expect(result.error.message).not.toContain("/authored/apktool");
+        expect(result.error.message).not.toContain(AUTHORED_APKTOOL);
       } else
         expect(result.error).toMatchObject({
           _tag: "ProviderAdapterError",
           diagnostics: {
             target_path: path,
-            selected_command: "/authored/apktool",
+            selected_command: AUTHORED_APKTOOL,
           },
         });
       expect(result.error.capturedOutput).toMatchObject(

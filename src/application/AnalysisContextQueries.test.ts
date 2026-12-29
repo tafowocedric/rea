@@ -1,5 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
+import { once } from "node:events";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { describe, expect, it, onTestFinished } from "vitest";
+import {
+  phaseArrival,
+  phaseGate,
+} from "../../tests/support/lifecycleHarness.js";
 
 import {
   getNavigationContext,
@@ -9,21 +14,20 @@ import {
   createAnalysisExecution,
   type AnalysisOperationPort,
   type AnalysisExecution,
-} from "./AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
 import {
   AnalysisCapabilityUnavailableError,
   AnalysisCancelledError,
   AnalysisOutputError,
   AnalysisProtocolError,
 } from "../domain/analysisErrorCore.js";
-import { AnalysisCleanupLease } from "../artifacts/AnalysisCleanupLease.js";
+import { AnalysisCleanupLease } from "../resources/AnalysisCleanupLease.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
 import {
   primaryAnalysisError,
   type AnalysisError,
 } from "../domain/analysisErrorBase.js";
 import type { Result } from "../domain/result.js";
-import type { JsonValue } from "../domain/jsonValue.js";
 import { err, ok } from "../domain/result.js";
 
 const provider = { id: "fixture", name: "Fixture", version: "1" };
@@ -137,52 +141,6 @@ describe("analysis context queries: navigation", () => {
     );
   });
 
-  it.each<JsonValue>([
-    null,
-    {},
-    { found: false, procedure: null },
-    { query_address: "0x401000", found: true, procedure: null },
-  ])(
-    "keeps malformed containing-procedure output unknown: %j",
-    async (value) => {
-      const analysis: AnalysisOperationPort = {
-        execute: async (operation) =>
-          ok(
-            createAnalysisExecution(
-              operation === "resolve_containing_procedure"
-                ? value
-                : operation === "current_document"
-                  ? "fixture"
-                  : "0x401000",
-              provider,
-            ),
-          ),
-      };
-      expect(await getNavigationContext(analysis, {})).toMatchObject({
-        ok: false,
-        error: {
-          _tag: "AnalysisOutputError",
-          operation: "resolve_containing_procedure",
-        },
-      });
-    },
-  );
-
-  it("does not infer procedure absence from a provider error message", async () => {
-    const failure = new AnalysisProtocolError(
-      "not in a procedure: malformed reply",
-    );
-    const analysis: AnalysisOperationPort = {
-      execute: async (operation) =>
-        operation === "resolve_containing_procedure"
-          ? err(failure)
-          : ok(createAnalysisExecution("0x401000", provider)),
-    };
-    expect(
-      await getNavigationContext(analysis, { document: "fixture" }),
-    ).toEqual(err(failure));
-  });
-
   it("uses an explicit document without passing it to current_document and preserves procedure failures", async () => {
     const calls: string[] = [];
     const failure = new AnalysisProtocolError("provider response malformed");
@@ -209,6 +167,14 @@ describe("navigation procedure admission", () => {
   it.each([
     { condition: "missing result", value: null },
     { condition: "missing discriminator", value: {} },
+    {
+      condition: "missing absence reason",
+      value: { found: false, procedure: null },
+    },
+    {
+      condition: "found procedure is null",
+      value: { query_address: "0x401000", found: true, procedure: null },
+    },
     {
       condition: "missing query identity",
       value: { found: false, procedure: null, reason: "not_in_procedure" },
@@ -246,24 +212,25 @@ describe("navigation procedure admission", () => {
     },
   );
 
-  it.each(["no procedure exists", "not in a procedure"])(
-    "preserves a provider failure containing %s",
-    async (message) => {
-      const failure = new AnalysisProtocolError(`Provider failed: ${message}`);
-      const result = await getNavigationContext(
-        {
-          execute: async (operation) =>
-            operation === "current_address"
-              ? ok(createAnalysisExecution("0x401000", provider))
-              : err(failure),
-        },
-        { document: "fixture" },
-      );
-      expect(result).toEqual(err(failure));
-      if (result.ok) throw new Error("expected original provider failure");
-      expect(result.error).toBe(failure);
-    },
-  );
+  it.each([
+    "Provider failed: no procedure exists",
+    "Provider failed: not in a procedure",
+    "not in a procedure: malformed reply",
+  ])("preserves the original provider failure: %s", async (message) => {
+    const failure = new AnalysisProtocolError(message);
+    const result = await getNavigationContext(
+      {
+        execute: async (operation) =>
+          operation === "current_address"
+            ? ok(createAnalysisExecution("0x401000", provider))
+            : err(failure),
+      },
+      { document: "fixture" },
+    );
+    expect(result).toEqual(err(failure));
+    if (result.ok) throw new Error("expected original provider failure");
+    expect(result.error).toBe(failure);
+  });
 
   it("returns a validated containing procedure name", async () => {
     const result = await getNavigationContext(
@@ -506,10 +473,33 @@ it("retains both facet cleanup owners until their independent retries succeed", 
   );
 });
 
+const cancelDuringComment = async (
+  controller: AbortController,
+  outcome: Result<AnalysisExecution, AnalysisError>,
+) => {
+  const comment = phaseGate<void, Result<AnalysisExecution, AnalysisError>>();
+  const pending = inspectAddressContext(
+    {
+      execute: async (operation) =>
+        operation === "comment"
+          ? comment.hold()
+          : ok(createAnalysisExecution(null, provider)),
+    },
+    { address: "0x401000", document: "fixture" },
+    controller.signal,
+  );
+  try {
+    await comment.reached(pending, "comment facet started");
+    controller.abort();
+    expect(await Promise.race([pending, nextTurn("waiting")])).toBe("waiting");
+  } finally {
+    comment.release(outcome);
+    await pending;
+  }
+  return pending;
+};
+
 it("waits for late facet cleanup after cancellation and retains its owner", async () => {
-  const controller = new AbortController();
-  const started = createDeferred<void>();
-  const late = createDeferred<Result<AnalysisExecution, AnalysisError>>();
   const failure = new AnalysisCapabilityUnavailableError(
     provider.id,
     "comment",
@@ -520,30 +510,8 @@ it("waits for late facet cleanup after cancellation and retains its owner", asyn
   );
   const lease = new AnalysisCleanupLease(async () => {}, ["late-owner"]);
   lease.bindCleanupError(failure);
-  const analysis: AnalysisOperationPort = {
-    execute: (operation) => {
-      if (operation === "comment") {
-        started.resolve();
-        return late.promise;
-      }
-      return Promise.resolve(ok(createAnalysisExecution(null, provider)));
-    },
-  };
-  let settled = false;
-  const pending = inspectAddressContext(
-    analysis,
-    { address: "0x401000", document: "fixture" },
-    controller.signal,
-  ).then((result) => {
-    settled = true;
-    return result;
-  });
-  await started.promise;
-  controller.abort();
-  await Promise.resolve();
-  expect(settled).toBe(false);
-  late.resolve(err(failure));
-  const result = await pending;
+  onTestFinished(() => lease.release());
+  const result = await cancelDuringComment(new AbortController(), err(failure));
   if (result.ok) throw new Error("expected cancellation with cleanup failure");
   expect(projectAnalysisError(result.error).code).toBe("cleanup_incomplete");
   expect(result.error.cleanupResources).toEqual(["late-owner"]);
@@ -553,25 +521,13 @@ it("waits for late facet cleanup after cancellation and retains its owner", asyn
 
 it("reports cancellation after a late successful facet that ignored its signal", async () => {
   const controller = new AbortController();
-  const started = createDeferred<void>();
-  const late = createDeferred<Result<AnalysisExecution, AnalysisError>>();
-  const pending = inspectAddressContext(
-    {
-      execute: (operation) => {
-        if (operation === "comment") {
-          started.resolve();
-          return late.promise;
-        }
-        return Promise.resolve(ok(createAnalysisExecution(null, provider)));
-      },
-    },
-    { address: "0x401000", document: "fixture" },
-    controller.signal,
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
+  const result = await cancelDuringComment(
+    controller,
+    ok(createAnalysisExecution("finished", provider)),
   );
-  await started.promise;
-  controller.abort();
-  late.resolve(ok(createAnalysisExecution("finished", provider)));
-  const result = await pending;
   if (result.ok) throw new Error("expected cancellation");
   expect(projectAnalysisError(result.error).code).toBe("cancelled");
 });
@@ -597,34 +553,31 @@ it("does not start facets for an already-cancelled explicit document", async () 
 
 it("preserves a provider's cancellation for the same signal", async () => {
   const controller = new AbortController();
-  const started = createDeferred<void>();
+  const started = phaseArrival();
   const reason = { request: "controlled cancellation" };
   let providerCancellation: AnalysisCancelledError | undefined;
   const pending = inspectAddressContext(
     {
-      execute: (operation) => {
+      execute: async (operation) => {
         if (operation !== "address_name")
-          return Promise.resolve(ok(createAnalysisExecution(null, provider)));
-        started.resolve();
-        return new Promise((resolve) => {
-          controller.signal.addEventListener(
-            "abort",
-            () => {
-              providerCancellation = new AnalysisCancelledError(operation, {
-                cause: controller.signal.reason,
-                diagnostics: { owner: "controlled provider" },
-              });
-              resolve(err(providerCancellation));
-            },
-            { once: true },
-          );
+          return ok(createAnalysisExecution(null, provider));
+        started.arrive();
+        await once(controller.signal, "abort");
+        providerCancellation = new AnalysisCancelledError(operation, {
+          cause: controller.signal.reason,
+          diagnostics: { owner: "controlled provider" },
         });
+        return err(providerCancellation);
       },
     },
     { address: "0x401000", document: "fixture" },
     controller.signal,
   );
-  await started.promise;
+  onTestFinished(async () => {
+    controller.abort(reason);
+    await pending;
+  });
+  await started.reached(pending, "provider execution");
   controller.abort(reason);
   const result = await pending;
   if (result.ok) throw new Error("expected cancellation");
@@ -638,7 +591,7 @@ it.each([false, true])(
   "keeps an earlier cleanup failure primary when cancellation arrives later (cancellation cleanup=%s)",
   async (cancelCleanup) => {
     const controller = new AbortController();
-    const firstDone = createDeferred<void>();
+    const firstDone = phaseArrival();
     const failure = new AnalysisCapabilityUnavailableError(
       provider.id,
       "comment",
@@ -666,16 +619,12 @@ it.each([false, true])(
     if (cancelCleanup) cancellationLease.bindCleanupError(cancelled);
     const analysis: AnalysisOperationPort = {
       execute: async (operation) => {
-        if (operation === "address_name")
-          return new Promise((resolve) => {
-            controller.signal.addEventListener(
-              "abort",
-              () => resolve(err(cancelled)),
-              { once: true },
-            );
-          });
+        if (operation === "address_name") {
+          await once(controller.signal, "abort");
+          return err(cancelled);
+        }
         if (operation === "comment") {
-          firstDone.resolve();
+          firstDone.arrive();
           return err(failure);
         }
         return ok(createAnalysisExecution(null, provider));
@@ -686,9 +635,8 @@ it.each([false, true])(
       { address: "0x401000", document: "fixture" },
       controller.signal,
     );
-    await firstDone.promise;
-    await Promise.resolve();
-    await Promise.resolve();
+    await firstDone.reached(pending, "first cleanup failure");
+    await nextTurn();
     controller.abort();
     const result = await pending;
     if (result.ok) throw new Error("expected retained cleanup failure");
@@ -706,3 +654,79 @@ it.each([false, true])(
     );
   },
 );
+
+it.each([
+  "admission",
+  "current_document",
+  "current_address",
+  "resolve_containing_procedure",
+])(
+  "stops navigation at cancelled %s without dispatching another observation",
+  async (stage) => {
+    const controller = new AbortController();
+    const reason = { requested: stage };
+    if (stage === "admission") controller.abort(reason);
+    const calls: string[] = [];
+    const operations = [
+      "current_document",
+      "current_address",
+      "resolve_containing_procedure",
+    ];
+    const result = await getNavigationContext(
+      {
+        execute: async (operation) => {
+          calls.push(operation);
+          if (operation === stage) controller.abort(reason);
+          return ok(
+            createAnalysisExecution(
+              operation === "current_document"
+                ? "fixture"
+                : operation === "current_address"
+                  ? "0x1000"
+                  : {
+                      query_address: "0x1000",
+                      found: false,
+                      procedure: null,
+                      reason: "not_in_procedure",
+                    },
+              provider,
+            ),
+          );
+        },
+      },
+      {},
+      controller.signal,
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      error: { _tag: "AnalysisCancelledError", cause: reason },
+    });
+    expect(calls).toEqual(
+      stage === "admission"
+        ? []
+        : operations.slice(0, operations.indexOf(stage) + 1),
+    );
+  },
+);
+
+it("preserves a physical navigation failure delivered with cancellation", async () => {
+  const controller = new AbortController();
+  const failure = new AnalysisOutputError(
+    "current_address",
+    "physical observation failure",
+  );
+  const calls: string[] = [];
+  const result = await getNavigationContext(
+    {
+      execute: async (operation) => {
+        calls.push(operation);
+        controller.abort(failure);
+        return err(failure);
+      },
+    },
+    { document: "fixture" },
+    controller.signal,
+  );
+  expect(result).toEqual(err(failure));
+  expect(calls).toEqual(["current_address"]);
+});

@@ -1,3 +1,9 @@
+import type {
+  EvidenceInspectionRecords,
+  EvidenceMembershipSnapshot,
+  EvidenceOperationInspection,
+} from "../../domain/evidenceRecordSummary.js";
+import { bindSnapshotReplayExecution } from "./SessionEvidenceReuse.js";
 import type { AnalysisProfileCommitment } from "../../domain/analysisProfile.js";
 import { analysisProfilesEqual } from "../../domain/analysisProfile.js";
 import type { AnalysisSnapshot } from "../../domain/analysisSnapshot.js";
@@ -5,7 +11,12 @@ import type { BinaryTarget } from "../../domain/binaryTargetTypes.js";
 import type { Evidence } from "../../domain/evidence.js";
 import type { EvidenceBundle } from "../../domain/evidenceBundle.js";
 import type { JsonValue } from "../../domain/jsonValue.js";
-import { evidenceBundleForTarget } from "../../domain/evidenceBundle.js";
+import { NoBinaryOpenError } from "../../domain/configurationErrors.js";
+import {
+  evidenceBundleForTarget,
+  evidenceBundleForTargetSteps,
+} from "../../domain/evidenceBundle.js";
+import { dispatchQueuedInterrupts } from "../../process/queuedInterrupts.js";
 import {
   EvidenceIntegrityError,
   AnalysisSnapshotMismatchError,
@@ -13,8 +24,10 @@ import {
 import type { AnalysisError } from "../../domain/analysisErrorBase.js";
 import type { InvestigationStatistics } from "../../domain/investigationLifecycle.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
+  cancelledBy,
+  isAborted,
+  OwnerCancellation,
 } from "../../domain/analysisErrorCore.js";
 import type { UnknownRegistryError } from "../../domain/unknownRegistryError.js";
 import type {
@@ -32,13 +45,21 @@ import { err, ok, type Result } from "../../domain/result.js";
 import type {
   AnalysisExecution,
   AnalysisOperation,
+  ExecutionOptions,
   RetainedResourceScope,
-} from "../AnalysisProvider.js";
-import { AnalysisSnapshotCache } from "./AnalysisSnapshotCache.js";
+} from "../../ports/AnalysisProvider.js";
+import {
+  AnalysisSnapshotCache,
+  replaysOnlyFromImportedSnapshot,
+} from "./AnalysisSnapshotCache.js";
 import { InvestigationRecords } from "../investigation/InvestigationRecords.js";
-import { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
-import { bindRegularFileCleanup } from "../RegularFileRead.js";
+import { overwriteExceptOpenTarget } from "./openTargetOverwrite.js";
+import {
+  ArtifactResourceScope,
+  ArtifactReaderFailure,
+  type TextWriteCancellation,
+} from "../../resources/index.js";
+import { bindRegularFileCleanup } from "../../process/RegularFileRead.js";
 import {
   writeAnalysisSnapshot as writeSnapshotFile,
   readAnalysisSnapshot as readSnapshotFile,
@@ -50,10 +71,11 @@ import {
   profilelessSnapshotMismatch,
 } from "./ProfilelessNativeWorkflowSnapshot.js";
 
-const SNAPSHOT_MUTATION_RECOVERY =
-  "Export session observations through export_evidence_bundle if needed. Close the active target without saving a snapshot, then reopen it before importing or saving a snapshot.";
+const invalidatedSnapshot = (reason: string) =>
+  new EvidenceIntegrityError(reason, {
+    userMessage: `${reason}. Export session observations through export_evidence_bundle if needed. Close the active target without saving a snapshot, then reopen it before importing or saving a snapshot.`,
+  });
 
-/** A missing replay prerequisite is not an Evidence integrity failure. */
 const snapshotUnavailable = (reason: string) =>
   new AnalysisCapabilityUnavailableError(
     "rea",
@@ -69,11 +91,14 @@ const snapshotUnavailable = (reason: string) =>
 export interface ActiveAnalysisBinding {
   readonly target: BinaryTarget;
   readonly profile: AnalysisProfileCommitment | null;
-  /** Current route profile for the single profileless native dispatch workflow. */
   readonly profilelessWorkflowProfile?: AnalysisProfileCommitment;
 }
 
-/** Validated composed-workflow payload bound to the active target and profile. */
+interface SnapshotExportBinding {
+  readonly target: BinaryTarget;
+  readonly profile: AnalysisProfileCommitment;
+}
+
 export interface WorkflowSnapshotRecordInput {
   readonly operation: AnalysisOperation;
   readonly bindingProfile: AnalysisProfileCommitment;
@@ -83,7 +108,6 @@ export interface WorkflowSnapshotRecordInput {
   >[0]["execution"];
 }
 
-/** Own binary snapshots and coordinate the composed investigation records. */
 export abstract class BinarySessionRecords {
   readonly #records: InvestigationRecords;
   protected readonly fileResources = new ArtifactResourceScope();
@@ -110,7 +134,6 @@ export abstract class BinarySessionRecords {
     this.#records = records;
   }
 
-  /** Observe changes to the mutable current analysis snapshot resource. */
   onAnalysisSnapshotChanged(listener: () => void | Promise<void>): () => void {
     this.#snapshotListeners.add(listener);
     return () => this.#snapshotListeners.delete(listener);
@@ -120,10 +143,27 @@ export abstract class BinarySessionRecords {
     evidence: Evidence,
   ): Result<"added" | "duplicate", AnalysisError> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("record_evidence"));
-    const recorded = this.#records.recordEvidence(evidence);
-    if (recorded.ok && recorded.value === "added") this.#emitSnapshotChanged();
-    return recorded;
+      return err(cancelledBy("record_evidence", OwnerCancellation.ownerClosed));
+    const recorded = this.#records.recordEvidenceWithMetadata(evidence);
+    if (!recorded.ok) return recorded;
+    this.#snapshot.refreshEvidenceMetadata(recorded.value.replacements);
+    if (
+      recorded.value.disposition === "added" ||
+      recorded.value.replacements.length > 0
+    )
+      this.#emitSnapshotChanged();
+    return ok(recorded.value.disposition);
+  }
+
+  admitRecoveryObservation(
+    input: unknown,
+    operation: string,
+    additional: {
+      readonly valueBytes: number;
+      readonly serializedUtf16Bytes: number;
+    },
+  ): Result<void, AnalysisError> {
+    return this.#records.admitRecoveryObservation(input, operation, additional);
   }
 
   hasEvidence(evidenceId: string): boolean {
@@ -134,37 +174,78 @@ export abstract class BinarySessionRecords {
     return this.#records.evidenceById(evidenceId);
   }
 
-  /** Borrow immutable investigation Evidence without copying a complete graph. */
   evidenceForAnalysis(evidenceId: string): Evidence | undefined {
     return this.#records.evidenceForAnalysis(evidenceId);
+  }
+
+  recordsForAnalysis(): readonly Evidence[] {
+    return this.#records.recordsForAnalysis();
   }
 
   exportEvidenceBundle(): EvidenceBundle {
     return this.#records.exportEvidenceBundle();
   }
 
-  /** Borrow the record owner's immutable bundle for read-only workflows. */
+  evidenceInspectionRecords(operation?: string): EvidenceInspectionRecords {
+    return this.#records.evidenceInspectionRecords(operation);
+  }
+
+  evidenceInspectionRecordsSteps(
+    checkpoint: () => boolean,
+  ): Generator<void, EvidenceInspectionRecords> {
+    return this.#records.evidenceInspectionRecordsSteps(checkpoint);
+  }
+
+  evidenceOperationInspectionSteps(
+    operation: string,
+    checkpoint: () => boolean,
+  ): Generator<void, EvidenceOperationInspection> {
+    return this.#records.evidenceOperationInspectionSteps(
+      operation,
+      checkpoint,
+    );
+  }
+
+  captureEvidenceMembership(): EvidenceMembershipSnapshot {
+    return this.#records.captureEvidenceMembership();
+  }
+
+  ownsEvidenceMembership(records: readonly Evidence[]): boolean {
+    return this.#records.ownsEvidenceMembership(records);
+  }
+
   immutableEvidenceBundle(): EvidenceBundle {
     return this.#records.immutableEvidenceBundle();
   }
 
-  /** Read one snapshot while retaining failed descriptors under this session. */
+  snapshotEvidenceBundle(operation: string, signal?: AbortSignal) {
+    return this.#records.snapshotEvidenceBundle(operation, signal);
+  }
+
   readAnalysisSnapshot(path: string, signal?: AbortSignal) {
     return readSnapshotFile(path, signal, this.fileResources);
   }
 
-  /** Persist one provider-neutral snapshot under this session's resource owner. */
   writeAnalysisSnapshot(
     snapshot: AnalysisSnapshot,
     path: string,
     overwrite: boolean,
+    cancellation?: TextWriteCancellation,
   ): Promise<
     Result<{ readonly path: string; readonly bytes: number }, AnalysisError>
   > {
-    return writeSnapshotFile(snapshot, path, overwrite, this.fileResources);
+    return writeSnapshotFile(
+      snapshot,
+      path,
+      overwriteExceptOpenTarget(
+        overwrite,
+        this.activeAnalysisBinding()?.target,
+      ),
+      this.fileResources,
+      { recovery: { operation: "close_binary" }, cancellation },
+    );
   }
 
-  /** Retry retained target reads and snapshot files at the owning session shutdown. */
   async closeFileResources(): Promise<Result<null, AnalysisError>> {
     try {
       await this.fileResources.retryCleanup();
@@ -187,10 +268,53 @@ export abstract class BinarySessionRecords {
 
   importEvidenceBundle(
     bundle: unknown,
-  ): Result<EvidenceImportReceipt, AnalysisError> {
+  ): Result<EvidenceImportReceipt, AnalysisError>;
+  importEvidenceBundle(
+    bundle: unknown,
+    signal: AbortSignal | undefined,
+  ):
+    | Result<EvidenceImportReceipt, AnalysisError>
+    | Promise<Result<EvidenceImportReceipt, AnalysisError>>;
+  importEvidenceBundle(
+    bundle: unknown,
+    signal?: AbortSignal,
+  ):
+    | Result<EvidenceImportReceipt, AnalysisError>
+    | Promise<Result<EvidenceImportReceipt, AnalysisError>> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("import_evidence_bundle"));
-    const imported = this.#records.mergeEvidenceBundle(bundle);
+      return err(
+        cancelledBy("import_evidence_bundle", OwnerCancellation.ownerClosed),
+      );
+    return signal === undefined
+      ? this.#completeEvidenceImport(this.#records.mergeEvidenceBundle(bundle))
+      : this.#importEvidenceBundleForRequest(bundle, signal);
+  }
+
+  async #importEvidenceBundleForRequest(
+    bundle: unknown,
+    signal: AbortSignal,
+  ): Promise<Result<EvidenceImportReceipt, AnalysisError>> {
+    const steps = this.#records.mergeEvidenceBundleSteps(bundle);
+    try {
+      while (!signal.aborted && !this.#investigationDisposed) {
+        const step = steps.next();
+        if (step.done) return this.#completeEvidenceImport(step.value);
+        await dispatchQueuedInterrupts();
+      }
+      return err(
+        cancelledBy(
+          "import_evidence_bundle",
+          signal.aborted ? signal : OwnerCancellation.ownerClosed,
+        ),
+      );
+    } finally {
+      steps.return(undefined as never);
+    }
+  }
+
+  #completeEvidenceImport(
+    imported: ReturnType<InvestigationRecords["mergeEvidenceBundle"]>,
+  ): Result<EvidenceImportReceipt, AnalysisError> {
     if (!imported.ok) return imported;
     this.#snapshot.refreshEvidenceMetadata(imported.value.replacements);
     if (imported.value.changed) this.#emitSnapshotChanged();
@@ -203,15 +327,64 @@ export abstract class BinarySessionRecords {
 
   protected abstract activeAnalysisBinding(): ActiveAnalysisBinding | undefined;
 
-  exportAnalysisSnapshot(): Result<AnalysisSnapshot, AnalysisError> {
+  exportAnalysisSnapshot(
+    ownership?: "immutable",
+  ): Result<AnalysisSnapshot, AnalysisError> {
+    const binding = this.snapshotExportBinding();
+    if (!binding.ok) return binding;
+    const { target, profile } = binding.value;
+    const evidence = evidenceBundleForTarget(
+      this.immutableEvidenceBundle(),
+      target.sha256,
+      "immutable",
+    );
+    return this.#snapshot.export(target, profile, evidence, ownership);
+  }
+
+  async prepareAnalysisSnapshot(
+    operation: string,
+    signal?: AbortSignal,
+  ): Promise<Result<AnalysisSnapshot, AnalysisError>> {
+    const binding = this.snapshotExportBinding();
+    if (!binding.ok) return binding;
+    const evidence = await this.snapshotEvidenceBundle(operation, signal);
+    if (!evidence.ok) return evidence;
+    const { target, profile } = binding.value;
+    const steps = evidenceBundleForTargetSteps(
+      evidence.value,
+      target.sha256,
+      "immutable",
+      signal !== undefined,
+    );
+    try {
+      while (!isAborted(signal)) {
+        const step = steps.next();
+        if (step.done) {
+          if (isAborted(signal)) break;
+          return this.#snapshot.export(
+            target,
+            profile,
+            step.value,
+            "immutable",
+          );
+        }
+        await dispatchQueuedInterrupts();
+      }
+      return err(cancelledBy(operation, signal));
+    } finally {
+      steps.return(undefined as never);
+    }
+  }
+
+  protected snapshotExportBinding(): Result<
+    SnapshotExportBinding,
+    AnalysisError
+  > {
     const active = this.activeAnalysisBinding();
     if (this.#snapshotInvalidated)
       return err(
-        new EvidenceIntegrityError(
+        invalidatedSnapshot(
           "Analysis snapshots are unavailable because analysis metadata may have changed",
-          {
-            userMessage: `Analysis snapshots are unavailable because analysis metadata may have changed. ${SNAPSHOT_MUTATION_RECOVERY}`,
-          },
         ),
       );
     const target = active?.target;
@@ -239,31 +412,23 @@ export abstract class BinarySessionRecords {
           "The active session does not have a supported snapshot binding with replayable workflow observations for this target.",
         ),
       );
-    return this.#snapshot.export(
-      target,
-      profile,
-      target === undefined
-        ? this.#records.exportEvidenceBundle()
-        : evidenceBundleForTarget(
-            this.#records.exportEvidenceBundle(),
-            target.sha256,
-          ),
-    );
+    if (target === undefined || profile === undefined)
+      return err(new NoBinaryOpenError());
+    return ok({ target, profile });
   }
 
   importAnalysisSnapshot(
     snapshot: AnalysisSnapshot,
   ): Result<number, AnalysisError> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("import_analysis_snapshot"));
+      return err(
+        cancelledBy("import_analysis_snapshot", OwnerCancellation.ownerClosed),
+      );
     const active = this.activeAnalysisBinding();
     if (active !== undefined && this.#snapshotInvalidated)
       return err(
-        new EvidenceIntegrityError(
+        invalidatedSnapshot(
           "Analysis snapshots cannot be imported because analysis metadata may have changed",
-          {
-            userMessage: `Analysis snapshots cannot be imported because analysis metadata may have changed. ${SNAPSHOT_MUTATION_RECOVERY}`,
-          },
         ),
       );
     const profile = active?.profile ?? active?.profilelessWorkflowProfile;
@@ -321,11 +486,34 @@ export abstract class BinarySessionRecords {
     parameters: Readonly<
       Record<string, import("../../domain/jsonValue.js").JsonValue>
     >,
+    context?: ExecutionOptions["snapshotContext"],
   ): AnalysisExecution | undefined {
     if (this.#snapshotInvalidated) return undefined;
-    return this.#snapshot.lookup(target, profile, operation, parameters, (id) =>
-      this.evidenceForAnalysis(id),
+    if (
+      !this.#snapshot.holdsImportedSnapshot &&
+      replaysOnlyFromImportedSnapshot(operation, parameters, context)
+    )
+      return undefined;
+    const replay = this.#snapshot.lookup(
+      target,
+      profile,
+      operation,
+      parameters,
+      (id) => this.evidenceForAnalysis(id),
     );
+    if (replay?.evidenceId === undefined) return replay;
+    const source = this.evidenceForAnalysis(replay.evidenceId);
+    return source === undefined
+      ? replay
+      : bindSnapshotReplayExecution(replay, source);
+  }
+
+  protected snapshotRecordingRefusal(
+    input: Parameters<AnalysisSnapshotCache["recordingRefusal"]>[0],
+  ): string | undefined {
+    return this.#snapshotInvalidated
+      ? "a metadata write in this session invalidated its snapshot"
+      : this.#snapshot.recordingRefusal(input);
   }
 
   protected recordSnapshot(
@@ -336,7 +524,6 @@ export abstract class BinarySessionRecords {
     this.#emitSnapshotChanged();
   }
 
-  /** Retain one derived workflow result alongside its provider cache entries. */
   recordWorkflowSnapshot(
     input: WorkflowSnapshotRecordInput,
   ): Result<null, EvidenceIntegrityError> {
@@ -402,26 +589,23 @@ export abstract class BinarySessionRecords {
     this.#emitSnapshotChanged();
   }
 
-  /** Clear replay and engine invalidation state when the engine is retired. */
   protected clearEngineRecords(): void {
     this.#snapshot.clear();
     this.#snapshotInvalidated = false;
     this.#emitSnapshotChanged();
   }
 
-  /** End investigation history without making mutated engine state replayable again. */
   protected clearInvestigationRecords(): void {
     this.#records.clear();
     this.clearSnapshot();
   }
 
-  /** Terminal runtime disposal also seals direct record-port writes. */
   protected disposeInvestigationRecords(): void {
     this.#investigationDisposed = true;
     this.clearInvestigationRecords();
   }
 
-  protected investigationStatistics(): InvestigationStatistics {
+  investigationStatistics(): InvestigationStatistics {
     const statistics = this.#records.statistics();
     return {
       evidence_records: statistics.evidenceRecords,
@@ -454,7 +638,7 @@ export abstract class BinarySessionRecords {
     input: RecordUnknownInput,
   ): Result<ResidualUnknown, AnalysisError> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("record_unknown"));
+      return err(cancelledBy("record_unknown", OwnerCancellation.ownerClosed));
     const target = this.activeAnalysisBinding()?.target;
     const recorded = this.#records.recordUnknown(input, target);
     if (recorded.ok) this.#emitSnapshotChanged();
@@ -466,7 +650,12 @@ export abstract class BinarySessionRecords {
     input: RecordUnknownInput,
   ): Result<ResidualUnknown | null, AnalysisError> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("record_evidence_with_unknown"));
+      return err(
+        cancelledBy(
+          "record_evidence_with_unknown",
+          OwnerCancellation.ownerClosed,
+        ),
+      );
     const recorded = this.#records.recordEvidenceWithUnknown(evidence, input);
     if (recorded.ok) this.#emitSnapshotChanged();
     return recorded;
@@ -476,7 +665,7 @@ export abstract class BinarySessionRecords {
     input: UpdateUnknownInput,
   ): Result<ResidualUnknown, AnalysisError> {
     if (this.#investigationDisposed)
-      return err(new AnalysisCancelledError("update_unknown"));
+      return err(cancelledBy("update_unknown", OwnerCancellation.ownerClosed));
     const target = this.activeAnalysisBinding()?.target;
     const updated = this.#records.updateUnknown(input, target);
     if (updated.ok) this.#emitSnapshotChanged();
@@ -495,6 +684,20 @@ export abstract class BinarySessionRecords {
 
   listUnknownsPage(query: UnknownQuery = {}): UnknownPage {
     return this.#records.listUnknownsPage(query);
+  }
+
+  listUnknownsPageForRequest(
+    query: UnknownQuery,
+    signal: AbortSignal,
+  ): Promise<Result<UnknownPage, AnalysisError>> {
+    return this.#records.listUnknownsPageForRequest(query, signal);
+  }
+
+  listUnresolvedUnknownIds(
+    prefix: string,
+    signal?: AbortSignal,
+  ): Promise<string[]> {
+    return this.#records.listUnresolvedUnknownIds(prefix, signal);
   }
 
   verifyUnknownResolution(unknownId: string): Result<

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
-import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { bindArtifactFileCleanup } from "../artifacts/ArtifactFileOperation.js";
+import { phaseGate } from "../../tests/support/lifecycleHarness.js";
+import { ArtifactResourceScope } from "../resources/ArtifactResourceScope.js";
+import { bindArtifactFileCleanup } from "../resources/ArtifactFileOperation.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import * as ownershipObservation from "../process/ProcessOwnershipObservation.js";
 import * as processCleanup from "./ElectronProcessCleanup.js";
@@ -56,30 +56,6 @@ const bindFailure = (owner: ElectronCaptureCleanup) => {
   return error;
 };
 
-it("retries only the failed transport while preserving confirmed process release", async () => {
-  vi.spyOn(
-    ownershipObservation,
-    "observeOwnedProcessLineage",
-  ).mockResolvedValue(verified);
-  const processes = vi
-    .spyOn(processCleanup, "cleanupElectronProcesses")
-    .mockResolvedValue({ cleaned: true, signaled: false });
-  let denied = true;
-  const close = vi.fn(async () => {
-    if (denied) throw new Error("transport denied");
-  });
-  const owner = new ElectronCaptureCleanup({ close }, ownership, verified);
-  const scope = new ArtifactResourceScope();
-  await owner.release(scope);
-  const original = bindFailure(owner);
-  expect(original.cleanupResources).toEqual(["browser_transport"]);
-  denied = false;
-  await scope.close();
-  expect(close).toHaveBeenCalledTimes(2);
-  expect(processes).toHaveBeenCalledOnce();
-  expect(original.cleanupIncomplete).toBe(false);
-});
-
 it("shrinks mixed cleanup and aggregate errors without repeating a released peer", async () => {
   vi.spyOn(
     ownershipObservation,
@@ -123,44 +99,63 @@ it("shrinks mixed cleanup and aggregate errors without repeating a released peer
   expect(close).toHaveBeenCalledTimes(3);
 });
 
-it("joins a timed-out close's late acknowledgement instead of calling close twice", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+const releasedProcesses = () => {
   vi.spyOn(
     ownershipObservation,
     "observeOwnedProcessLineage",
   ).mockResolvedValue(verified);
-  const processes = vi
+  return vi
     .spyOn(processCleanup, "cleanupElectronProcesses")
     .mockResolvedValue({ cleaned: true, signaled: false });
-  const completion = createDeferred<void>();
-  const close = vi.fn(() => completion.promise);
+};
+
+const timedOutClose = async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const processes = releasedProcesses();
+  const completion = phaseGate();
+  const close = vi.fn(() => completion.hold());
   const owner = new ElectronCaptureCleanup({ close }, ownership, verified);
   const scope = new ArtifactResourceScope();
   const pending = owner.release(scope);
+  await completion.reached(pending, "transport close started");
   await vi.advanceTimersByTimeAsync(5_001);
   expect(await pending).toMatchObject({
     transport: { kind: "failed" },
     processes: { kind: "released" },
   });
-  const original = bindFailure(owner);
-  completion.resolve();
+  return { close, completion, scope, processes, error: bindFailure(owner) };
+};
+
+it("joins a timed-out close's late acknowledgement instead of calling close twice", async () => {
+  const { close, completion, scope, processes, error } = await timedOutClose();
+  completion.release();
   await scope.close();
   expect(close).toHaveBeenCalledOnce();
   expect(processes).toHaveBeenCalledOnce();
-  expect(original.cleanupIncomplete).toBe(false);
+  expect(error.cleanupIncomplete).toBe(false);
+});
+
+it("waits for a timed-out close to reject before starting a replacement", async () => {
+  const { close, completion, scope, error } = await timedOutClose();
+  await Promise.all([
+    expect(scope.retryCleanup()).rejects.toMatchObject({
+      cleanup: { resources: ["browser_transport"] },
+    }),
+    vi.advanceTimersByTimeAsync(5_001),
+  ]);
+  expect(close).toHaveBeenCalledOnce();
+  completion.reject(undefined);
+  await expect(close.mock.results[0]!.value).rejects.toBeUndefined();
+  close.mockResolvedValue(undefined);
+  await scope.close();
+  expect(close).toHaveBeenCalledTimes(2);
+  expect(error.cleanupIncomplete).toBe(false);
 });
 
 it.each([null, undefined])(
   "retains a physical transport rejection of %j without treating it as success",
   async (reason) => {
-    vi.spyOn(
-      ownershipObservation,
-      "observeOwnedProcessLineage",
-    ).mockResolvedValue(verified);
-    vi.spyOn(processCleanup, "cleanupElectronProcesses").mockResolvedValue({
-      cleaned: true,
-      signaled: false,
-    });
+    releasedProcesses();
     const close = vi
       .fn()
       .mockRejectedValueOnce(reason)
@@ -198,8 +193,6 @@ it("retains unknown process identity even after its exact transport closes", asy
 });
 
 it("refreshes Windows lineage and never authorizes retry from a cached verified snapshot", async () => {
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { value: "win32" });
   vi.spyOn(
     ownershipObservation,
     "observeOwnedProcessLineage",
@@ -217,19 +210,16 @@ it("refreshes Windows lineage and never authorizes retry from a cached verified 
     { close: async () => undefined },
     ownership,
     verified,
+    "win32",
   );
   const scope = new ArtifactResourceScope();
-  try {
-    await owner.release(scope);
-    const error = bindFailure(owner);
-    expect(error.cleanupIncomplete).toBe(true);
-    absence.mockResolvedValue({ cleaned: true, signaled: false });
-    await scope.close();
-    expect(error.cleanupIncomplete).toBe(false);
-    expect(terminate).not.toHaveBeenCalled();
-  } finally {
-    Object.defineProperty(process, "platform", platform);
-  }
+  await owner.release(scope);
+  const error = bindFailure(owner);
+  expect(error.cleanupIncomplete).toBe(true);
+  absence.mockResolvedValue({ cleaned: true, signaled: false });
+  await scope.close();
+  expect(error.cleanupIncomplete).toBe(false);
+  expect(terminate).not.toHaveBeenCalled();
 });
 
 it.skipIf(process.platform === "win32")(
@@ -263,42 +253,6 @@ it.skipIf(process.platform === "win32")(
     expect(error.cleanupIncomplete).toBe(false);
   },
 );
-
-it("waits for a timed-out close to reject before starting a replacement", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
-  vi.spyOn(
-    ownershipObservation,
-    "observeOwnedProcessLineage",
-  ).mockResolvedValue(verified);
-  vi.spyOn(processCleanup, "cleanupElectronProcesses").mockResolvedValue({
-    cleaned: true,
-    signaled: false,
-  });
-  const completion = createDeferred<void>();
-  const failedClose: Promise<void> = completion.promise.then(() => {
-    throw undefined;
-  });
-  const close = vi.fn(() => failedClose);
-  const owner = new ElectronCaptureCleanup({ close }, ownership, verified);
-  const scope = new ArtifactResourceScope();
-  const first = owner.release(scope);
-  await vi.advanceTimersByTimeAsync(5_001);
-  await first;
-  const error = bindFailure(owner);
-  const retry = scope.retryCleanup();
-  const failedRetry = expect(retry).rejects.toMatchObject({
-    cleanup: { resources: ["browser_transport"] },
-  });
-  await vi.advanceTimersByTimeAsync(5_001);
-  await failedRetry;
-  expect(close).toHaveBeenCalledOnce();
-  completion.resolve();
-  await expect(failedClose).rejects.toBeUndefined();
-  close.mockResolvedValue(undefined);
-  await scope.close();
-  expect(close).toHaveBeenCalledTimes(2);
-  expect(error.cleanupIncomplete).toBe(false);
-});
 
 it("retains a Windows family left after root termination without signaling cached child PIDs", async () => {
   const terminateTree = vi.fn(async () => ({

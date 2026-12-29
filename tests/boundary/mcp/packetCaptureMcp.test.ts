@@ -1,10 +1,11 @@
+import { advertisedMcpToolSchemas } from "../../fixtures/advertisedMcpTool.js";
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { createEvidence } from "../../../src/domain/evidence.js";
 import { AnalysisCancelledError } from "../../../src/domain/analysisErrorCore.js";
 import { ProviderCleanupError } from "../../../src/domain/providerCleanupError.js";
 import { PacketCaptureService } from "../../../src/application/captures/PacketCaptureService.js";
 import { err } from "../../../src/domain/result.js";
 import { expect, it, onTestFinished } from "vitest";
-import { Ajv2020 } from "ajv/dist/2020.js";
 import { createApplicationMcpHarness } from "../../fixtures/applicationMcpHarness.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { parseMcpEvidenceBundle } from "../../fixtures/mcpEvidenceBundle.js";
@@ -16,16 +17,11 @@ it.each(["inspect_packet_capture", "inspect_packet_fields"])(
       serverOptions: { environment: {} },
     });
     onTestFinished(harness.close);
-    const tool = (await harness.client.listTools()).tools.find(
-      (tool) => tool.name === name,
-    );
-    if (tool?.outputSchema === undefined)
-      throw new Error("Capture tool missing");
-    const ajv = new Ajv2020({ strict: false, validateFormats: false });
-    const inputSchema: Record<string, unknown> = tool.inputSchema;
-    const outputSchema: Record<string, unknown> = tool.outputSchema;
-    expect(ajv.validateSchema(inputSchema)).toBe(true);
-    expect(ajv.validateSchema(outputSchema)).toBe(true);
+    const {
+      ajv,
+      inputSchema,
+      advertised: tool,
+    } = await advertisedMcpToolSchemas(harness.client, name);
     const input =
       name === "inspect_packet_fields"
         ? { query: "usb" }
@@ -66,7 +62,7 @@ it.each(["cancelled", "cleanup"])(
       fields: ["ip.addr"],
     };
     const evidence = createEvidence(
-      undefined,
+      unknownTarget("not-observed"),
       { id: "fixture", name: "Completed capture fixture", version: "1" },
       {
         operation: "inspect_packet_capture",

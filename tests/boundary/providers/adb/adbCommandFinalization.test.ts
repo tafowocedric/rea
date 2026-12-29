@@ -1,6 +1,7 @@
+import { HOST_PLATFORM } from "../../../../src/platform/HostPlatform.js";
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
+import { afterAll, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 
 import { runAdbCapture } from "../../../../src/adb/AdbCommand.js";
 import {
@@ -16,38 +17,38 @@ import { AdbProvider } from "../../../../src/adb/AdbProvider.js";
 import { parseEvidence } from "../../../../src/domain/evidence.js";
 import { projectAnalysisError } from "../../../../src/domain/analysisErrorProjection.js";
 import { AnalysisTimeoutError } from "../../../../src/domain/analysisErrorCore.js";
+import { OwnedCommandFailure } from "../../../../src/process/OwnedCommand.js";
+import { ArtifactResourceScope } from "../../../../src/resources/index.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
+import { waitFor } from "../../../support/testWait.js";
 
 const hooks = vi.hoisted(() => ({
   afterCommand: undefined as (() => void) | undefined,
   failure: undefined as unknown,
+  timeoutMs: undefined as number | undefined,
+  requestedTimeoutMs: undefined as number | undefined,
 }));
 
-vi.mock("../../../../src/process/ExecFileOutput.js", async (importOriginal) => {
+vi.mock("../../../../src/adb/AdbProcess.js", async (importOriginal) => {
   const actual =
-    await importOriginal<
-      typeof import("../../../../src/process/ExecFileOutput.js")
-    >();
+    await importOriginal<typeof import("../../../../src/adb/AdbProcess.js")>();
   return {
     ...actual,
-    execFileBytes: async (...args: Parameters<typeof actual.execFileBytes>) => {
-      try {
-        return await actual.execFileBytes(...args);
-      } catch (cause: unknown) {
-        hooks.failure = cause;
-        throw cause;
-      } finally {
-        hooks.afterCommand?.();
-      }
-    },
-    execFileOutput: async (
-      ...args: Parameters<typeof actual.execFileOutput>
+    runAdbProcess: async (
+      ...[host, arguments_, limits, signal]: Parameters<
+        typeof actual.runAdbProcess
+      >
     ) => {
+      hooks.requestedTimeoutMs = limits.timeoutMs;
       try {
-        return await actual.execFileOutput(...args);
-      } catch (cause: unknown) {
-        hooks.failure = cause;
-        throw cause;
+        const outcome = await actual.runAdbProcess(
+          host,
+          arguments_,
+          { ...limits, timeoutMs: hooks.timeoutMs ?? limits.timeoutMs },
+          signal,
+        );
+        if (!outcome.ok) hooks.failure = outcome.failure.cause;
+        return outcome;
       } finally {
         hooks.afterCommand?.();
       }
@@ -58,6 +59,15 @@ vi.mock("../../../../src/process/ExecFileOutput.js", async (importOriginal) => {
 beforeEach(() => {
   hooks.afterCommand = undefined;
   hooks.failure = undefined;
+  hooks.timeoutMs = undefined;
+});
+
+const resources = new ArtifactResourceScope();
+afterAll(() => resources.close());
+
+const host = async (environment: NodeJS.ProcessEnv) => ({
+  ...(await resolveAdbBinary(environment, HOST_PLATFORM.platform)),
+  resources,
 });
 
 const capture = async (
@@ -68,7 +78,7 @@ const capture = async (
   runAdbCapture(
     "inspect_adb_device",
     { device: "device" },
-    await resolveAdbBinary({ ...process.env, REA_ADB_PATH: process.execPath }),
+    await host({ ...process.env, REA_ADB_PATH: process.execPath }),
     ["-e", script],
     limits,
     signal,
@@ -76,7 +86,6 @@ const capture = async (
 
 const failureOf = async (result: ReturnType<typeof capture>) => {
   const completed = await result;
-  expect(completed.ok).toBe(false);
   if (completed.ok) throw new Error("Expected command failure");
   return completed.error;
 };
@@ -88,7 +97,7 @@ test.each([
   },
   {
     script: "process.stderr.write('device unauthorized'); process.exitCode=1",
-    tag: "AnalysisUnsupportedTargetError",
+    tag: "AnalysisTargetFailureError",
   },
   {
     script: "setInterval(()=>{},1000)",
@@ -118,7 +127,7 @@ test("hands completed bytes to the consuming provider after a late abort", async
     await capture("process.stdout.write('observed')", controller.signal),
   ).toEqual({
     ok: true,
-    value: { stdout: Buffer.from("observed"), stderr: Buffer.alloc(0) },
+    value: { stdout: Buffer.from("observed"), stderr: "" },
   });
 });
 
@@ -132,16 +141,17 @@ test("retains the command owner's exact cancellation reason after active process
     { timeoutMs: 5000, maxOutputBytes: 1024 },
   );
   try {
-    await vi.waitFor(async () =>
+    await waitFor(async () =>
       expect(await readFile(ready, "utf8")).toBe("ready"),
     );
     controller.abort(null);
     const error = await failureOf(pending);
     expect(error._tag).toBe("AnalysisCancelledError");
     expect(error.cause).toBeNull();
+    expect(hooks.failure).toBeInstanceOf(OwnedCommandFailure);
     expect(hooks.failure).toMatchObject({
-      _tag: "ExecFileOutputCancelledError",
-      cause: null,
+      reason: "cancelled",
+      cancellation: { reason: null },
     });
   } finally {
     controller.abort(null);
@@ -155,17 +165,17 @@ const clientScript = async (source: string) => {
   await writeFile(binary, `#!${process.execPath}\n${source}\n`, {
     mode: 0o755,
   });
-  return resolveAdbBinary({ ...process.env, REA_ADB_PATH: binary });
+  return host({ ...process.env, REA_ADB_PATH: binary });
 };
 const nativeClientTest = test.skipIf(process.platform === "win32");
 
-test.each([null, "caller stopped", new Error("caller stopped")] as const)(
+test.each([null, new Error("caller stopped")] as const)(
   "keeps exact %s cancellation before version-probe admission",
   async (reason) => {
     const controller = new AbortController();
     controller.abort(reason);
     const error: unknown = await inspectAdbClient(
-      await resolveAdbBinary({ REA_ADB_PATH: process.execPath }),
+      await host({ REA_ADB_PATH: process.execPath }),
       controller.signal,
     ).catch((cause: unknown) => cause);
     expect(error).toMatchObject({
@@ -191,7 +201,6 @@ nativeClientTest(
       operation: "inspect_adb_client",
       input: {},
     });
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected capture overflow");
     expect(projectAnalysisError(result.error)).toMatchObject({
       code: "resource_constraint",
@@ -210,7 +219,7 @@ nativeClientTest(
     const controller = new AbortController();
     hooks.afterCommand = () => controller.abort(null);
     const error: unknown = await inspectAdbClient(
-      await resolveAdbBinary({ REA_ADB_PATH: join(root, "missing") }),
+      await host({ REA_ADB_PATH: join(root, "missing") }),
       controller.signal,
     ).catch((cause: unknown) => cause);
     expect(error).toMatchObject({
@@ -220,11 +229,7 @@ nativeClientTest(
   },
 );
 
-nativeClientTest.each([
-  null,
-  "caller stopped",
-  new Error("caller stopped"),
-] as const)(
+nativeClientTest.each([null, new Error("caller stopped")] as const)(
   "retains completed client Evidence and exact %s reason at application completion",
   async (reason) => {
     const selection = await clientScript(
@@ -241,7 +246,6 @@ nativeClientTest.each([
       {},
       { signal: controller.signal },
     );
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected completion cancellation");
     expect(result.error._tag).toBe("AnalysisCancelledError");
     expect(result.error.cause).toBe(reason);
@@ -273,13 +277,14 @@ nativeClientTest(
 );
 
 nativeClientTest.each([false, true])(
-  "projects the actual client probe deadline through provider admission (late abort: %s)",
+  "projects a client probe timeout through provider admission (late abort: %s)",
   async (lateAbort) => {
     const selection = await clientScript("setInterval(()=>{},1000)");
     const provider = new AdbProvider({
       environment: { REA_ADB_PATH: selection.binary },
     });
     onTestFinished(() => provider.close());
+    hooks.timeoutMs = 200;
     const controller = new AbortController();
     if (lateAbort)
       hooks.afterCommand = () => controller.abort("after the timeout");
@@ -287,8 +292,8 @@ nativeClientTest.each([false, true])(
       { operation: "inspect_adb_client", input: {} },
       { signal: controller.signal },
     );
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected version timeout");
+    expect(hooks.requestedTimeoutMs).toBe(10_000);
     expect(projectAnalysisError(result.error)).toMatchObject({
       code: "provider_timeout",
       retryable: true,
@@ -317,7 +322,6 @@ nativeClientTest.each([false, true])(
     expect(prerequisite.capturedOutput).toEqual(capturedOutput);
     expect(result.error.capturedOutput).toEqual(capturedOutput);
   },
-  20000,
 );
 
 nativeClientTest(
@@ -354,5 +358,4 @@ nativeClientTest(
       details: { timeout_ms: 10000 },
     });
   },
-  20000,
 );

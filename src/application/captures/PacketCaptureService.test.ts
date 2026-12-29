@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import {
   createAnalysisExecution,
   type ExecutionOptions,
-} from "../AnalysisProvider.js";
+} from "../../ports/AnalysisProvider.js";
 import { PacketCaptureService } from "./PacketCaptureService.js";
 import { createAnalysisProfile } from "../../domain/analysisProfile.js";
 import { inspectPacketCaptureInputSchema } from "../../domain/captures/packetCapture.js";
@@ -66,6 +66,7 @@ it("retains provider metadata in a late-cancellation observation", async () => {
   const relationshipCoverage = {
     status: "unknown",
     reason: "Packet relationships are not reported.",
+    limited_directions: ["callers", "callees"] as ["callers", "callees"],
   } as const;
   const execution = createAnalysisExecution(report, provider, {
     subject,
@@ -90,12 +91,12 @@ it("retains provider metadata in a late-cancellation observation", async () => {
 
   const result = await service.inspect(input, { signal: controller.signal });
 
-  expect(result.ok).toBe(false);
   if (result.ok) throw new Error("Expected late cancellation");
   expect(result.error).toMatchObject({ _tag: "AnalysisCancelledError" });
   expect(result.error.cause).toBe(reason);
   expect(result.error.partialObservation).toMatchObject({
     operation: "inspect_packet_capture",
+    normalized_result: report,
     raw_result: rawResult,
     analysis_profile: profile,
     relationship_coverage: relationshipCoverage,

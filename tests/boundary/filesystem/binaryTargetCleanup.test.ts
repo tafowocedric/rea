@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 
 import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver.js";
-import type { AnalysisOperation } from "../../../src/application/AnalysisProvider.js";
-import { RetainedRegularFileCleanupFailure } from "../../../src/application/RegularFileRead.js";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import type { AnalysisOperation } from "../../../src/ports/AnalysisProvider.js";
+import { RetainedRegularFileCleanupFailure } from "../../../src/process/RegularFileRead.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { OwnedFileHandle } from "../../../src/filesystem/OwnedFileHandle.js";
 import type { AnalysisError } from "../../../src/domain/analysisErrorBase.js";
 import { ProviderCleanupError } from "../../../src/domain/providerCleanupError.js";
@@ -16,9 +16,12 @@ import {
   createCacheProvider,
   createTestBinarySession,
 } from "../../fixtures/binarySession.js";
+import { elfNoteFixture } from "../../../src/native/elf/ElfNotes.fixture.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { observed } from "../../fixtures/analysisExecution.js";
+import { releaseOwnedCleanup } from "../../support/cleanupRelease.js";
+import { interceptFileCloses } from "../../support/interceptFileCloses.js";
 
 it.each(
   [true, false].flatMap((supported) =>
@@ -34,17 +37,14 @@ it.each(
     const resources = new ArtifactResourceScope();
     const controller = new AbortController();
     const reason = { caller: "cancel during target close" };
-    const nativeClose = OwnedFileHandle.prototype.close;
     let denied = true;
     const owners: OwnedFileHandle[] = [];
-    const close = vi
-      .spyOn(OwnedFileHandle.prototype, "close")
-      .mockImplementation(async function (this: OwnedFileHandle) {
-        owners.push(this);
-        if (cancel) controller.abort(reason);
-        if (denied) throw new Error("controlled target close denial");
-        await nativeClose.call(this);
-      });
+    interceptFileCloses(async ({ owner, close }) => {
+      owners.push(owner);
+      if (cancel) controller.abort(reason);
+      if (denied) throw new Error("controlled target close denial");
+      await close();
+    });
     try {
       const result = await parseBinaryTarget(path, {
         resources,
@@ -97,7 +97,39 @@ it.each(
     } finally {
       denied = false;
       await resources.close();
+    }
+  },
+);
+
+it.each([1, 2])(
+  "keeps the caller's function map when close %i needs a retry",
+  async (failing) => {
+    const directory = await createTestTempDirectory("rea-target-map-close-");
+    const path = join(directory, "program");
+    const map = join(directory, "map.txt");
+    await writeFile(path, elfNoteFixture({ bits: 64, type: 2 }));
+    await writeFile(map, "0x1000-0x1080=merged\n");
+    const resources = new ArtifactResourceScope();
+    let closes = 0;
+    const close = interceptFileCloses(async ({ close }) => {
+      closes += 1;
+      if (closes === failing) throw new Error("controlled close denial");
+      await close();
+    });
+    try {
+      const result = await parseBinaryTarget(path, {
+        resources,
+        functionBounds: { path: map, only: true },
+      });
+      if (!result.ok) throw result.error;
+      expect(result.value.functionBounds).toMatchObject({
+        path: map,
+        only: true,
+      });
+      expect(closes).toBe(3);
+    } finally {
       close.mockRestore();
+      await resources.close();
     }
   },
 );
@@ -110,33 +142,102 @@ it.each([true, false])(
     await writeFile(path, "target source bytes");
     const controller = new AbortController();
     const reason = "caller stopped after reading";
-    const nativeClose = OwnedFileHandle.prototype.close;
-    const close = vi
-      .spyOn(OwnedFileHandle.prototype, "close")
-      .mockImplementation(async function (this: OwnedFileHandle) {
-        await nativeClose.call(this);
-        controller.abort(reason);
+    interceptFileCloses(async ({ close }) => {
+      await close();
+      controller.abort(reason);
+    });
+    const result = await parseBinaryTarget(path, {
+      signal: controller.signal,
+    });
+    if (result.ok) throw new Error("Expected refusal or cancellation");
+    expect(result.error.cleanupIncomplete).toBe(false);
+    if (supported) {
+      expect(result.error).toMatchObject({
+        _tag: "AnalysisCancelledError",
+        cause: reason,
+        diagnostics: { completed_target: { path } },
       });
+    } else {
+      expect(result.error).toMatchObject({
+        _tag: "BinaryTargetError",
+        constraint: "file_format_rejected",
+      });
+    }
+  },
+);
+
+it.each([
+  { closeMode: "clean", cancelAt: 1 },
+  { closeMode: "retry", cancelAt: 1 },
+  { closeMode: "retry", cancelAt: 2 },
+  { closeMode: "retained", cancelAt: 1 },
+  { closeMode: "retained", cancelAt: 2 },
+  { closeMode: "retained", cancelAt: null },
+])(
+  "preserves the Info.plist descriptor outcome (close=$closeMode, cancelAt=$cancelAt)",
+  async ({ closeMode, cancelAt }) => {
+    const root = await createTestTempDirectory("rea-bundle-plist-close-");
+    const bundle = join(root, "Fixture.app");
+    const contents = join(bundle, "Contents");
+    const plist = join(contents, "Info.plist");
+    const programs = join(contents, "MacOS");
+    await mkdir(programs, { recursive: true });
+    await writeFile(
+      plist,
+      "<plist><dict><key>CFBundleExecutable</key><string>target.hop</string></dict></plist>",
+    );
+    await writeFile(join(programs, "target.hop"), "database bytes");
+
+    const resources = new ArtifactResourceScope();
+    const controller = new AbortController();
+    const reason = { caller: "cancel during bundle metadata close" };
+    const owners: OwnedFileHandle[] = [];
+    let exerciseClose = true;
+    interceptFileCloses(async ({ owner, close }) => {
+      if (exerciseClose) {
+        owners.push(owner);
+        if (owners.length === cancelAt) controller.abort(reason);
+        if (
+          closeMode === "retained" ||
+          (closeMode === "retry" && owners.length === 1)
+        )
+          throw new Error("controlled Info.plist close denial");
+      }
+      await close();
+    });
     try {
-      const result = await parseBinaryTarget(path, {
+      const result = await parseBinaryTarget(bundle, {
+        resources,
         signal: controller.signal,
       });
-      if (result.ok) throw new Error("Expected refusal or cancellation");
-      expect(result.error.cleanupIncomplete).toBe(false);
-      if (supported) {
-        expect(result.error).toMatchObject({
-          _tag: "AnalysisCancelledError",
-          cause: reason,
-          diagnostics: { completed_target: { path } },
-        });
-      } else {
-        expect(result.error).toMatchObject({
-          _tag: "BinaryTargetError",
-          constraint: "file_format_rejected",
-        });
+      if (result.ok)
+        throw new Error("Expected bundle metadata finalization failure");
+      const retainedClose = closeMode === "retained";
+      expect(result.error.cleanupIncomplete).toBe(retainedClose);
+      const selectedPlist = await realpath(plist);
+      expect(resources.cleanupResources).toEqual(
+        retainedClose ? [selectedPlist] : [],
+      );
+      expect(owners).toHaveLength(closeMode === "clean" ? 1 : 2);
+      expect(owners.every((owner) => owner === owners[0])).toBe(true);
+      if (cancelAt !== null) {
+        const primary = result.error.cleanupPrimary ?? result.error;
+        expect(primary._tag).toBe("AnalysisCancelledError");
+        expect(primary.cause).toBe(reason);
       }
+      if (retainedClose) {
+        expect(result.error.cleanup?.resources).toEqual([selectedPlist]);
+        expect(owners[0]?.handle.fd).toBeGreaterThanOrEqual(0);
+      }
+      exerciseClose = false;
+      await resources.retryCleanup();
+      expect(owners[0]?.handle.fd).toBe(-1);
+      expect(result.error.cleanupIncomplete).toBe(false);
+      expect((await parseBinaryTarget(bundle, { resources })).ok).toBe(true);
     } finally {
-      close.mockRestore();
+      exerciseClose = false;
+      await resources.close();
+      await Promise.all(owners.map((owner) => owner.close()));
     }
   },
 );
@@ -163,7 +264,7 @@ it("retries target and provider owners independently through the same MCP connec
     execute,
     close: async () => {
       if (!providerAllowed) return err(providerFailure);
-      providerFailure.resolveCleanup();
+      releaseOwnedCleanup(providerFailure);
       return ok(null);
     },
   }));
@@ -178,20 +279,14 @@ it("retries target and provider owners independently through the same MCP connec
     if (!result.ok) closeErrors.push(result.error);
     return result;
   });
-  const nativeClose = OwnedFileHandle.prototype.close;
   let fileAllowed = false;
   const owners: OwnedFileHandle[] = [];
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(async function (this: OwnedFileHandle) {
-      owners.push(this);
-      if (!fileAllowed) throw new Error("controlled target close denial");
-      await nativeClose.call(this);
-    });
+  const close = interceptFileCloses(async ({ owner, close }) => {
+    owners.push(owner);
+    if (!fileAllowed) throw new Error("controlled target close denial");
+    await close();
+  });
   try {
-    // Opening a composed session checks only already-instantiated children.
-    // Invoke the selected operation to acquire the provider owner before the
-    // next target admission creates its independently retained descriptor.
     const acquired = await harness.client.callTool({
       name: "address_name",
       arguments: { address: "0x1000", document: "fixture" },

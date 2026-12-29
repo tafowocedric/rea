@@ -1,5 +1,5 @@
+import { closeVerifierResources } from "../../scripts/lib/verifier-cleanup.mjs";
 import { parseMcpToolError } from "../fixtures/mcpToolError.js";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, onTestFinished } from "vitest";
@@ -11,6 +11,7 @@ import { createTestBinarySession } from "../fixtures/binarySession.js";
 import { writeOrderedZip } from "../fixtures/artifactEntryOrder.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { cliTest } from "../support/cli/cliFixture.js";
+import { linkFixtureClient } from "../support/mcp/mcpFixture.js";
 
 const connect = async (environment: NodeJS.ProcessEnv) => {
   const session = createTestBinarySession(() => {
@@ -24,18 +25,47 @@ const connect = async (environment: NodeJS.ProcessEnv) => {
       javascriptRecovery: createJavaScriptRecoveryProvider(environment),
     },
   );
-  const client = new Client({ name: "composition-parity", version: "1" });
-  onTestFinished(async () => {
-    await client.close();
-    await server.close();
-    await session.close();
+  const client = await linkFixtureClient(server, {
+    name: "composition-parity",
+    version: "1",
   });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
+  onTestFinished(async () => {
+    await closeVerifierResources([
+      () => client.close(),
+      () => server.close(),
+      async () => {
+        const closed = await session.close();
+        if (!closed.ok) throw closed.error;
+      },
+    ]);
+  });
   return client;
 };
+
+cliTest(
+  "rejects method mapping limits without a mapping path before opening the APK",
+  async ({ cli }) => {
+    const root = await createTestTempDirectory(
+      "rea-android-mapping-selection-",
+    );
+    const result = await cli.run({
+      arguments: [
+        "inspect-android-method",
+        join(root, "absent.apk"),
+        "org.example.Control",
+        "run",
+        "--mapping-limits",
+        '{"index_bytes":1}',
+        "--json",
+      ],
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.json).toMatchObject({
+      code: "invalid_request",
+      details: { issues: [{ path: ["mappingLimits"] }] },
+    });
+  },
+);
 
 for (const { jarConfigured, setting } of [
   { jarConfigured: false, setting: "REA_JADX_MCP_JAR" },
@@ -60,7 +90,6 @@ for (const { jarConfigured, setting } of [
       const cliResult = await cli.run({
         arguments: ["inspect-android-package", apk, "--json"],
         environment,
-        timeoutMs: 10_000,
       });
       expect(cliResult.exitCode).toBe(1);
       expect(cliResult.json).toMatchObject({ code: "capability_unavailable" });
@@ -85,7 +114,6 @@ cliTest.skipIf(process.platform === "win32")(
       const cliResult = await cli.run({
         arguments: ["inspect-android-package", apk, "--json"],
         environment: { REA_LOG_LEVEL: "silent", ...environment },
-        timeoutMs: 10_000,
       });
       expect(cliResult.exitCode).toBe(1);
       const client = await connect({ REA_LOG_LEVEL: "silent", ...environment });
@@ -140,7 +168,6 @@ cliTest.skipIf(process.platform !== "linux")(
     const cliResult = await cli.run({
       arguments: ["inspect-firmware-regions", path, "--json"],
       environment,
-      timeoutMs: 10_000,
     });
     expect(cliResult.exitCode).toBe(1);
     expect(cliResult.json).toMatchObject({ code: "capability_unavailable" });
@@ -166,10 +193,7 @@ cliTest.skipIf(process.platform !== "linux")(
       arguments: ["inspect-firmware-regions", "input.bin", "--json"],
       cwd: root,
       environment: { REA_LOG_LEVEL: "silent" },
-      timeoutMs: 10_000,
     });
-    // A relative path must pass input validation and reach the provider,
-    // which reports the missing firmware engine — not a validation error.
     expect(cliResult.exitCode).toBe(1);
     expect(cliResult.json).toMatchObject({ code: "capability_unavailable" });
   },
@@ -193,7 +217,6 @@ cliTest(
         "--json",
       ],
       environment,
-      timeoutMs: 10000,
     });
     expect(cliResult.exitCode).toBe(1);
     expect(cliResult.json).toMatchObject({ code: "capability_unavailable" });
@@ -233,7 +256,6 @@ cliTest(
           "--json",
         ],
         environment,
-        timeoutMs: 10_000,
       });
       const response = await client.callTool({
         name: "recover_javascript_sources",
@@ -319,8 +341,6 @@ cliTest.skipIf(process.platform === "win32")(
         },
       ],
     });
-    // The same provider/request now passes timeout validation and reaches the
-    // deliberately absent JAR prerequisite. No engine launch is simulated.
     expect(await inspect()).toMatchObject({
       code: "capability_unavailable",
       details: {

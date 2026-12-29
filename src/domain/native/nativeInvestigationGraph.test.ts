@@ -86,6 +86,32 @@ const graph = nativeInvestigationGraphSchema.parse({
   truncated: false,
 });
 
+const buildTappedDocument = (
+  relativePath: string,
+  objects: Readonly<Record<string, Readonly<Record<string, string>>>>,
+  destinationId = "controller",
+) =>
+  buildInterfaceBuilderAnalysis({
+    targetSha256: "b".repeat(64),
+    toolVersion: "test",
+    documents: [
+      {
+        relativePath,
+        archiveSha256: "c".repeat(64),
+        documentKind: relativePath.includes("storyboardc")
+          ? "storyboard_scene"
+          : "nib",
+        raw: {
+          "com.apple.ibtool.document.objects": objects,
+          "com.apple.ibtool.document.connections": {
+            button: [{ type: "action", label: "buildTapped:", destinationId }],
+          },
+        },
+      },
+    ],
+    limits: interfaceBuilderLimitsSchema.parse({}),
+  });
+
 describe("native investigation graph traces", () => {
   it.each(["forward", "backward"] as const)(
     "keeps both endpoints of retained edges within the %s node budget",
@@ -142,6 +168,41 @@ describe("native investigation graph traces", () => {
     expect(trace).toMatchObject({ reached_depth: 1, truncated: false });
   });
 
+  it.each(["forward", "backward"] as const)(
+    "keeps tracing after an edge to a missing node in the %s direction",
+    (direction) => {
+      const forward = direction === "forward";
+      const partial = nativeInvestigationGraphSchema.parse({
+        ...graph,
+        truncated: true,
+        edges: [
+          {
+            ...graph.edges[0],
+            id: "missing-endpoint",
+            from: forward ? "b" : "missing",
+            to: forward ? "missing" : "b",
+          },
+          ...graph.edges,
+        ],
+      });
+      const trace = traceNativeInvestigationGraph(partial, {
+        start: "b",
+        direction,
+        limits: { max_edges: forward ? 2 : 1 },
+      });
+      expect(trace.edges.map(({ id }) => id)).toEqual([forward ? "2" : "1"]);
+      expect(trace.nodes.map(({ id }) => id)).toEqual([
+        "b",
+        forward ? "c" : "a",
+      ]);
+      expect(trace).toMatchObject({
+        truncated: true,
+        reason: "edge_target_missing_from_graph",
+        reached_depth: 1,
+      });
+    },
+  );
+
   it("retains observed and inferred route edges plus unresolved dispatch", () => {
     const trace = traceNativeInvestigationGraph(graph, { start: "a" });
     expect(trace.nodes.map(({ id }) => id)).toEqual(["a", "b", "c"]);
@@ -191,7 +252,56 @@ describe("native investigation graph traces", () => {
       truncated: false,
     });
   });
+
+  it.each([
+    { start: "a", limits: {}, reason: "source_graph_truncated" },
+    { start: "missing", limits: {}, reason: "start_node_missing" },
+    { start: "a", limits: { max_depth: 0 }, reason: "max_depth_reached" },
+  ])(
+    "retains source truncation alongside $reason",
+    ({ start, limits, reason }) => {
+      const trace = traceNativeInvestigationGraph(
+        { ...graph, truncated: true },
+        { start, limits },
+      );
+      expect(trace).toMatchObject({ truncated: true, reason });
+      expect(trace.limitations).toContain(
+        "The supplied graph was truncated; relationships omitted from that source remain unknown.",
+      );
+    },
+  );
 });
+
+it.each(["forward", "backward"] as const)(
+  "reports a missing endpoint after the last eligible %s edge fills the budget",
+  (direction) => {
+    const forward = direction === "forward";
+    const partial = nativeInvestigationGraphSchema.parse({
+      ...graph,
+      truncated: true,
+      edges: [
+        graph.edges[0],
+        {
+          ...graph.edges[0],
+          id: "missing-endpoint",
+          from: forward ? "b" : "missing",
+          to: forward ? "missing" : "a",
+        },
+      ],
+    });
+    const trace = traceNativeInvestigationGraph(partial, {
+      start: forward ? "a" : "b",
+      direction,
+      limits: { max_edges: 1 },
+    });
+    expect(trace.edges.map(({ id }) => id)).toEqual(["1"]);
+    expect(trace).toMatchObject({
+      truncated: true,
+      reason: "edge_target_missing_from_graph",
+      reached_depth: 1,
+    });
+  },
+);
 
 describe("Interface Builder dispatch joins", () => {
   it.each([
@@ -206,32 +316,9 @@ describe("Interface Builder dispatch joins", () => {
   ])(
     "joins the declared $className without mixing record and implementation offsets",
     ({ className, recordOffset, existingOffset }) => {
-      const ui = buildInterfaceBuilderAnalysis({
-        targetSha256: "b".repeat(64),
-        toolVersion: "test",
-        documents: [
-          {
-            relativePath: "Main.storyboardc/scene.nib/objects.nib",
-            archiveSha256: "c".repeat(64),
-            documentKind: "storyboard_scene",
-            raw: {
-              "com.apple.ibtool.document.objects": {
-                controller: { customClass: className },
-                button: { class: "UIButton", title: "Build" },
-              },
-              "com.apple.ibtool.document.connections": {
-                button: [
-                  {
-                    type: "action",
-                    label: "buildTapped:",
-                    destinationId: "controller",
-                  },
-                ],
-              },
-            },
-          },
-        ],
-        limits: interfaceBuilderLimitsSchema.parse({}),
+      const ui = buildTappedDocument("Main.storyboardc/scene.nib/objects.nib", {
+        controller: { customClass: className },
+        button: { class: "UIButton", title: "Build" },
       });
       const recordLocation = {
         address: recordOffset === null ? "0x1000" : "0x2000",
@@ -313,46 +400,14 @@ describe("Interface Builder dispatch joins", () => {
 
 describe("Objective-C category ownership joins", () => {
   it.each([
-    {
-      className: "BuildViewController",
-      category: "BuilderActions",
-      legacy: false,
-    },
-    {
-      className: "BuildViewController(Literal)",
-      category: undefined,
-      legacy: false,
-    },
-    { className: "BuildViewController", category: undefined, legacy: true },
+    { className: "BuildViewController", category: "BuilderActions" },
+    { className: "BuildViewController(Literal)", category: undefined },
   ])(
     "matches exact instance owner $className with category $category",
-    ({ className, category, legacy }) => {
-      const ui = buildInterfaceBuilderAnalysis({
-        targetSha256: "b".repeat(64),
-        toolVersion: "test",
-        documents: [
-          {
-            relativePath: "Main.nib",
-            archiveSha256: "c".repeat(64),
-            documentKind: "nib",
-            raw: {
-              "com.apple.ibtool.document.objects": {
-                controller: { customClass: className },
-                button: { class: "UIButton" },
-              },
-              "com.apple.ibtool.document.connections": {
-                button: [
-                  {
-                    type: "action",
-                    label: "buildTapped:",
-                    destinationId: "controller",
-                  },
-                ],
-              },
-            },
-          },
-        ],
-        limits: interfaceBuilderLimitsSchema.parse({}),
+    ({ className, category }) => {
+      const ui = buildTappedDocument("Main.nib", {
+        controller: { customClass: className },
+        button: { class: "UIButton" },
       });
       const metadata = {
         objc_classes: [],
@@ -372,27 +427,16 @@ describe("Objective-C category ownership joins", () => {
             evidence,
           },
           {
-            class_name: legacy ? `${className}(BuilderActions)` : className,
+            class_name: className,
             ...(category === undefined ? {} : { category }),
             selector: "buildTapped:",
             method_type: "instance" as const,
             implementation_address: "0x1000",
             location: { address: "0x1000", file_offset: 0 },
-            decode: legacy
-              ? { status: "partial" as const, reason: "symbol_name_only" }
-              : { status: "decoded" as const, reason: null },
-            evidence: legacy
-              ? [
-                  {
-                    ...evidence[0]!,
-                    kind: "symbol" as const,
-                    description: `Provider symbol -[${className}(BuilderActions) buildTapped:]`,
-                  },
-                ]
-              : evidence,
+            decode: { status: "decoded" as const, reason: null },
+            evidence,
           },
           {
-            // A historical or binary class identity does not declare a category.
             class_name: `${className}(Legacy)`,
             selector: "buildTapped:",
             method_type: "instance" as const,
@@ -414,7 +458,7 @@ describe("Objective-C category ownership joins", () => {
       expect(joined.edges).toContainEqual(
         expect.objectContaining({
           relation: "objc_dispatch",
-          resolution: legacy ? "inferred" : "resolved",
+          resolution: "resolved",
           to: "native:function:0x1000",
         }),
       );
@@ -427,33 +471,14 @@ describe("Objective-C category ownership joins", () => {
 
 describe("placeholder dispatch joins", () => {
   it("keeps a unique selector match inferred when the receiver is only a placeholder", () => {
-    const ui = buildInterfaceBuilderAnalysis({
-      targetSha256: "b".repeat(64),
-      toolVersion: "test",
-      documents: [
-        {
-          relativePath: "Main.storyboardc/scene.nib/objects.nib",
-          archiveSha256: "c".repeat(64),
-          documentKind: "storyboard_scene",
-          raw: {
-            "com.apple.ibtool.document.objects": {
-              receiver: { class: "NSStoryboardPlaceholder" },
-              button: { class: "UIButton", title: "Build" },
-            },
-            "com.apple.ibtool.document.connections": {
-              button: [
-                {
-                  type: "action",
-                  label: "buildTapped:",
-                  destinationId: "receiver",
-                },
-              ],
-            },
-          },
-        },
-      ],
-      limits: interfaceBuilderLimitsSchema.parse({}),
-    });
+    const ui = buildTappedDocument(
+      "Main.storyboardc/scene.nib/objects.nib",
+      {
+        receiver: { class: "NSStoryboardPlaceholder" },
+        button: { class: "UIButton", title: "Build" },
+      },
+      "receiver",
+    );
     const joined = joinInterfaceBuilderDispatch(ui.graph, {
       objc_classes: [],
       objc_protocols: [],
@@ -501,32 +526,13 @@ describe("placeholder dispatch joins", () => {
 });
 
 it("counts an authored action with an unresolved receiver in dispatch coverage", () => {
-  const ui = buildInterfaceBuilderAnalysis({
-    targetSha256: "b".repeat(64),
-    toolVersion: "test",
-    limits: interfaceBuilderLimitsSchema.parse({}),
-    documents: [
-      {
-        relativePath: "Main.nib",
-        archiveSha256: "c".repeat(64),
-        documentKind: "nib",
-        raw: {
-          "com.apple.ibtool.document.objects": {
-            button: { class: "UIButton" },
-          },
-          "com.apple.ibtool.document.connections": {
-            button: [
-              {
-                type: "action",
-                label: "buildTapped:",
-                destinationId: "missing",
-              },
-            ],
-          },
-        },
-      },
-    ],
-  });
+  const ui = buildTappedDocument(
+    "Main.nib",
+    {
+      button: { class: "UIButton" },
+    },
+    "missing",
+  );
   const joined = joinInterfaceBuilderDispatch(
     ui.graph,
     objcSwiftMetadataSchema.parse({ db_save_result: null }),

@@ -1,81 +1,84 @@
 import {
+  completedStableArtifactObservation,
+  type StableArtifactSnapshot,
   projectStableArtifactFailure,
-  stableArtifactInputRecovery,
-  projectArtifactCloseFailure,
-} from "../../artifacts/StableArtifactFailure.js";
-import { isSelectedRegularFileError } from "../../filesystem/RegularFile.js";
-import { ArtifactReaderFailure } from "../../artifacts/ArtifactReader.js";
-import { readStableArtifact } from "../../artifacts/readStableArtifact.js";
-import {
+  closeArtifactScope,
+  readStableArtifact,
+  readAdmittedRange,
+  withStableArtifactHandle,
+  artifactFileCompletion,
   artifactFilePrimaryFacts,
-  type ArtifactFilePrimaryFacts,
   assertArtifactReadActive,
-  artifactFileCancellationCause,
-} from "../../artifacts/ArtifactFileOperation.js";
-import { ArtifactResourceScope } from "../../artifacts/ArtifactResourceScope.js";
-import type { AppleIpsPort } from "../../application/binaryDiagnostics/AppleIpsPort.js";
-import type { ExecutionOptions } from "../../application/AnalysisProvider.js";
-import { AnalysisError } from "../../domain/analysisErrorBase.js";
+  yieldArtifactRead,
+  ArtifactResourceScope,
+} from "../../resources/index.js";
+import { FieldReader } from "./AppleIpsFieldReader.js";
 import {
-  AnalysisAccessDeniedError,
-  AnalysisArtifactChangedError,
-  AnalysisCancelledError,
-  AnalysisInputError,
-  AnalysisResourceConstraintError,
-  AnalysisUnsupportedTargetError,
-} from "../../domain/analysisErrorCore.js";
-import {
-  MAX_INSPECT_APPLE_IPS_FILE_BYTES,
-  MAX_INSPECT_APPLE_IPS_FRAMES,
-  MAX_INSPECT_APPLE_IPS_IMAGES,
-  MAX_INSPECT_APPLE_IPS_REGISTERS,
-  MAX_INSPECT_APPLE_IPS_INTEGER_TEXT_BYTES,
-  DEFAULT_INSPECT_APPLE_IPS_INTEGER_TEXT_BYTES,
-  MAX_INSPECT_APPLE_IPS_THREADS,
+  type AppleIps,
+  appleIpsBudgetLimit,
+  type AppleIpsBudget,
   type InspectAppleIpsInput,
+  type AppleIpsPartialObservation,
 } from "../../domain/native/appleIps.js";
+import type { AppleIpsPort } from "../../ports/binaryDiagnostics/AppleIpsPort.js";
+import type { ExecutionOptions } from "../../ports/AnalysisProvider.js";
+import type { AnalysisError } from "../../domain/analysisErrorBase.js";
+import { parameterFileSizeConstraint } from "../../domain/analysisErrorCore.js";
+import {
+  isParseLimit,
+  parseLimitConstraint,
+} from "../../domain/parseFailureAnalysisError.js";
+import { classifyProviderFailure } from "../../providers/classifyProviderFailure.js";
+import { offlineArtifactFailureDialect } from "../../providers/offlineArtifactFailure.js";
+import type { LimitRef } from "../../domain/parseFailure.js";
 import { fixedAllowanceOptions } from "../../domain/fixedAllowanceRemediation.js";
-import { ProviderAdapterError } from "../../domain/providerAdapterError.js";
 import { err, ok } from "../../domain/result.js";
 import { APPLE_IPS_PROVIDER } from "../../domain/investigationProviders.js";
 import {
-  AppleIpsFormatFailure,
-  AppleIpsResourceFailure,
+  APPLE_IPS_FORMAT,
+  type AppleIpsFixedBoundary,
   type AppleIpsSelectedBoundary,
 } from "./AppleIps.errors.js";
-import { parseAppleIps } from "./AppleIpsParser.js";
+import { parseAppleIpsSteps } from "./AppleIpsParser.js";
+import { resolveAppleIpsJoin } from "./AppleIpsMachOJoin.js";
 
 const OPERATION = "inspect_apple_ips";
 
-/** Portable .ips reader over one bounded, identity-checked regular file. */
+type SelectedIpsFile = {
+  readonly path: string;
+  readonly field: "path" | "join_path";
+};
+
 export class AppleIpsProvider implements AppleIpsPort {
   readonly identity = APPLE_IPS_PROVIDER;
   readonly #resources = new ArtifactResourceScope();
 
-  async close(): Promise<void> {
-    try {
-      await this.#resources.close();
-    } catch (cause: unknown) {
-      throw projectArtifactCloseFailure(
-        cause,
-        APPLE_IPS_PROVIDER.id,
-        OPERATION,
-      );
-    }
+  close(): Promise<void> {
+    return closeArtifactScope(this.#resources, APPLE_IPS_PROVIDER, OPERATION);
   }
 
   async inspect(input: InspectAppleIpsInput, options?: ExecutionOptions) {
+    const signal = options?.signal;
+    let completedReport: AppleIps | undefined;
+    let candidateJoin: AppleIps | undefined;
+    let active: SelectedIpsFile = { path: input.path, field: "path" };
+    let completedSnapshot:
+      | StableArtifactSnapshot
+      | { readonly sha256: string; readonly bytes: number }
+      | undefined;
+    const read = new FieldReader(input.max_integer_text_bytes);
     try {
       return await this.#resources.run(async () => {
         const snapshot = await readStableArtifact(
           input.path,
           input.max_file_bytes,
-          options?.signal,
+          signal,
           undefined,
           this.#resources,
         );
-        assertArtifactReadActive(options?.signal);
-        const report = parseAppleIps(
+        completedSnapshot = snapshot;
+        assertArtifactReadActive(signal);
+        const steps = parseAppleIpsSteps(
           snapshot.bytes,
           {
             path: input.path,
@@ -83,202 +86,177 @@ export class AppleIpsProvider implements AppleIpsPort {
             bytes: snapshot.bytes.length,
           },
           input,
+          read,
         );
-        assertArtifactReadActive(options?.signal);
-        return ok(report);
-      });
+        let step;
+        try {
+          do {
+            step = steps.next();
+            if (!step.done && signal !== undefined)
+              await yieldArtifactRead(signal);
+          } while (!step.done);
+        } finally {
+          steps.return(undefined as never);
+        }
+        const report = step.value;
+        completedReport = report;
+        if (signal !== undefined) await yieldArtifactRead(signal);
+        if (input.join_path === undefined) return ok(report);
+        const joinPath = input.join_path;
+        active = { path: joinPath, field: "join_path" };
+        completedSnapshot = undefined;
+        completedReport = await withStableArtifactHandle(
+          joinPath,
+          input.max_join_bytes,
+          {
+            retainBytes: (size) => Math.min(size, 4096),
+            signal,
+            resourceScope: this.#resources,
+            onIdentity: (identity) => {
+              completedSnapshot = identity;
+            },
+          },
+          async (joinHandle) => {
+            assertArtifactReadActive(signal);
+            const readJoinRange: typeof joinHandle.readRange = (
+              offset,
+              length,
+            ) =>
+              offset >= 0 &&
+              length >= 0 &&
+              offset + length <= joinHandle.prefix.length
+                ? Promise.resolve(
+                    joinHandle.prefix.subarray(offset, offset + length),
+                  )
+                : readAdmittedRange(
+                    "IPS Mach-O join",
+                    joinHandle,
+                    offset,
+                    length,
+                  );
+            candidateJoin = {
+              ...report,
+              join: await resolveAppleIpsJoin(
+                report,
+                {
+                  path: joinPath,
+                  sha256: joinHandle.sha256,
+                  size: joinHandle.size,
+                  readRange: readJoinRange,
+                },
+                read,
+              ),
+            };
+            return candidateJoin;
+          },
+        );
+        assertArtifactReadActive(signal);
+        return ok(completedReport);
+      }, signal);
     } catch (cause) {
-      return err(appleIpsFailure(cause, input));
+      if (
+        candidateJoin !== undefined &&
+        artifactFileCompletion(cause)?.value === candidateJoin
+      )
+        completedReport = candidateJoin;
+      const facts = artifactFilePrimaryFacts(cause);
+      const primary = appleIpsFailurePrimary(facts, input, active);
+      if (completedReport !== undefined) {
+        const joinArtifact = completedStableArtifactObservation(
+          cause,
+          active.path,
+          completedSnapshot,
+        );
+        primary.retainPartialObservation(
+          active.field === "join_path" && joinArtifact !== undefined
+            ? ({
+                ...completedReport,
+                join_artifact: joinArtifact,
+              } satisfies AppleIpsPartialObservation)
+            : completedReport,
+        );
+      }
+      const failure = projectStableArtifactFailure(
+        cause,
+        primary,
+        active.path,
+        APPLE_IPS_PROVIDER.id,
+        OPERATION,
+        completedSnapshot,
+      );
+      return err(failure);
     }
   }
 }
 
-const fileSizeRemediation = (input: InspectAppleIpsInput): string =>
-  input.max_file_bytes >= MAX_INSPECT_APPLE_IPS_FILE_BYTES
-    ? `The report exceeds the ${String(MAX_INSPECT_APPLE_IPS_FILE_BYTES)}-byte input ceiling this operation accepts. This release has no runtime override. Select a smaller artifact.`
-    : `Raise max_file_bytes above ${String(input.max_file_bytes)} bytes or select a smaller artifact; the limit is the caller-selected input read budget.`;
-
 const SELECTED_BUDGETS = {
-  threads: {
-    argument: "max_threads",
-    maximum: MAX_INSPECT_APPLE_IPS_THREADS,
-    unit: "entries",
-  },
-  frames: {
-    argument: "max_frames",
-    maximum: MAX_INSPECT_APPLE_IPS_FRAMES,
-    unit: "entries",
-  },
-  images: {
-    argument: "max_images",
-    maximum: MAX_INSPECT_APPLE_IPS_IMAGES,
-    unit: "entries",
-  },
-  registers: {
-    argument: "max_registers",
-    maximum: MAX_INSPECT_APPLE_IPS_REGISTERS,
-    unit: "entries",
-  },
-  integer_text: {
-    argument: "max_integer_text_bytes",
-    maximum: MAX_INSPECT_APPLE_IPS_INTEGER_TEXT_BYTES,
-    unit: "UTF-16 bytes",
-  },
-} as const satisfies Record<
-  AppleIpsSelectedBoundary,
-  {
-    readonly argument: keyof InspectAppleIpsInput;
-    readonly maximum: number;
-    readonly unit: string;
-  }
->;
+  threads: "max_threads",
+  frames: "max_frames",
+  images: "max_images",
+  registers: "max_registers",
+  integer_text: "max_integer_text_bytes",
+} as const satisfies Record<AppleIpsSelectedBoundary, AppleIpsBudget>;
 
 const isSelectedBoundary = (
-  boundary: AppleIpsResourceFailure["boundary"],
+  boundary: string,
 ): boundary is AppleIpsSelectedBoundary =>
   Object.hasOwn(SELECTED_BUDGETS, boundary);
 
-const budgetRemediation = (
-  input: InspectAppleIpsInput,
-  boundary: AppleIpsSelectedBoundary,
-): string => {
-  const { argument, maximum, unit } = SELECTED_BUDGETS[boundary];
-  const selected = input[argument];
-  const recovery =
-    selected >= maximum
-      ? `This release has no override above the ${String(maximum)} ${unit} ceiling; select a smaller report.`
-      : `Raise ${argument} on the next call, up to ${String(maximum)} ${unit}, or select a smaller report; no restart is required.`;
-  const explanation =
-    boundary === "integer_text"
-      ? ` The default is ${String(DEFAULT_INSPECT_APPLE_IPS_INTEGER_TEXT_BYTES)} UTF-16 bytes. Conservative reservation precedes numeric conversion and address expansion; max_file_bytes and row budgets do not raise it.`
-      : "";
-  return `Effective ${argument} is ${String(selected)} ${unit}. ${recovery}${explanation}`;
+const FIXED_BOUNDARY_UNITS: Readonly<Record<AppleIpsFixedBoundary, string>> = {
+  termination_reasons: "termination reasons",
+  unlisted_keys: "keys",
+  nesting: "levels",
 };
 
-const resourceRecovery = (
-  input: InspectAppleIpsInput,
-  cause: AppleIpsResourceFailure,
-) => {
-  const { boundary } = cause;
-  return isSelectedBoundary(boundary)
+const isFixedBoundary = (name: string): name is AppleIpsFixedBoundary =>
+  Object.hasOwn(FIXED_BOUNDARY_UNITS, name);
+
+const resourceRecovery = ({ name, maximum }: LimitRef) =>
+  isSelectedBoundary(name)
     ? {
         retryable: false,
-        remediationAction: budgetRemediation(input, boundary),
+        limit: appleIpsBudgetLimit(SELECTED_BUDGETS[name], maximum),
       }
     : fixedAllowanceOptions(
-        `The IPS ${boundary.replaceAll("_", " ")} allowance of ${String(cause.maximum)}`,
+        `The IPS ${name.replaceAll("_", " ")} allowance`,
         "parser",
+        {
+          limit: maximum,
+          ...(isFixedBoundary(name)
+            ? { unit: FIXED_BOUNDARY_UNITS[name] }
+            : {}),
+        },
       );
-};
 
 const appleIpsFailurePrimary = (
-  facts: ArtifactFilePrimaryFacts,
+  facts: ReturnType<typeof artifactFilePrimaryFacts>,
   input: InspectAppleIpsInput,
+  { path, field }: SelectedIpsFile,
 ): AnalysisError => {
-  const { cause, origin } = facts;
-  if (origin === "owned-or-classified" && cause instanceof AnalysisError)
-    return cause;
-  if (
-    origin === "owned-or-classified" &&
-    cause instanceof ArtifactReaderFailure &&
-    cause.reason === "integrity"
-  )
-    return new AnalysisArtifactChangedError(
-      OPERATION,
-      input.path,
-      cause.message,
-      { cause },
-    );
-  if (
-    origin === "owned-or-classified" &&
-    cause instanceof ArtifactReaderFailure &&
-    cause.reason === "cancelled"
-  )
-    return new AnalysisCancelledError(OPERATION, {
-      cause: artifactFileCancellationCause(cause),
-    });
-  if (cause instanceof AppleIpsResourceFailure)
-    return new AnalysisResourceConstraintError(
-      OPERATION,
-      "capacity",
-      `Selected artifact ${input.path}: ${cause.message}`,
-      { boundary: cause.boundary, maximum: cause.maximum },
-      { cause, ...resourceRecovery(input, cause) },
-    );
-  if (cause instanceof AppleIpsFormatFailure)
-    return cause.kind === "unsupported"
-      ? new AnalysisUnsupportedTargetError(
+  const control = field === "path" ? "max_file_bytes" : "max_join_bytes";
+  return classifyProviderFailure(
+    facts.cause,
+    offlineArtifactFailureDialect(facts, {
+      providerId: APPLE_IPS_PROVIDER.id,
+      operation: OPERATION,
+      path,
+      description: "report",
+      field,
+      recognise: (failure) =>
+        isParseLimit(failure, APPLE_IPS_FORMAT)
+          ? parseLimitConstraint(OPERATION, "capacity", failure, {
+              ...resourceRecovery(failure.failure.limit),
+              path,
+            })
+          : undefined,
+      fileSize: (failure) =>
+        parameterFileSizeConstraint(
           OPERATION,
-          input.path,
-          cause.message,
-          { cause },
-        )
-      : new AnalysisInputError(OPERATION, { cause }, [
-          {
-            path: ["path"],
-            reason: "invalid_format",
-            message: `Selected artifact ${input.path}: ${cause.message}`,
-          },
-        ]);
-  if (
-    origin === "owned-or-classified" &&
-    cause instanceof ArtifactReaderFailure
-  ) {
-    if (cause.reason === "limit")
-      return new AnalysisResourceConstraintError(
-        OPERATION,
-        "file-size",
-        cause.message,
-        { max_file_bytes: input.max_file_bytes },
-        {
-          cause,
-          retryable: false,
-          remediationAction: fileSizeRemediation(input),
-        },
-      );
-    if (cause.reason === "path" || cause.reason === "format")
-      return new AnalysisInputError(
-        OPERATION,
-        { cause, ...stableArtifactInputRecovery(cause) },
-        [{ path: ["path"], reason: "invalid_format", message: cause.message }],
-      );
-  }
-  if (cause instanceof Error && "code" in cause) {
-    if (cause.code === "EACCES" || cause.code === "EPERM")
-      return new AnalysisAccessDeniedError(OPERATION, input.path, cause.code, {
-        cause,
-      });
-    if (isSelectedRegularFileError(cause))
-      return new AnalysisInputError(OPERATION, { cause }, [
-        {
-          path: ["path"],
-          reason: "invalid_value",
-          message: `Selected report could not be read (${String(cause.code)}): ${input.path}.`,
-        },
-      ]);
-  }
-  return new ProviderAdapterError(APPLE_IPS_PROVIDER.id, OPERATION, {
-    cause,
-    diagnostics: {
-      path: input.path,
-      reason: cause instanceof Error ? cause.message : String(cause),
-    },
-  });
-};
-
-const appleIpsFailure = (
-  cause: unknown,
-  input: InspectAppleIpsInput,
-): AnalysisError => {
-  const primary = appleIpsFailurePrimary(
-    artifactFilePrimaryFacts(cause),
-    input,
-  );
-  return projectStableArtifactFailure(
-    cause,
-    primary,
-    input.path,
-    APPLE_IPS_PROVIDER.id,
-    OPERATION,
+          failure.message,
+          appleIpsBudgetLimit(control, input[control]),
+          failure.observedBytes,
+          { cause: failure, reportedLimitContext: { selected_input: field } },
+        ),
+    }),
   );
 };

@@ -1,10 +1,11 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 
 import {
-  TOOL_FAMILY_DEFINITIONS,
-  contractsForToolFamilies,
-  toolFamilyId,
-} from "./toolFamilies.js";
+  MCP_TOOL_PACKS,
+  toolPackForFamilies,
+  toolPackFamilies,
+} from "./mcpToolPacks.js";
+import { TOOL_FAMILY_DEFINITIONS, toolFamilyId } from "./toolFamilies.js";
 import {
   registerToolFamilies,
   TOOL_FAMILY_IDS,
@@ -16,11 +17,10 @@ import type {
   enhancedOutputSchemas,
   nativeOutputSchemas,
   artifactOutputSchemas,
-  managedOutputSchemas,
-  managedWorkflowOutputSchemas,
 } from "./toolOutputSchemaGroups.js";
+import type { managedOutputSchemas } from "./managed/managedToolContracts.js";
+import type { managedWorkflowOutputSchemas } from "./managed/managedWorkflowToolContracts.js";
 
-// Catalog resolution must retain the exact schema owned by each named family.
 expectTypeOf(
   toolContract("inspect_native_instruction").outputSchema,
 ).toEqualTypeOf<typeof officialOutputSchemas.inspect_native_instruction>();
@@ -41,6 +41,41 @@ expectTypeOf(
 ).toEqualTypeOf<typeof managedWorkflowOutputSchemas.compare_managed_members>();
 
 describe("tool families", () => {
+  it("keeps complete session workflows and an accurate recovery pack for every family", () => {
+    expect(toolPackFamilies("all")).toBe(TOOL_FAMILY_IDS.join(","));
+    expect(new Set(MCP_TOOL_PACKS.map(({ id }) => id)).size).toBe(
+      MCP_TOOL_PACKS.length,
+    );
+    for (const { families } of MCP_TOOL_PACKS) {
+      expect(families).toContain("session");
+      expect(new Set(families).size).toBe(families.length);
+    }
+    expect(toolPackForFamilies(["session"])).toBeUndefined();
+    expect(toolPackForFamilies(["browser", "session"])).toBe("web");
+    for (const family of TOOL_FAMILY_IDS) {
+      for (const selected of TOOL_FAMILY_IDS) {
+        if (selected === family) continue;
+        const pack = toolPackForFamilies([selected, family]);
+        if (pack === undefined) continue;
+        expect(pack).not.toBe("all");
+        expect(toolPackFamilies(pack).split(",")).toEqual(
+          expect.arrayContaining([selected, family]),
+        );
+      }
+    }
+  });
+
+  it.each(MCP_TOOL_PACKS.filter(({ id }) => id !== "all"))(
+    "recovers the $id pack with each member first or last",
+    ({ id, families }) => {
+      for (const family of families) {
+        const rest = families.filter((member) => member !== family);
+        expect(toolPackForFamilies([family, ...rest])).toBe(id);
+        expect(toolPackForFamilies([...rest, family])).toBe(id);
+      }
+    },
+  );
+
   it("declares exactly one definition per published id", () => {
     expect(TOOL_FAMILY_DEFINITIONS.map(({ id }) => id)).toEqual([
       ...TOOL_FAMILY_IDS,
@@ -50,7 +85,7 @@ describe("tool families", () => {
   it("runs registrars in published id order", () => {
     const seen: string[] = [];
     const registrars = Object.fromEntries(
-      TOOL_FAMILY_IDS.map((id) => [
+      TOOL_FAMILY_IDS.toReversed().map((id) => [
         id,
         (): void => {
           seen.push(id);
@@ -62,32 +97,20 @@ describe("tool families", () => {
   });
 
   it("covers every contract exactly once", () => {
-    const owners = new Map<string, string[]>();
+    const names: string[] = [];
     for (const { id, contracts } of TOOL_FAMILY_DEFINITIONS)
-      for (const { name } of contracts)
-        owners.set(name, [...(owners.get(name) ?? []), id]);
-    expect([...owners].filter(([, ids]) => ids.length > 1)).toEqual([]);
-    expect([...owners.keys()].sort()).toEqual(
-      TOOL_CONTRACTS.map(({ name }) => name).sort(),
-    );
-  });
-
-  it("resolves each advertised tool to its owning family", () => {
-    for (const { name } of TOOL_CONTRACTS)
-      expect(TOOL_FAMILY_IDS).toContain(toolFamilyId(name));
+      for (const { name } of contracts) {
+        expect(toolFamilyId(name), name).toBe(id);
+        names.push(name);
+      }
+    expect(new Set(names).size).toBe(names.length);
+    expect(names.sort()).toEqual(TOOL_CONTRACTS.map(({ name }) => name).sort());
+    for (const name of [
+      "export_web_scripts",
+      "trace_web_module_imports",
+      "trace_web_source_location",
+    ] as const)
+      expect(toolFamilyId(name)).toBe("application");
     expect(toolFamilyId("not_a_tool")).toBeUndefined();
-  });
-
-  it("projects catalog contracts from a family selection", () => {
-    expect(contractsForToolFamilies(undefined)).toEqual(TOOL_CONTRACTS);
-    expect(contractsForToolFamilies(new Set())).toEqual([]);
-    const scoped = contractsForToolFamilies(new Set(["session"]));
-    expect(scoped.length).toBeGreaterThan(0);
-    expect(scoped.length).toBeLessThan(TOOL_CONTRACTS.length);
-    expect(scoped.map(({ name }) => name)).toEqual(
-      TOOL_CONTRACTS.filter(({ name }) => toolFamilyId(name) === "session").map(
-        ({ name }) => name,
-      ),
-    );
   });
 });

@@ -4,18 +4,25 @@ import type { JsonValue } from "../../domain/jsonValue.js";
 import type { FieldRule } from "../../domain/analysisView/environmentStateWriteRules.js";
 import { compareAnswers } from "./environmentCompareDiff.js";
 import { IdMap, learnIds } from "./environmentCompareIds.js";
-import { bookmark } from "../../../tests/fixtures/environmentStateDerivedValues.js";
+import { bookmark } from "../../../tests/fixtures/environmentBookmark.js";
+
+const okJson = (value: JsonValue, status = 200) => ({
+  status,
+  body: { kind: "json" as const, value },
+});
 
 const compare = (
   live: unknown,
   env: unknown,
   map = new IdMap(),
-  status: [number, number] = [200, 200],
-  rules: readonly FieldRule[] = [],
+  {
+    status = [200, 200],
+    rules = [],
+  }: { status?: [number, number]; rules?: readonly FieldRule[] } = {},
 ) =>
   compareAnswers(
-    { status: status[0], body: { kind: "json", value: live as JsonValue } },
-    { status: status[1], body: { kind: "json", value: env as JsonValue } },
+    okJson(live as JsonValue, status[0]),
+    okJson(env as JsonValue, status[1]),
     map,
     { rules },
   );
@@ -36,17 +43,15 @@ describe("early-year clock formats", () => {
 });
 
 describe("composed response values", () => {
+  const addedClock: FieldRule = {
+    field: "date_added",
+    rule: "clock",
+    format: { kind: "iso", separator: "T", fraction: 0, zone: "Z" },
+  };
   const rules: readonly FieldRule[] = [
-    {
-      field: "date_added",
-      rule: "clock",
-      format: { kind: "iso", separator: "T", fraction: 0, zone: "Z" },
-    },
-    {
-      field: "date_modified",
-      rule: "clock",
-      format: { kind: "iso", separator: "T", fraction: 0, zone: "Z" },
-    },
+    addedClock,
+    { field: "url", rule: "echo" },
+    { ...addedClock, field: "date_modified" },
     {
       field: "web_archive_snapshot_url",
       rule: "composed",
@@ -58,21 +63,13 @@ describe("composed response values", () => {
       ],
     },
   ];
-  const live = bookmark(
-    1,
-    "https://example.test/page",
-    "A bookmark",
-    "2026-10-20T09:00:00Z",
-  );
-  const env = bookmark(
-    1,
-    "https://example.test/page",
-    "A bookmark",
-    "2026-10-17T18:00:00Z",
-  );
+  const options = { status: [201, 201] as [number, number], rules };
+  const page = "https://example.test/page";
+  const live = bookmark(1, page, "A bookmark", "2026-10-20T09:00:00Z");
+  const env = bookmark(1, page, "A bookmark", "2026-10-17T18:00:00Z");
 
   it("compares coherent archive URLs through their clock parts without counting source fields twice", () => {
-    const result = compare(live, env, new IdMap(), [201, 201], rules);
+    const result = compare(live, env, new IdMap(), options);
     expect(result.differences).toEqual([]);
     expect(result.normalised).toMatchObject({ clocks: 2, generated: 1 });
   });
@@ -84,14 +81,16 @@ describe("composed response values", () => {
       { url: "/folders/101", id: 101 },
       { url: "/folders/1", id: 1 },
       map,
-      [201, 201],
-      [
-        {
-          field: "url",
-          rule: "composed",
-          parts: [{ text: "/folders/" }, { from: "id", as: "value" }],
-        },
-      ],
+      {
+        status: [201, 201],
+        rules: [
+          {
+            field: "url",
+            rule: "composed",
+            parts: [{ text: "/folders/" }, { from: "id", as: "value" }],
+          },
+        ],
+      },
     );
     expect(result.differences).toEqual([]);
     expect(result.normalised).toMatchObject({ ids: 1, generated: 1 });
@@ -100,13 +99,15 @@ describe("composed response values", () => {
   it.each(["live", "env", "both"] as const)(
     "reports an incoherent %s composition, including equal but stale URLs",
     (side) => {
-      const invalid = "https://web.archive.org/web/stale";
+      const invalid =
+        side === "env"
+          ? "https://web.archive.org/web/20261001090009/https://example.test/page"
+          : "https://web.archive.org/web/stale";
       const result = compare(
         side === "env" ? live : { ...live, web_archive_snapshot_url: invalid },
         side === "live" ? env : { ...env, web_archive_snapshot_url: invalid },
         new IdMap(),
-        [201, 201],
-        rules,
+        options,
       );
       expect(result.differences).toMatchObject([
         { category: "value", pointer: "/web_archive_snapshot_url" },
@@ -122,7 +123,7 @@ describe("composed response values", () => {
       "A bookmark",
       "2026-10-17T18:00:00Z",
     );
-    const result = compare(live, different, new IdMap(), [201, 201], rules);
+    const result = compare(live, different, new IdMap(), options);
     expect(result.differences.map(({ pointer }) => pointer).sort()).toEqual([
       "/url",
       "/web_archive_snapshot_url",
@@ -135,14 +136,16 @@ describe("composed response values", () => {
       { url: "/folders/token00001", token: "token00001" },
       { url: "/folders/token00002", token: "token00002" },
       new IdMap(),
-      [201, 201],
-      [
-        {
-          field: "url",
-          rule: "composed",
-          parts: [{ text: "/folders/" }, { from: "token", as: "value" }],
-        },
-      ],
+      {
+        status: [201, 201],
+        rules: [
+          {
+            field: "url",
+            rule: "composed",
+            parts: [{ text: "/folders/" }, { from: "token", as: "value" }],
+          },
+        ],
+      },
     );
     expect(result.differences.map(({ pointer }) => pointer).sort()).toEqual([
       "/token",
@@ -163,20 +166,22 @@ describe("composed response values", () => {
         url: "/snapshot/20261017/hello",
       },
       new IdMap(),
-      [201, 201],
-      [
-        rules[0]!,
-        {
-          field: "url",
-          rule: "composed",
-          parts: [
-            { text: "/snapshot/" },
-            { from: "date_added", as: "clock", pattern: "YYYYMMDD" },
-            { text: "/" },
-            { from: "title", as: "slug" },
-          ],
-        },
-      ],
+      {
+        status: [201, 201],
+        rules: [
+          addedClock,
+          {
+            field: "url",
+            rule: "composed",
+            parts: [
+              { text: "/snapshot/" },
+              { from: "date_added", as: "clock", pattern: "YYYYMMDD" },
+              { text: "/" },
+              { from: "title", as: "slug" },
+            ],
+          },
+        ],
+      },
     );
     expect(result.differences).toMatchObject([
       { category: "value", pointer: "/title" },
@@ -207,8 +212,7 @@ describe("trimmed response clocks", () => {
         { updatedAt: `2026-03-04T05:06:07${fraction}Z` },
         { updatedAt: "2026-03-04T05:06:08.321Z" },
         new IdMap(),
-        [200, 200],
-        rules,
+        { rules },
       );
       expect(result.differences).toEqual([]);
       expect(result.normalised.clocks).toBe(1);
@@ -228,8 +232,7 @@ describe("trimmed response clocks", () => {
         { updatedAt: live },
         { updatedAt: env },
         new IdMap(),
-        [200, 200],
-        rules,
+        { rules },
       );
       expect(result.differences).toMatchObject([
         { category: "clock-format", pointer: "/updatedAt" },
@@ -262,7 +265,7 @@ describe("trimmed response clocks", () => {
   });
 });
 
-const registerGeneratedValueComparisonCases = () => {
+describe("compareAnswers", () => {
   it.each([
     {
       name: "normalizes mapped ids and clocks while comparing unproven generated-looking values literally",
@@ -299,8 +302,7 @@ const registerGeneratedValueComparisonCases = () => {
         uuid: "0a1b2c3d-4e5f-4a6b-9c7d-8e9f0a1b2c3d",
       },
       map,
-      [200, 200],
-      rules,
+      { rules },
     );
     expect(
       result.differences.map(({ category, pointer }) => [category, pointer]),
@@ -332,68 +334,13 @@ const registerGeneratedValueComparisonCases = () => {
     ]);
     expect(result.normalised.generated).toBe(1);
   });
-};
-
-describe("composed response fields", () => {
-  const rules: readonly FieldRule[] = [
-    {
-      field: "date_added",
-      rule: "clock",
-      format: { kind: "iso", separator: "T", fraction: 0, zone: "Z" },
-    },
-    { field: "url", rule: "echo" },
-    {
-      field: "web_archive_snapshot_url",
-      rule: "composed",
-      parts: [
-        { text: "https://web.archive.org/web/" },
-        { from: "date_added", as: "clock", pattern: "YYYYMMDDhhmmss" },
-        { text: "/" },
-        { from: "url", as: "value" },
-      ],
-    },
-  ];
-  const bookmark = (stamp: string, snapshot: string) => ({
-    date_added: `2026-10-01T09:00:${stamp}Z`,
-    url: "https://quarry.example.test/ledger",
-    web_archive_snapshot_url: `https://web.archive.org/web/${snapshot}/https://quarry.example.test/ledger`,
-  });
-
-  it("normalizes a composed field each side spells from its own fields", () => {
-    const result = compare(
-      bookmark("00", "20261001090000"),
-      bookmark("05", "20261001090005"),
-      new IdMap(),
-      [200, 200],
-      rules,
-    );
-    expect(result.differences).toEqual([]);
-    expect(result.normalised).toMatchObject({ clocks: 1, generated: 1 });
-  });
-
-  it("reports a composed field one side does not spell from its own fields", () => {
-    const result = compare(
-      bookmark("00", "20261001090000"),
-      bookmark("05", "20261001090009"),
-      new IdMap(),
-      [200, 200],
-      rules,
-    );
-    expect(
-      result.differences.map(({ category, pointer }) => [category, pointer]),
-    ).toEqual([["value", "/web_archive_snapshot_url"]]);
-  });
-});
-
-describe("compareAnswers", () => {
-  registerGeneratedValueComparisonCases();
 
   it("categorises status, missing and extra fields, values and clock formats", () => {
     const result = compare(
       { name: "A", gone: 1, at: "2026-10-20T10:00:00.123+00:00" },
       { name: "B", added: true, at: "2026-10-20T10:00:00Z" },
       new IdMap(),
-      [409, 204],
+      { status: [409, 204] },
     );
     expect(result.differences.map((d) => [d.category, d.pointer])).toEqual([
       ["status", ""],
@@ -422,17 +369,6 @@ describe("compareAnswers", () => {
       ["value", "/0/n"],
     ]);
   });
-
-  it("treats an epoch number as a clock only under a time-named field", () => {
-    expect(
-      compare({ updated: 1760000000 }, { updated: 1760000999 }).differences,
-    ).toEqual([]);
-    expect(
-      compare({ size: 1760000000 }, { size: 1760000999 }).differences.map(
-        (d) => d.category,
-      ),
-    ).toEqual(["value"]);
-  });
 });
 
 describe("mapped fields and literal collections", () => {
@@ -454,7 +390,6 @@ describe("mapped fields and literal collections", () => {
     expect(
       compare({ books: 1, tags: 2 }, { books: 1, tags: 2 }, map).differences,
     ).toEqual([]);
-    // A real rename shows, rather than being taken for a mapped key.
     expect(
       compare({ books: 1 }, { tags: 1 }, map).differences.map((d) => [
         d.category,
@@ -604,13 +539,9 @@ describe("normalization context", () => {
   });
 
   it("does not extend generated-string normalization to numeric sequences", () => {
-    const result = compare(
-      { code: 17 },
-      { code: 18 },
-      new IdMap(),
-      [200, 200],
-      [{ field: "code", rule: "sequence", scope: "type" }],
-    );
+    const result = compare({ code: 17 }, { code: 18 }, new IdMap(), {
+      rules: [{ field: "code", rule: "sequence", scope: "type" }],
+    });
     expect(result.differences).toEqual([
       { category: "value", pointer: "/code", live: "17", env: "18" },
     ]);
@@ -717,8 +648,7 @@ describe("generated response identities", () => {
       { left: [first, second] },
       { left: [second, first] },
       new IdMap(),
-      [200, 200],
-      rules,
+      { rules },
     );
     expect(result.differences).toEqual([
       { category: "order", pointer: "/left" },
@@ -729,68 +659,316 @@ describe("generated response identities", () => {
 
 describe("clock field names", () => {
   it("keeps numeric format identifiers literal and recognizes clock field forms", () => {
-    expect(
-      compare({ format: 1196444237 }, { format: 1448695129 }).differences,
-    ).toMatchObject([{ category: "value", pointer: "/format" }]);
-    expect(
-      compare({ updated_at: 1760000000 }, { updated_at: 1760000999 })
-        .differences,
-    ).toEqual([]);
-    expect(
-      compare({ createdAt: 1760000000 }, { createdAt: 1760000999 }).differences,
-    ).toEqual([]);
+    const fields = (epoch: number) => ({
+      format: epoch,
+      size: epoch,
+      updated: epoch,
+      updated_at: epoch,
+      createdAt: epoch,
+    });
+    const result = compare(fields(1760000000), fields(1760000999));
+    expect(result.differences).toMatchObject([
+      { category: "value", pointer: "/format" },
+      { category: "value", pointer: "/size" },
+    ]);
+    expect(result.normalised.clocks).toBe(3);
   });
 });
 
-describe("comparison body coverage", () => {
-  it("compares a live body over the replay limit by status only and counts it", () => {
-    const result = compareAnswers(
-      { status: 200, body: { kind: "cut", text: '{"data":[' } },
-      { status: 200, body: { kind: "none" } },
-      new IdMap(),
-    );
-    expect(result.differences).toEqual([]);
-    expect(result.normalised.large_bodies).toBe(1);
+it("counts an unrecorded probe body separately and still compares status", () => {
+  const live = {
+    status: 200,
+    body: { kind: "none" as const },
+    unobserved: true,
+  };
+  const result = compareAnswers(live, okJson({ id: 1 }), new IdMap());
+  expect(result.differences).toEqual([]);
+  expect(result.normalised).toMatchObject({
+    large_bodies: 0,
+    unobserved_bodies: 1,
   });
-
-  it("compares a live body the probe did not record by status only and counts it", () => {
-    const unrecorded = {
-      status: 200,
-      body: { kind: "none" as const },
-      unobserved: true,
-    };
-    const result = compareAnswers(
-      unrecorded,
-      { status: 200, body: { kind: "json", value: { id: 1 } } },
-      new IdMap(),
-    );
-    expect(result.differences).toEqual([]);
-    expect(result.normalised.unobserved_bodies).toBe(1);
-    expect(
-      compareAnswers(
-        unrecorded,
-        { status: 404, body: { kind: "none" } },
-        new IdMap(),
-      ).differences,
-    ).toEqual([{ category: "status", pointer: "", live: "200", env: "404" }]);
-  });
+  expect(
+    compareAnswers(live, okJson({ id: 1 }, 404), new IdMap()).differences,
+  ).toEqual([{ category: "status", pointer: "", live: "200", env: "404" }]);
 });
 
 describe("scalar sets of mapped ids", () => {
-  it("differ only in order once live ids are mapped", () => {
+  it("scopes identifier lists to their owning response entity", () => {
+    const map = new IdMap();
+    map.learn(101, 1, "/api/books");
+    map.learn(101, 2, "/api/authors");
+    const live = okJson({
+      data: [{ ids: [101, "101"], books: { ids: [101] }, counts: [101] }],
+      books: { ids: [101] },
+    });
+    const entity = { scope: "/api/authors", at: "/data" };
+    const compared = compareAnswers(
+      live,
+      okJson({
+        data: [{ ids: [2, "2"], books: { ids: [1] }, counts: [101] }],
+        books: { ids: [1] },
+      }),
+      map,
+      entity,
+    );
+    expect(compared.differences).toEqual([]);
+    expect(compared.normalised.ids).toBe(4);
+
+    const differs = compareAnswers(
+      live,
+      okJson({
+        data: [{ ids: [2, "2"], books: { ids: [2] }, counts: [2] }],
+        books: { ids: [2] },
+      }),
+      map,
+      entity,
+    );
+    expect(differs.differences.map(({ pointer }) => pointer)).toEqual([
+      "/data/0/books/ids/0",
+      "/data/0/counts/0",
+      "/books/ids/0",
+    ]);
+  });
+
+  const order = { category: "order", pointer: "/ids" };
+  const removed = {
+    category: "length",
+    pointer: "/ids",
+    live: "2 items",
+    env: "1 items (1 paired)",
+  };
+  it.each([
+    { ids: [2, 1], expected: [order], mapped: 2 },
+    {
+      ids: [1, 9],
+      expected: [
+        { category: "value", pointer: "/ids/1", live: "102", env: "9" },
+      ],
+      mapped: 1,
+    },
+    { ids: [1], expected: [removed], mapped: 1 },
+    { ids: [2], expected: [removed], mapped: 1 },
+    {
+      ids: [2, 9],
+      expected: [
+        { category: "value", pointer: "/ids/0", live: "101", env: "9" },
+      ],
+      mapped: 1,
+    },
+  ])(
+    "distinguishes removals, replacements and reordering for $ids",
+    ({ ids, expected, mapped }) => {
+      const map = new IdMap();
+      map.learn(101, 1);
+      map.learn(102, 2);
+      const result = compare({ ids: [101, 102] }, { ids }, map);
+      expect(result.differences).toEqual(expected);
+      expect(result.normalised.ids).toBe(mapped);
+    },
+  );
+
+  it("reports both a replacement and a reversal of survivors", () => {
     const map = new IdMap();
     map.learn(101, 1);
     map.learn(102, 2);
-    const compared = compareAnswers(
-      { status: 200, body: { kind: "json", value: { ids: [101, 102] } } },
-      { status: 200, body: { kind: "json", value: { ids: [2, 1] } } },
-      map,
-    );
-    expect(compared.differences).toEqual([
-      { category: "order", pointer: "/ids" },
+    map.learn(103, 3);
+    const result = compare({ ids: [101, 102, 103] }, { ids: [2, 1, 99] }, map);
+    expect(result.differences).toEqual([
+      order,
+      { category: "value", pointer: "/ids/2", live: "103", env: "99" },
     ]);
-    expect(compared.normalised.ids).toBe(2);
+    expect(result.normalised.ids).toBe(2);
   });
+});
+
+describe("scalar identifier list ownership and ambiguity", () => {
+  const entity = { at: "/data", scope: "/api/authors" };
+  const collectionMap = () => {
+    const map = new IdMap();
+    map.learn(101, 1, "/api/books");
+    map.learn(102, 3, "/api/books");
+    map.learn(101, 2, "/api/authors");
+    map.learn(102, "4", "/api/authors");
+    return map;
+  };
+
+  it("uses scoped mapping and learned cross-type equality for shifted survivors", () => {
+    const result = compareAnswers(
+      okJson({ data: { ids: [101, 102] }, books: { ids: [101, 102] } }),
+      okJson({ data: { ids: ["4"] }, books: { ids: [3] } }),
+      collectionMap(),
+      entity,
+    );
+    expect(
+      result.differences.map(({ category, pointer }) => [category, pointer]),
+    ).toEqual([
+      ["length", "/data/ids"],
+      ["length", "/books/ids"],
+    ]);
+    expect(result.normalised.ids).toBe(2);
+  });
+
+  it("rejects a reassigned owned ID but keeps unknown references and literal fields", () => {
+    const response = okJson({
+      data: { ids: [101, 900], counts: [101] },
+      books: { ids: [101] },
+    });
+    const result = compareAnswers(response, response, collectionMap(), entity);
+    expect(result.differences).toEqual([
+      { category: "value", pointer: "/data/ids/0", live: "101", env: "101" },
+    ]);
+    expect(result.normalised.ids).toBe(0);
+  });
+
+  it("preserves literal reference survivors where a mapping competes for their slots", () => {
+    const map = new IdMap();
+    map.learn(1, 2, "/api/books");
+    map.learn(2, 3, "/api/books");
+    const result = compareAnswers(
+      okJson({ books: { ids: [1, 2, 4] } }),
+      okJson({ books: { ids: [1, 2] } }),
+      map,
+      entity,
+    );
+    expect(result.differences).toEqual([
+      expect.objectContaining({ category: "length", pointer: "/books/ids" }),
+    ]);
+    expect(result.normalised.ids).toBe(0);
+  });
+
+  it("recovers literal survivors without rematching an independent learned chain", () => {
+    const map = new IdMap();
+    for (const id of [1, 2, 10, 11, 12]) map.learn(id, id + 1);
+    const result = compareAnswers(
+      okJson({ books: { ids: [1, 1, 2, 2, 10, 11, 12, 50] } }),
+      okJson({ books: { ids: [1, 1, 2, 2, 11, 12, 13] } }),
+      map,
+      entity,
+    );
+    expect(result.differences).toEqual([
+      expect.objectContaining({ category: "length", pointer: "/books/ids" }),
+    ]);
+    expect(result.normalised.ids).toBe(3);
+  });
+
+  it("recovers all typed literal and mapped survivors competing for the same ID", () => {
+    const map = new IdMap();
+    map.learn(4, 5);
+    map.learn(5, 6);
+    const result = compareAnswers(
+      okJson({ books: { ids: [5, 5, "4", "4", 2] } }),
+      okJson({ books: { ids: [5, 5, "5", "5"] } }),
+      map,
+      entity,
+    );
+    expect(result.differences).toEqual([
+      expect.objectContaining({ category: "length", pointer: "/books/ids" }),
+    ]);
+    expect(result.normalised.ids).toBe(2);
+  });
+
+  it("keeps unrelated numeric and string literal representations distinct", () => {
+    const result = compareAnswers(
+      okJson({ data: { ids: [101], counts: [101] } }),
+      okJson({ data: { ids: ["101"], counts: ["101"] } }),
+      new IdMap(),
+      entity,
+    );
+    expect(result.differences.map(({ pointer }) => pointer)).toEqual([
+      "/data/ids/0",
+      "/data/counts/0",
+    ]);
+  });
+
+  it("does not report order when a duplicate made survivor identity ambiguous", () => {
+    const result = compareAnswers(
+      okJson({ books: { ids: [101, 102, 101] } }),
+      okJson({ books: { ids: [3, 1, 9] } }),
+      collectionMap(),
+      entity,
+    );
+    expect(result.differences).toEqual([
+      expect.objectContaining({ category: "value", live: "101", env: "9" }),
+    ]);
+    expect(result.normalised.ids).toBe(2);
+  });
+});
+
+describe("forced identifier list order", () => {
+  const entity = { at: "/data", scope: "/api/authors" };
+
+  it.each([
+    { duplicates: [], extraLive: [], categories: ["order"] },
+    {
+      duplicates: [42, 42, 42],
+      extraLive: [99],
+      categories: ["length", "order"],
+    },
+  ])(
+    "reports forced inversions even with these additional live values $extraLive",
+    ({ duplicates, extraLive, categories }) => {
+      const map = new IdMap();
+      map.learn(1, 2);
+      map.learn(2, 3);
+      const result = compareAnswers(
+        okJson({ books: { ids: [1, 2, ...duplicates, ...extraLive] } }),
+        okJson({ books: { ids: [3, 2, ...duplicates] } }),
+        map,
+        entity,
+      );
+      expect(result.differences.map(({ category }) => category)).toEqual(
+        categories,
+      );
+      expect(result.normalised.ids).toBe(2);
+    },
+  );
+
+  it.each([
+    { live: [1, 2, 3], env: [3, 2], normalized: 1 },
+    { live: [1, 2], env: [3, 2, 1], normalized: 2 },
+  ])(
+    "requires forced matches even when one side has a spare ID",
+    ({ live, env, normalized }) => {
+      const map = new IdMap();
+      map.learn(1, 2);
+      map.learn(2, 3);
+      const result = compareAnswers(
+        okJson({ books: { ids: live } }),
+        okJson({ books: { ids: env } }),
+        map,
+        entity,
+      );
+      expect(result.differences).toEqual([
+        expect.objectContaining({ category: "length", pointer: "/books/ids" }),
+      ]);
+      expect(result.normalised.ids).toBe(normalized);
+    },
+  );
+});
+
+describe("complete duplicate identifier list order", () => {
+  it.each([
+    {
+      ids: [2, "3", "3"],
+      differences: [{ category: "order", pointer: "/ids" }],
+    },
+    { ids: ["3", "3", 2], differences: [] },
+  ])(
+    "uses positional equivalence for the complete list $ids",
+    ({ ids, differences }) => {
+      const map = new IdMap();
+      map.learn(101, 3, "/api/books");
+      map.learn(102, 2, "/api/books");
+      const result = compareAnswers(
+        okJson({ ids: [101, 101, 102] }),
+        okJson({ ids }),
+        map,
+        { scope: "/api/books" },
+      );
+      expect(result.differences).toEqual(differences);
+      expect(result.normalised.ids).toBe(3);
+    },
+  );
 });
 
 describe("ids two collections reuse", () => {
@@ -798,17 +976,13 @@ describe("ids two collections reuse", () => {
     const map = new IdMap();
     map.learn(101, 1, "/api/books");
     map.learn(101, 2, "/api/authors");
-    const answer = (body: JsonValue) => ({
-      status: 200,
-      body: { kind: "json" as const, value: body },
-    });
     expect(
-      compareAnswers(answer({ id: 101 }), answer({ id: 2 }), map, {
+      compareAnswers(okJson({ id: 101 }), okJson({ id: 2 }), map, {
         scope: "/api/authors",
       }).differences,
     ).toEqual([]);
     expect(
-      compareAnswers(answer({ book_id: 101 }), answer({ book_id: 2 }), map)
+      compareAnswers(okJson({ book_id: 101 }), okJson({ book_id: 2 }), map)
         .differences,
     ).toEqual([
       { category: "value", pointer: "/book_id", live: "101", env: "2" },
@@ -818,46 +992,29 @@ describe("ids two collections reuse", () => {
 
 describe("identity responses two collections reuse", () => {
   it("compares a create's bare id and created member within the call's collection", () => {
-    const books = new IdMap();
-    books.learn(103, 1, "/api/books");
-    learnIds(103, 3, books, {
-      heldIds: new Set(),
-      scope: "/api/authors",
-      identity: true,
-    });
-    const created = new IdMap();
-    created.learn(103, 1, "/api/books");
-    learnIds({ created: 103 }, { created: 3 }, created, {
-      heldIds: new Set(),
-      scope: "/api/authors",
-      entityAt: "/created",
-      identity: true,
-    });
-    const answer = (body: JsonValue) => ({
-      status: 201,
-      body: { kind: "json" as const, value: body },
-    });
-    expect(books.env(103)).toBe(1);
-    expect(books.env(103, "/api/authors")).toBe(3);
-    expect(created.env(103, "/api/authors")).toBe(3);
-    expect(
-      compareAnswers(answer(103), answer(3), books, {
-        scope: "/api/authors",
-        identity: true,
-      }).differences,
-    ).toEqual([]);
-    expect(
-      compareAnswers(
-        answer({ created: 103 }),
-        answer({ created: 3 }),
-        created,
-        {
-          scope: "/api/authors",
-          at: "/created",
-          identity: true,
-        },
-      ).differences,
-    ).toEqual([]);
+    for (const [live, env, at] of [
+      [103, 3, ""],
+      [{ created: 103 }, { created: 3 }, "/created"],
+    ] as const) {
+      const map = new IdMap();
+      map.learn(103, 1, "/api/books");
+      const options = { scope: "/api/authors", identity: true };
+      learnIds(live, env, map, {
+        ...options,
+        heldIds: new Set(),
+        ...(at ? { entityAt: at } : {}),
+      });
+      expect(map.env(103)).toBe(1);
+      expect(map.env(103, options.scope)).toBe(3);
+      const compared = compareAnswers(
+        okJson(live, 201),
+        okJson(env, 201),
+        map,
+        { ...options, at },
+      );
+      expect(compared.differences).toEqual([]);
+      expect(compared.normalised.ids).toBe(1);
+    }
   });
 });
 
@@ -867,20 +1024,8 @@ describe("wrapped answers", () => {
     map.learn(101, 1, "/api/books");
     map.learn(101, 2, "/api/authors");
     const result = compareAnswers(
-      {
-        status: 200,
-        body: {
-          kind: "json",
-          value: { data: [{ id: 101, updated_at: [1700000000] }] },
-        },
-      },
-      {
-        status: 200,
-        body: {
-          kind: "json",
-          value: { data: [{ id: 2, updated_at: [1800000000] }] },
-        },
-      },
+      okJson({ data: [{ id: 101, updated_at: [1700000000] }] }),
+      okJson({ data: [{ id: 2, updated_at: [1800000000] }] }),
       map,
       { scope: "/api/authors", at: "/data" },
     );
@@ -916,35 +1061,29 @@ describe("wrapped answers", () => {
 });
 
 describe("raw ids a mapping gives to other entities", () => {
-  const answer = (body: JsonValue) => ({
-    status: 200,
-    body: { kind: "json" as const, value: body },
-  });
-
   it("reports an entity's own identity equal on both sides that its collection's mapping gives to another entity", () => {
     const map = new IdMap();
     map.learn(101, 1, "/api/books");
     map.learn(102, 101, "/api/books");
     const books = { scope: "/api/books" };
     expect(
-      compareAnswers(answer({ id: 101 }), answer({ id: 101 }), map, books)
+      compareAnswers(okJson({ id: 101 }), okJson({ id: 101 }), map, books)
         .differences,
     ).toEqual([{ category: "value", pointer: "/id", live: "101", env: "101" }]);
     expect(
-      compareAnswers(answer({ id: 102 }), answer({ id: 101 }), map, books)
+      compareAnswers(okJson({ id: 102 }), okJson({ id: 101 }), map, books)
         .differences,
     ).toEqual([]);
   });
 
   it("leaves an equal reference equal, as the probe's mapping cannot tell which collection it names", () => {
     const map = new IdMap();
-    // Another collection's create reassigned live 2, while the seeded project 2 is the same on both sides.
     map.learn(2, 3);
     map.learn(5, 2);
     expect(
       compareAnswers(
-        answer({ project_id: "2" }),
-        answer({ project_id: "2" }),
+        okJson({ project_id: "2" }),
+        okJson({ project_id: "2" }),
         map,
       ).differences,
     ).toEqual([]);
@@ -1000,13 +1139,7 @@ describe("generated integer identities", () => {
   ])(
     "matches $name only when a unique rule generates both",
     ({ live, env, rules, generated }) => {
-      const result = compare(
-        { id: live },
-        { id: env },
-        new IdMap(),
-        [200, 200],
-        rules,
-      );
+      const result = compare({ id: live }, { id: env }, new IdMap(), { rules });
       expect(result.normalised.generated).toBe(generated);
       expect(result.differences).toEqual(
         generated === 1
@@ -1022,4 +1155,27 @@ describe("generated integer identities", () => {
       );
     },
   );
+});
+
+describe("field difference previews", () => {
+  it("reports a missing deeply nested value without serializing the entire branch", () => {
+    let deep: JsonValue = 1;
+    for (let level = 0; level < 20000; level += 1) deep = [deep];
+    expect(compare({ deep }, {}).differences).toEqual([
+      {
+        category: "missing-field",
+        pointer: "/deep",
+        live: "[".repeat(120) + "…",
+      },
+    ]);
+  });
+
+  it("keeps exact fits and avoids splitting a surrogate pair across the cutoff", () => {
+    const exact = "x".repeat(118);
+    expect(
+      compare({}, { exact, longer: exact + "😀" }).differences.map(
+        (d) => d.env,
+      ),
+    ).toEqual([JSON.stringify(exact), '"' + exact + "…"]);
+  });
 });

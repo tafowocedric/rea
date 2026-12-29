@@ -1,50 +1,27 @@
-import { open, type FileHandle } from "node:fs/promises";
-import { vi } from "vitest";
+import { stat } from "node:fs/promises";
 
-/** Pause after one selected file chunk reaches the operating system. */
+import { phaseGate } from "./lifecycleHarness.js";
+import { interceptFileHandles } from "./interceptFileHandles.js";
+
 export const holdFirstFileRead = async (path: string) => {
-  const probe = await open(path, "r");
-  const identity = await probe.stat();
-  const fileHandlePrototype = Object.getPrototypeOf(probe) as {
-    read(
-      buffer: Buffer,
-      offset: number,
-      length: number,
-      position: number | null,
-    ): Promise<{ readonly bytesRead: number; readonly buffer: Buffer }>;
-  };
-  await probe.close();
+  const identity = await stat(path);
   let totalReadBytes = 0;
   let readCount = 0;
-  let resolveFirstRead: (() => void) | undefined;
-  const firstRead = new Promise<void>((resolve) => {
-    resolveFirstRead = resolve;
-  });
-  let releaseRead: (() => void) | undefined;
-  const readGate = new Promise<void>((resolve) => {
-    releaseRead = resolve;
-  });
-  const read = fileHandlePrototype.read;
-  vi.spyOn(fileHandlePrototype, "read").mockImplementation(async function (
-    this: FileHandle,
-    ...args: [Buffer, number, number, number | null]
-  ) {
-    const current = await this.stat();
+  const firstRead = phaseGate();
+  interceptFileHandles("read", async ({ handle, args, run }) => {
+    const current = await handle.stat();
     const isTarget =
       current.dev === identity.dev && current.ino === identity.ino;
-    const result = await read.call(this, ...args);
+    const result = await run(...args);
     if (!isTarget) return result;
     totalReadBytes += result.bytesRead;
     readCount += 1;
-    if (readCount === 1) {
-      resolveFirstRead?.();
-      await readGate;
-    }
+    if (readCount === 1) await firstRead.hold();
     return result;
   });
   return {
-    firstRead,
-    release: () => releaseRead?.(),
+    reached: firstRead.reached,
+    release: () => firstRead.release(),
     get readCount() {
       return readCount;
     },

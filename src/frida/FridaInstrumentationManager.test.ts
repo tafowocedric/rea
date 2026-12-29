@@ -1,5 +1,8 @@
-import { describe, expect, it, onTestFinished } from "vitest";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import {
+  phaseGate,
+  type PhaseGate,
+} from "../../tests/support/lifecycleHarness.js";
 
 import type {
   Device,
@@ -11,14 +14,15 @@ import type {
   Signal,
 } from "frida";
 import { jsonObjectSchema } from "../domain/jsonValue.js";
-import { FridaScriptLoadCancelledError } from "../application/frida/FridaInstrumentationPort.js";
+import { FridaScriptLoadCancelledError } from "../ports/frida/FridaInstrumentationPort.js";
 import {
   AnalysisCapabilityUnavailableError,
   AnalysisInputError,
   AnalysisTimeoutError,
 } from "../domain/analysisErrorCore.js";
 import { FridaInstrumentationManager } from "./FridaInstrumentationManager.js";
-import { fridaCaptureLimitations } from "./fridaCaptureLimits.js";
+import { boundedRedactedString } from "./FridaMessageCapture.js";
+import { fridaCaptureLimitations } from "../domain/fridaCaptureLimits.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
 import { FridaInstrumentationService } from "../application/frida/FridaInstrumentationService.js";
@@ -81,7 +85,10 @@ class FakeScript implements Script {
 }
 
 class FakeSession implements Session {
-  readonly detached = signal<() => void>();
+  readonly detached =
+    signal<
+      (reason: unknown, crash: { readonly summary?: unknown } | null) => void
+    >();
   readonly scripts: FakeScript[] = [];
   nextPayload: unknown = { event: "loaded" };
   nextDescription = "script loaded";
@@ -90,8 +97,7 @@ class FakeSession implements Session {
   nextLoadFailure: Error | undefined;
   nextUnloadFailureCount = 0;
   detachFailureCount = 0;
-  scriptLoadGate: Promise<void> | undefined;
-  onScriptLoadStarted: (() => void) | undefined;
+  scriptLoad: PhaseGate | undefined;
   private detachedState = false;
   readonly pid = 512;
 
@@ -103,8 +109,7 @@ class FakeSession implements Session {
     const script = new FakeScript(
       this.nextPayload,
       async () => {
-        this.onScriptLoadStarted?.();
-        await this.scriptLoadGate;
+        await this.scriptLoad?.hold();
       },
       this.nextDescription,
       this.nextStack,
@@ -128,12 +133,15 @@ class FakeSession implements Session {
       throw new Error("session detach failed");
     }
     for (const script of this.scripts) script.isDestroyed = true;
-    this.markDetached();
+    this.markDetached("application-requested");
   }
 
-  markDetached(): void {
+  markDetached(
+    reason: unknown = "process-terminated",
+    crash: { readonly summary?: unknown } | null = null,
+  ): void {
     this.detachedState = true;
-    this.detached.emit();
+    this.detached.emit(reason, crash);
   }
 
   markDetachedWithoutSignal(): void {
@@ -206,16 +214,39 @@ class FakeDeviceManager implements DeviceManager {
   }
 }
 
-const startLocalAttachedSession = async (
-  bindings = new FakeDeviceManager(),
+const openSession = async (
+  bindings: FakeDeviceManager,
+  options: Parameters<FridaInstrumentationManager["startSession"]>[0],
 ) => {
   const manager = new FridaInstrumentationManager({ deviceManager: bindings });
-  const started = await manager.startSession({
+  const started = await manager.startSession(options);
+  if (!started.ok) throw started.error;
+  return { manager, started };
+};
+const openLocalSession = async (bindings = new FakeDeviceManager()) => ({
+  bindings,
+  ...(await openSession(bindings, {
     mode: "attach",
     deviceId: "local",
     pid: 512,
+  })),
+});
+const loadInline = async (
+  manager: FridaInstrumentationManager,
+  sessionId: string,
+  source: string,
+) => {
+  const loaded = await manager.loadScript(sessionId, {
+    sourceKind: "inline",
+    source,
   });
-  return { bindings, manager, started };
+  if (!loaded.ok) throw loaded.error;
+  return loaded;
+};
+const loadedScript = (bindings: FakeDeviceManager) => {
+  const script = bindings.device.session.scripts[0];
+  if (script === undefined) throw new Error("missing fixture script");
+  return script;
 };
 
 // eslint-disable-next-line max-lines-per-function -- related manager lifecycle cases share the same focused fake provider.
@@ -268,11 +299,13 @@ describe("FridaInstrumentationManager", () => {
     expect(fridaCaptureLimitations({ messages_truncated: false })).toEqual([]);
     expect(
       fridaCaptureLimitations({ messages_truncated: true }).join("\n"),
-    ).toContain("16777216");
+    ).toContain("selected value is unknown");
     const field = fridaCaptureLimitations({
       messages: [{ type_truncated: true }],
     }).join("\n");
-    expect(field).toContain("4096");
+    expect(field).toContain("capture_limits.message_type_bytes");
+    expect(field).toContain("selected value is unknown");
+    expect(field).not.toContain("4096");
     expect(field).not.toContain("16777216");
     const text = fridaCaptureLimitations({
       messages: [
@@ -282,7 +315,9 @@ describe("FridaInstrumentationManager", () => {
         },
       ],
     }).join("\n");
-    expect(text).toContain("32768");
+    expect(text).toContain("capture_limits.message_text_bytes");
+    expect(text).toContain("selected value is unknown");
+    expect(text).not.toContain("32768");
     expect(text).not.toContain("16777216");
     expect(text).not.toContain("4096");
     expect(
@@ -297,16 +332,11 @@ describe("FridaInstrumentationManager", () => {
     bindings.device.getProcessByPid = async () => {
       throw new Error("Process not found");
     };
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "attach",
       deviceId: "local",
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     expect(started.value.pid).toBe(512);
     expect(bindings.device.attachedTargets).toEqual([512]);
     expect(started.value.target).toBe("pid 512");
@@ -321,16 +351,11 @@ describe("FridaInstrumentationManager", () => {
       ...bindings.device.process,
       pid: 513,
     });
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "attach",
       deviceId: "local",
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     expect(started.value.pid).toBe(512);
     expect(started.value.target).toBe("fixture (pid 512)");
     expect(bindings.device.attachedTargets).toEqual([512]);
@@ -339,17 +364,9 @@ describe("FridaInstrumentationManager", () => {
 
   it("records a session already detached during process metadata lookup", async () => {
     const bindings = new FakeDeviceManager();
-    let lookupStarted!: () => void;
-    const lookupEntered = new Promise<void>((resolve) => {
-      lookupStarted = resolve;
-    });
-    let finishLookup!: () => void;
-    const lookupGate = new Promise<void>((resolve) => {
-      finishLookup = resolve;
-    });
+    const lookup = phaseGate();
     bindings.device.getProcessByPid = async () => {
-      lookupStarted();
-      await lookupGate;
+      await lookup.hold();
       return bindings.device.process;
     };
     const manager = new FridaInstrumentationManager({
@@ -360,9 +377,9 @@ describe("FridaInstrumentationManager", () => {
       deviceId: "local",
       pid: 512,
     });
-    await lookupEntered;
+    await lookup.reached(starting, "process metadata lookup");
     bindings.device.session.markDetached();
-    finishLookup();
+    lookup.release();
 
     const started = await starting;
     expect(started.ok).toBe(true);
@@ -370,6 +387,7 @@ describe("FridaInstrumentationManager", () => {
     expect(started.value.pid).toBe(512);
     expect(bindings.device.attachedTargets).toEqual([512]);
     expect(started.value.state).toBe("detached");
+    expect(started.value.detachment).toEqual({ reason: "unobserved" });
     expect(manager.status(started.value.sessionId)?.state).toBe("detached");
     await manager.closeSession(started.value.sessionId);
   });
@@ -393,6 +411,58 @@ describe("FridaInstrumentationManager", () => {
     expect(started.ok).toBe(false);
     if (started.ok) return;
     expect(JSON.stringify(started.error)).toContain("attach denied");
+    await manager.closeAll();
+  });
+
+  it.each(["attach", "spawn"] as const)(
+    "names the refused ptrace seize request when %s injection cannot start",
+    async (mode) => {
+      const bindings = new FakeDeviceManager();
+      const reason = "Unable to perform ptrace seize: Operation not supported";
+      bindings.device.attach = async () => {
+        throw new Error(reason);
+      };
+      const manager = new FridaInstrumentationManager({
+        deviceManager: bindings,
+      });
+      const started = await manager.startSession(
+        mode === "attach"
+          ? { mode, deviceId: "local", pid: 512 }
+          : { mode, deviceId: "local", program: "/bin/echo" },
+      );
+      expect(started.ok).toBe(false);
+      if (started.ok) return;
+      const projected = projectAnalysisError(started.error);
+      expect(projected).toMatchObject({
+        code: "capability_unavailable",
+        details: { reason, provider_id: "frida" },
+      });
+      expect(projected.remediation.action).toContain("PTRACE_SEIZE");
+      expect(projected.remediation.action).toContain("PRoot");
+      expect(projected.remediation.action).toContain("this target alone");
+      expect(projected.message).toContain("ptrace seize");
+      await manager.closeAll();
+    },
+  );
+
+  it("keeps the generic remediation for other Frida startup refusals", async () => {
+    const bindings = new FakeDeviceManager();
+    bindings.device.attach = async () => {
+      throw new Error("Unable to access process with pid 512");
+    };
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    const started = await manager.startSession({
+      mode: "attach",
+      deviceId: "local",
+      pid: 512,
+    });
+    expect(started.ok).toBe(false);
+    if (started.ok) return;
+    expect(
+      projectAnalysisError(started.error).remediation.action,
+    ).not.toContain("PTRACE_SEIZE");
     await manager.closeAll();
   });
 
@@ -426,8 +496,6 @@ describe("FridaInstrumentationManager", () => {
     expect(bindings.device.resumed).toEqual([]);
     expect(bindings.removedRemote).toEqual([]);
 
-    // A lookup could now select a different device with the same PID. Cleanup
-    // must use the original provider handle, not select the target again.
     const replacement = new FakeDevice();
     bindings.getDeviceById = async () => replacement;
     bindings.addRemoteDevice = async () => replacement;
@@ -508,26 +576,19 @@ describe("FridaInstrumentationManager", () => {
 
   it("loads instrumentation before resuming a spawned target", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       deviceId: "local",
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     expect(started.value.state).toBe("paused");
     expect(bindings.device.resumed).toEqual([]);
 
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send({ event: 'loaded' });",
-    });
-    expect(loaded.ok).toBe(true);
-    if (!loaded.ok) return;
+    const loaded = await loadInline(
+      manager,
+      started.value.sessionId,
+      "send({ event: 'loaded' });",
+    );
     expect(loaded.value.messages).toContainEqual(
       expect.objectContaining({
         type: "send",
@@ -550,16 +611,11 @@ describe("FridaInstrumentationManager", () => {
 
   it("removes a remote device after process discovery", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "attach",
       remote: { address: "127.0.0.1:27042", token: "secret-token" },
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     const listed = await manager.listProcesses({
       remote: { address: "127.0.0.1:27042", token: "secret-token" },
     });
@@ -603,16 +659,11 @@ describe("FridaInstrumentationManager", () => {
     const bindings = new FakeDeviceManager();
     bindings.removeRemoteFailureCount = 2;
     bindings.removeRemoteFailureMessage = `${token} ${certificate}`;
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager } = await openSession(bindings, {
       mode: "attach",
       remote: { address: "127.0.0.1:27042", token, certificate },
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     let failure = "";
     try {
       await manager.closeAll();
@@ -629,21 +680,12 @@ describe("FridaInstrumentationManager", () => {
 
   it("unloads scripts, resumes a paused spawn, and detaches without killing it", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       deviceId: "local",
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
+    await loadInline(manager, started.value.sessionId, "send('ready');");
     const closed = await manager.closeSession(started.value.sessionId);
     expect(closed.ok).toBe(true);
     expect(bindings.device.session.scripts[0]?.isDestroyed).toBe(true);
@@ -655,16 +697,11 @@ describe("FridaInstrumentationManager", () => {
     const bindings = new FakeDeviceManager();
     bindings.device.session.nextLoadFailure = new Error("script load failed");
     bindings.device.session.nextUnloadFailureCount = 1;
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "attach",
       deviceId: "local",
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
 
     const loaded = await manager.loadScript(started.value.sessionId, {
       sourceKind: "inline",
@@ -686,17 +723,9 @@ describe("FridaInstrumentationManager", () => {
   });
 
   it("closes a session when its target already destroyed the script", async () => {
-    const { bindings, manager, started } = await startLocalAttachedSession();
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
-    const script = bindings.device.session.scripts[0];
-    expect(script).toBeDefined();
-    if (script === undefined) return;
+    const { bindings, manager, started } = await openLocalSession();
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    const script = loadedScript(bindings);
     script.isDestroyed = true;
     bindings.device.session.markDetached();
 
@@ -709,16 +738,11 @@ describe("FridaInstrumentationManager", () => {
 
   it("does not resume a paused spawn after its parent session detached", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       deviceId: "local",
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     bindings.device.session.markDetachedWithoutSignal();
 
     const closed = await manager.closeSession(started.value.sessionId);
@@ -729,17 +753,9 @@ describe("FridaInstrumentationManager", () => {
   });
 
   it("uses successful parent-session detach to release a script after unload fails", async () => {
-    const { bindings, manager, started } = await startLocalAttachedSession();
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
-    const script = bindings.device.session.scripts[0];
-    expect(script).toBeDefined();
-    if (script === undefined) return;
+    const { bindings, manager, started } = await openLocalSession();
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    const script = loadedScript(bindings);
     script.unloadFailureCount = 1;
 
     const closed = await manager.closeSession(started.value.sessionId);
@@ -751,24 +767,13 @@ describe("FridaInstrumentationManager", () => {
 
   it("keeps a paused spawn paused when script unload and session detach fail", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       deviceId: "local",
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
-    const script = bindings.device.session.scripts[0];
-    expect(script).toBeDefined();
-    if (script === undefined) return;
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    const script = loadedScript(bindings);
     script.unloadFailureCount = 1;
     bindings.device.session.detachFailureCount = 1;
 
@@ -779,23 +784,80 @@ describe("FridaInstrumentationManager", () => {
     expect(manager.status(started.value.sessionId)?.scripts).toHaveLength(1);
   });
 
-  it("retries resuming a spawn after detach succeeded but resume failed", async () => {
+  it("refuses new session work after incomplete close while retaining cleanup for retry", async () => {
     const bindings = new FakeDeviceManager();
+    bindings.device.session.detachFailureCount = 1;
     const manager = new FridaInstrumentationManager({
       deviceManager: bindings,
     });
+    onTestFinished(() => manager.closeAll());
+    const started = await manager.startSession({ mode: "attach", pid: 512 });
+    if (!started.ok) throw started.error;
+    const id = started.value.sessionId;
+
+    const closing = manager.closeSession(id);
+    const loading = manager.loadScript(id, {
+      sourceKind: "inline",
+      source: "send('after close');",
+    });
+    const closed = await closing;
+    if (closed.ok) throw new Error("Expected incomplete close");
+    expect(closed.error.cleanupIncomplete).toBe(true);
+    const loaded = await loading;
+    expect(loaded.ok).toBe(false);
+    if (loaded.ok) throw new Error("Expected cleanup-only session refusal");
+    expect(projectAnalysisError(loaded.error).remediation?.action).toContain(
+      "close_frida_session",
+    );
+    expect(bindings.device.session.scripts).toHaveLength(0);
+
+    expect((await manager.closeSession(id)).ok).toBe(true);
+    expect(closed.error.cleanupIncomplete).toBe(false);
+    expect(manager.status(id)).toBeUndefined();
+  });
+
+  it("refuses new session work after incomplete close without blocking cleanup resume", async () => {
+    const bindings = new FakeDeviceManager();
+    bindings.device.session.detachFailureCount = 1;
+    bindings.device.resumeFailureCount = 1;
+    const resume = vi.spyOn(bindings.device, "resume");
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    onTestFinished(async () => {
+      try {
+        await manager.closeAll();
+      } finally {
+        resume.mockRestore();
+      }
+    });
     const started = await manager.startSession({
+      mode: "spawn",
+      program: "/tmp/fixture",
+    });
+    if (!started.ok) throw started.error;
+    const id = started.value.sessionId;
+
+    const closed = await manager.closeSession(id);
+    if (closed.ok) throw new Error("Expected incomplete close");
+    expect(resume).toHaveBeenCalledTimes(1);
+    const resumed = await manager.resumeSession(id);
+    expect(resumed.ok).toBe(false);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect((await manager.closeSession(id)).ok).toBe(true);
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(bindings.device.resumed).toEqual([512]);
+    expect(closed.error.cleanupIncomplete).toBe(false);
+  });
+
+  it("retries resuming a spawn after detach succeeded but resume failed", async () => {
+    const bindings = new FakeDeviceManager();
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       deviceId: "local",
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
+    await loadInline(manager, started.value.sessionId, "send('ready');");
     bindings.device.resumeFailureCount = 1;
 
     const firstClose = await manager.closeSession(started.value.sessionId);
@@ -811,18 +873,41 @@ describe("FridaInstrumentationManager", () => {
     expect(manager.status(started.value.sessionId)).toBeUndefined();
   });
 
+  it("resumes a spawn on retry when detach succeeded but a script stayed retained", async () => {
+    const bindings = new FakeDeviceManager();
+    const { manager, started } = await openSession(bindings, {
+      mode: "spawn",
+      deviceId: "local",
+      program: "/tmp/fixture",
+    });
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    expect(bindings.device.session.scripts).toHaveLength(1);
+    const script = bindings.device.session.scripts.at(-1);
+    if (script === undefined) throw new Error("missing fixture script");
+    const disconnect = script.message.disconnect;
+    let disconnectFailures = 2;
+    script.message.disconnect = (handler) => {
+      if (disconnectFailures-- > 0) throw new Error("disconnect failed");
+      disconnect(handler);
+    };
+
+    const firstClose = await manager.closeSession(started.value.sessionId);
+    expect(firstClose.ok).toBe(false);
+    expect(bindings.device.session.isDetached()).toBe(true);
+    expect(bindings.device.resumed).toEqual([]);
+
+    const retry = await manager.closeSession(started.value.sessionId);
+    expect(retry.ok).toBe(true);
+    expect(bindings.device.resumed).toEqual([512]);
+  });
+
   it("keeps a remote device while a spawned target resume is pending", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "spawn",
       remote: { address: "127.0.0.1:27042" },
       program: "/tmp/fixture",
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
     bindings.device.resumeFailureCount = 1;
 
     const firstClose = await manager.closeSession(started.value.sessionId);
@@ -839,24 +924,13 @@ describe("FridaInstrumentationManager", () => {
 
   it("keeps a remote device while script and session cleanup are pending", async () => {
     const bindings = new FakeDeviceManager();
-    const manager = new FridaInstrumentationManager({
-      deviceManager: bindings,
-    });
-    const started = await manager.startSession({
+    const { manager, started } = await openSession(bindings, {
       mode: "attach",
       remote: { address: "127.0.0.1:27042" },
       pid: 512,
     });
-    expect(started.ok).toBe(true);
-    if (!started.ok) return;
-    const loaded = await manager.loadScript(started.value.sessionId, {
-      sourceKind: "inline",
-      source: "send('ready');",
-    });
-    expect(loaded.ok).toBe(true);
-    const script = bindings.device.session.scripts[0];
-    expect(script).toBeDefined();
-    if (script === undefined) return;
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    const script = loadedScript(bindings);
     script.unloadFailureCount = 1;
     bindings.device.session.detachFailureCount = 1;
 
@@ -869,6 +943,35 @@ describe("FridaInstrumentationManager", () => {
 
     expect(retry.ok).toBe(true);
     expect(script.isDestroyed).toBe(true);
+    expect(bindings.removedRemote).toEqual(["127.0.0.1:27042"]);
+  });
+
+  it("keeps a remote device while a script stays retained after the session detached", async () => {
+    const bindings = new FakeDeviceManager();
+    const { manager, started } = await openSession(bindings, {
+      mode: "attach",
+      remote: { address: "127.0.0.1:27042" },
+      pid: 512,
+    });
+    await loadInline(manager, started.value.sessionId, "send('ready');");
+    const script = loadedScript(bindings);
+    const disconnect = script.message.disconnect;
+    let disconnectFailures = 2;
+    script.message.disconnect = (handler) => {
+      if (disconnectFailures-- > 0) throw new Error("disconnect failed");
+      disconnect(handler);
+    };
+
+    const firstClose = await manager.closeSession(started.value.sessionId);
+
+    expect(firstClose.ok).toBe(false);
+    expect(bindings.device.session.isDetached()).toBe(true);
+    expect(manager.status(started.value.sessionId)?.scripts).toHaveLength(1);
+    expect(bindings.removedRemote).toEqual([]);
+
+    const retry = await manager.closeSession(started.value.sessionId);
+
+    expect(retry.ok).toBe(true);
     expect(bindings.removedRemote).toEqual(["127.0.0.1:27042"]);
   });
 });
@@ -908,25 +1011,21 @@ it("does not release a newer remote lease when retrying an older session close",
 });
 
 it("attributes messages to their producing script and returns each load's messages", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
+  const { bindings, manager, started } = await openLocalSession();
 
   bindings.device.session.nextPayload = { tag: "A" };
-  const first = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send({tag: 'A'});",
-  });
-  expect(first.ok).toBe(true);
-  if (!first.ok) return;
+  const first = await loadInline(
+    manager,
+    started.value.sessionId,
+    "send({tag: 'A'});",
+  );
 
   bindings.device.session.nextPayload = { tag: "B" };
-  const second = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send({tag: 'B'});",
-  });
-  expect(second.ok).toBe(true);
-  if (!second.ok) return;
+  const second = await loadInline(
+    manager,
+    started.value.sessionId,
+    "send({tag: 'B'});",
+  );
 
   expect(first.value.messages).toEqual([
     expect.objectContaining({
@@ -948,9 +1047,7 @@ it("attributes messages to their producing script and returns each load's messag
 });
 
 it("retains Frida error source coordinates in script and session evidence", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
+  const { bindings, manager, started } = await openLocalSession();
 
   bindings.device.session.nextMessage = {
     type: "error",
@@ -960,19 +1057,17 @@ it("retains Frida error source coordinates in script and session evidence", asyn
     lineNumber: 7,
     columnNumber: 3,
   };
-  const loaded = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "throw new Error('instrumentation failed');",
+  const loaded = await loadInline(
+    manager,
+    started.value.sessionId,
+    "throw new Error('instrumentation failed');",
+  );
+  expect(loaded.value.messages[0]).toMatchObject({
+    type: "error",
+    file_name: "agent.js",
+    line_number: 7,
+    column_number: 3,
   });
-  expect(loaded.ok).toBe(true);
-  if (loaded.ok) {
-    expect(loaded.value.messages[0]).toMatchObject({
-      type: "error",
-      file_name: "agent.js",
-      line_number: 7,
-      column_number: 3,
-    });
-  }
   expect(manager.status(started.value.sessionId)?.messages[0]).toMatchObject({
     file_name: "agent.js",
     line_number: 7,
@@ -984,11 +1079,11 @@ it("retains Frida error source coordinates in script and session evidence", asyn
     description: "location unavailable",
     stack: "Error: location unavailable",
   };
-  const withoutLocation = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "throw new Error('location unavailable');",
-  });
-  expect(withoutLocation.ok).toBe(true);
+  const withoutLocation = await loadInline(
+    manager,
+    started.value.sessionId,
+    "throw new Error('location unavailable');",
+  );
   if (withoutLocation.ok) {
     expect(withoutLocation.value.messages[0]).not.toHaveProperty("file_name");
     expect(withoutLocation.value.messages[0]).not.toHaveProperty("line_number");
@@ -1000,16 +1095,9 @@ it("retains Frida error source coordinates in script and session evidence", asyn
 });
 
 it("does not carry earlier script truncation into a complete later load", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
+  const { bindings, manager, started } = await openLocalSession();
 
-  const first = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send('A');",
-  });
-  expect(first.ok).toBe(true);
-  if (!first.ok) return;
+  await loadInline(manager, started.value.sessionId, "send('A');");
   const firstScript = bindings.device.session.scripts[0];
   expect(firstScript).toBeDefined();
   if (firstScript === undefined) return;
@@ -1020,11 +1108,11 @@ it("does not carry earlier script truncation into a complete later load", async 
     );
 
   bindings.device.session.nextPayload = { tag: "B" };
-  const second = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send('B');",
-  });
-  expect(second.ok).toBe(true);
+  const second = await loadInline(
+    manager,
+    started.value.sessionId,
+    "send('B');",
+  );
   if (second.ok) {
     expect(second.value.messages).toHaveLength(1);
     expect(second.value.messagesTruncated).toBe(false);
@@ -1034,35 +1122,22 @@ it("does not carry earlier script truncation into a complete later load", async 
 });
 
 it("reports truncation when that script loses its own message", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
+  const { bindings, manager, started } = await openLocalSession();
   const session = bindings.device.session;
   expect(started.ok).toBe(true);
   if (!started.ok) return;
 
   session.nextPayload = { tag: "A" };
-  const first = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send({tag: 'A'});",
-  });
-  expect(first.ok).toBe(true);
-  if (!first.ok) return;
+  await loadInline(manager, started.value.sessionId, "send({tag: 'A'});");
 
-  let finishSecondLoad: (() => void) | undefined;
-  let markSecondLoadStarted: (() => void) | undefined;
-  const secondLoadGate = new Promise<void>((resolve) => {
-    finishSecondLoad = resolve;
-  });
-  const secondLoadStarted = new Promise<void>((resolve) => {
-    markSecondLoadStarted = resolve;
-  });
+  const secondLoad = phaseGate();
   session.nextPayload = { tag: "B2" };
-  session.scriptLoadGate = secondLoadGate;
-  session.onScriptLoadStarted = () => markSecondLoadStarted?.();
+  session.scriptLoad = secondLoad;
   const secondLoading = manager.loadScript(started.value.sessionId, {
     sourceKind: "inline",
     source: "send({tag: 'B2'});",
   });
-  await secondLoadStarted;
+  await secondLoad.reached(secondLoading, "second script load");
   const secondScript = session.scripts[1];
   expect(secondScript).toBeDefined();
   if (secondScript === undefined) return;
@@ -1077,7 +1152,7 @@ it("reports truncation when that script loses its own message", async () => {
       null,
     );
 
-  finishSecondLoad?.();
+  secondLoad.release();
   const second = await secondLoading;
   expect(second.ok).toBe(true);
   if (second.ok) {
@@ -1100,21 +1175,11 @@ it("reports truncation when that script loses its own message", async () => {
 });
 
 it("retains the newest contiguous messages across repeated budget evictions", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
+  const { bindings, manager, started } = await openLocalSession();
   bindings.device.session.nextPayload = { index: -1 };
-  const loaded = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send({index: -1});",
-  });
-  expect(loaded.ok).toBe(true);
-  const script = bindings.device.session.scripts[0];
-  expect(script).toBeDefined();
-  if (script === undefined) return;
+  await loadInline(manager, started.value.sessionId, "send({index: -1});");
+  const script = loadedScript(bindings);
 
-  // About 500 of these fit the 16 MiB budget, so 2,000 sends evict and
-  // compact the queue several times.
   const filler = "x".repeat(32_000);
   for (let index = 0; index < 2_000; index += 1)
     script.message.emit({ type: "send", payload: { index, filler } }, null);
@@ -1137,17 +1202,9 @@ it("retains the newest contiguous messages across repeated budget evictions", as
 
 it("serializes a final remote release against a new same-endpoint session", async () => {
   const bindings = new FakeDeviceManager();
-  let enteredRemoval: (() => void) | undefined;
-  const removalEntered = new Promise<void>((resolve) => {
-    enteredRemoval = resolve;
-  });
-  let finishRemoval: (() => void) | undefined;
-  const removalGate = new Promise<void>((resolve) => {
-    finishRemoval = resolve;
-  });
+  const removal = phaseGate();
   bindings.removeRemoteDevice = async (address) => {
-    enteredRemoval?.();
-    await removalGate;
+    await removal.hold();
     bindings.removedRemote.push(address);
   };
   const manager = new FridaInstrumentationManager({
@@ -1163,7 +1220,7 @@ it("serializes a final remote release against a new same-endpoint session", asyn
   if (!first.ok) return;
 
   const closing = manager.closeSession(first.value.sessionId);
-  await removalEntered;
+  await removal.reached(closing, "final remote release");
   let secondStarted = false;
   const secondPromise = manager
     .startSession({ mode: "attach", remote, pid: 512 })
@@ -1173,7 +1230,7 @@ it("serializes a final remote release against a new same-endpoint session", asyn
     });
   await Promise.resolve();
   expect(secondStarted).toBe(false);
-  finishRemoval?.();
+  removal.release();
   expect((await closing).ok).toBe(true);
   const second = await secondPromise;
   expect(second.ok).toBe(true);
@@ -1365,19 +1422,16 @@ it("redacts remote credentials echoed by a target script", async () => {
   const certificate = "synthetic-certificate-from-auth";
   const bindings = new FakeDeviceManager();
   bindings.device.session.nextPayload = { token, certificate };
-  const manager = new FridaInstrumentationManager({ deviceManager: bindings });
-  const started = await manager.startSession({
+  const { manager, started } = await openSession(bindings, {
     mode: "attach",
     remote: { address: "127.0.0.1:27042", token, certificate },
     pid: 512,
   });
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
-  const loaded = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send('credential payload');",
-  });
-  expect(loaded.ok).toBe(true);
+  const loaded = await loadInline(
+    manager,
+    started.value.sessionId,
+    "send('credential payload');",
+  );
   if (loaded.ok) {
     const serialized = JSON.stringify(loaded.value.messages);
     expect(serialized).not.toContain(token);
@@ -1387,33 +1441,234 @@ it("redacts remote credentials echoed by a target script", async () => {
   await manager.closeAll();
 });
 
-it("bounds oversized Frida message metadata before retaining it", async () => {
+it.each([
+  {
+    label: "colliding redacted names",
+    declared: true,
+    secondName: "[redacted]",
+    truncated: true,
+  },
+  {
+    label: "distinct redacted names",
+    declared: true,
+    secondName: "other",
+    truncated: false,
+  },
+  {
+    label: "same marker spelling without a declared secret",
+    declared: false,
+    secondName: "[redacted]",
+    truncated: false,
+  },
+])(
+  "preserves captured object facts with $label",
+  async ({ declared, secondName, truncated }) => {
+    const token = "synthetic-key-token";
+    const bindings = new FakeDeviceManager();
+    bindings.device.session.nextPayload = {
+      [token]: "first observation",
+      [secondName]: "second observation",
+      ordinary: "third observation",
+    };
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    onTestFinished(() => manager.closeAll());
+    const started = await manager.startSession({
+      mode: "attach",
+      remote: { address: "127.0.0.1:27042", ...(declared ? { token } : {}) },
+      pid: 512,
+    });
+    if (!started.ok) throw started.error;
+    const loaded = await new FridaInstrumentationService(manager).loadScript(
+      started.value.sessionId,
+      { sourceKind: "inline", source: "send(payload)" },
+    );
+    if (!loaded.ok) throw loaded.error;
+    const result = jsonObjectSchema.parse(loaded.value.normalized_result);
+    if (!Array.isArray(result.messages))
+      throw new Error("Expected captured messages");
+    const message = jsonObjectSchema.parse(result.messages[0]);
+    expect(message.payload).toEqual(
+      truncated
+        ? { "[redacted]": "first observation" }
+        : {
+            [declared ? "[redacted]" : token]: "first observation",
+            [secondName]: "second observation",
+            ordinary: "third observation",
+          },
+    );
+    expect(message.type).toBe("send");
+    expect(message.script_id).toBe(result.script_id);
+    expect(message.payload_truncated ?? false).toBe(truncated);
+    if (truncated)
+      expect(message.payload_capture_limit).toBe("unrepresentable");
+    else expect(message).not.toHaveProperty("payload_capture_limit");
+    expect(
+      loaded.value.limitations.some((text) =>
+        text.includes("could not be represented as JSON"),
+      ),
+    ).toBe(truncated);
+    if (declared) expect(JSON.stringify(loaded.value)).not.toContain(token);
+    else expect(JSON.stringify(loaded.value)).toContain(token);
+  },
+);
+
+it.each([
+  { captureLimits: undefined, retained: 32_768, truncated: true },
+  {
+    captureLimits: { message_text_bytes: 65_536 },
+    retained: 65_536,
+    truncated: true,
+  },
+  {
+    captureLimits: { message_text_bytes: 1_048_576 },
+    retained: 1_000_000,
+    truncated: false,
+  },
+])(
+  "honors session text capture policy $captureLimits before observing messages",
+  async ({ captureLimits, retained, truncated }) => {
+    const bindings = new FakeDeviceManager();
+    bindings.device.session.nextDescription = "d".repeat(1_000_000);
+    bindings.device.session.nextStack = "s".repeat(1_000_000);
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    onTestFinished(() => manager.closeAll());
+    const started = await manager.startSession({
+      mode: "attach",
+      deviceId: "local",
+      pid: 512,
+      ...(captureLimits === undefined ? {} : { captureLimits }),
+    });
+    if (!started.ok) throw started.error;
+    const service = new FridaInstrumentationService(manager);
+    const loaded = await service.loadScript(started.value.sessionId, {
+      sourceKind: "inline",
+      source: "send('metadata');",
+    });
+    if (!loaded.ok) throw loaded.error;
+    const result = loaded.value.normalized_result as {
+      messages: {
+        description: string;
+        stack: string;
+        description_truncated?: boolean;
+        stack_truncated?: boolean;
+      }[];
+    };
+    const message = result.messages[0];
+    expect(message?.description).toHaveLength(retained);
+    expect(message?.stack).toHaveLength(retained);
+    expect(message?.description_truncated ?? false).toBe(truncated);
+    expect(message?.stack_truncated ?? false).toBe(truncated);
+    if (truncated) {
+      expect(loaded.value.limitations.join("\n")).toContain(
+        `capture_limits.message_text_bytes (${retained} bytes)`,
+      );
+      expect(loaded.value.limitations.join("\n")).toContain(
+        "Already discarded observations cannot be recovered",
+      );
+    }
+  },
+);
+
+it.each([
+  { nodes: 2, truncated: true },
+  { nodes: 4, truncated: false },
+])(
+  "captures a selected JSON payload with json_nodes=$nodes",
+  async ({ nodes, truncated }) => {
+    const bindings = new FakeDeviceManager();
+    bindings.device.session.nextPayload = [1, 2, 3];
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    onTestFinished(() => manager.closeAll());
+    const started = await manager.startSession({
+      mode: "attach",
+      pid: 512,
+      captureLimits: { json_nodes: nodes },
+    });
+    if (!started.ok) throw started.error;
+    const service = new FridaInstrumentationService(manager);
+    const loaded = await service.loadScript(started.value.sessionId, {
+      sourceKind: "inline",
+      source: "send([1,2,3])",
+    });
+    if (!loaded.ok) throw loaded.error;
+    const message = (
+      loaded.value.normalized_result as { messages: Record<string, unknown>[] }
+    ).messages[0];
+    expect(message?.payload_truncated ?? false).toBe(truncated);
+    if (truncated) {
+      expect(message?.payload_capture_limit).toBe("json_nodes");
+      expect(loaded.value.limitations.join("\n")).toContain(
+        "capture_limits.json_nodes (2 nodes)",
+      );
+    } else expect(message?.payload).toEqual([1, 2, 3]);
+  },
+);
+
+it.each([
+  { sessionBytes: 200_000, truncated: true },
+  { sessionBytes: 300_000, truncated: false },
+])(
+  "accounts base64 against selected session bytes=$sessionBytes",
+  async ({ sessionBytes, truncated }) => {
+    const bindings = new FakeDeviceManager();
+    const manager = new FridaInstrumentationManager({
+      deviceManager: bindings,
+    });
+    onTestFinished(() => manager.closeAll());
+    const started = await manager.startSession({
+      mode: "attach",
+      pid: 512,
+      captureLimits: { session_bytes: sessionBytes },
+    });
+    if (!started.ok) throw started.error;
+    const loaded = await manager.loadScript(started.value.sessionId, {
+      sourceKind: "inline",
+      source: "send(null, new ArrayBuffer(65536))",
+    });
+    if (!loaded.ok) throw loaded.error;
+    bindings.device.session.scripts[0]?.message.emit(
+      { type: "send", payload: null },
+      Buffer.alloc(65_536),
+    );
+    const observed = manager.status(started.value.sessionId);
+    const message = observed?.messages.at(-1) as Record<string, unknown>;
+    expect(message.data_truncated ?? false).toBe(truncated);
+    if (truncated) {
+      expect(message.data_capture_limit).toBe("session_bytes");
+      expect(message.data_bytes).toBe(65_536);
+    } else
+      expect(Buffer.from(message.data_base64 as string, "base64")).toHaveLength(
+        65_536,
+      );
+  },
+);
+
+it("rejects invalid capture policy before attaching or spawning", async () => {
   const bindings = new FakeDeviceManager();
-  bindings.device.session.nextDescription = "d".repeat(1_000_000);
-  bindings.device.session.nextStack = "s".repeat(1_000_000);
   const manager = new FridaInstrumentationManager({ deviceManager: bindings });
   const started = await manager.startSession({
     mode: "attach",
-    deviceId: "local",
     pid: 512,
+    captureLimits: { json_nodes: 0 },
   });
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
-  const loaded = await manager.loadScript(started.value.sessionId, {
-    sourceKind: "inline",
-    source: "send('metadata');",
-  });
-  expect(loaded.ok).toBe(true);
-  if (loaded.ok) {
-    expect(loaded.value.messagesTruncated).toBe(false);
-    const message = loaded.value.messages[0];
-    expect(message).toMatchObject({
-      description_truncated: true,
-      stack_truncated: true,
-    });
-    expect(JSON.stringify(message).length).toBeLessThan(100_000);
-  }
+  expect(started.ok).toBe(false);
+  if (!started.ok) expect(started.error).toBeInstanceOf(AnalysisInputError);
+  expect(bindings.device.attachedTargets).toEqual([]);
   await manager.closeAll();
+});
+
+it("stops before a surrogate pair split by a redaction span", () => {
+  expect(boundedRedactedString("A😀B", 100, ["\ude00"])).toEqual({
+    value: "A",
+    truncated: true,
+    bytes: 3,
+  });
 });
 
 it.each([
@@ -1450,9 +1705,8 @@ it.each([
 ])(
   "bounds JSON metadata bytes for $name",
   async ({ input, retained, truncated }) => {
-    const { bindings, manager, started } = await startLocalAttachedSession();
+    const { bindings, manager, started } = await openLocalSession();
     onTestFinished(() => manager.closeAll());
-    if (!started.ok) throw started.error;
     bindings.device.session.nextMessage = {
       type: "error",
       description: input,
@@ -1482,41 +1736,36 @@ it.each([
 
 it("serializes script loading against concurrent close and unloads the loaded script", async () => {
   const bindings = new FakeDeviceManager();
-  let finishScriptLoad: (() => void) | undefined;
-  const scriptLoadGate = new Promise<void>((resolve) => {
-    finishScriptLoad = resolve;
-  });
-  let markScriptLoadStarted: (() => void) | undefined;
-  const scriptLoadStarted = new Promise<void>((resolve) => {
-    markScriptLoadStarted = resolve;
-  });
-  bindings.device.session.scriptLoadGate = scriptLoadGate;
-  bindings.device.session.onScriptLoadStarted = () => markScriptLoadStarted?.();
-  const manager = new FridaInstrumentationManager({ deviceManager: bindings });
-  const started = await manager.startSession({
+  const scriptLoad = phaseGate();
+  bindings.device.session.scriptLoad = scriptLoad;
+  const { manager, started } = await openSession(bindings, {
     mode: "attach",
     deviceId: "local",
     pid: 512,
   });
-  expect(started.ok).toBe(true);
-  if (!started.ok) return;
 
   const loading = manager.loadScript(started.value.sessionId, {
     sourceKind: "inline",
     source: "send('loaded');",
   });
-  await scriptLoadStarted;
+  await scriptLoad.reached(loading, "script load");
   let closed = false;
   const closing = manager.closeSession(started.value.sessionId);
   void closing.then(() => {
     closed = true;
   });
-  expect(manager.closeSession(started.value.sessionId)).toBe(closing);
+  const secondClose = manager.closeSession(started.value.sessionId);
+  let secondClosed = false;
+  void secondClose.then(() => {
+    secondClosed = true;
+  });
   await Promise.resolve();
   expect(closed).toBe(false);
-  finishScriptLoad?.();
+  expect(secondClosed).toBe(false);
+  scriptLoad.release();
   expect((await loading).ok).toBe(true);
   expect((await closing).ok).toBe(true);
+  expect((await secondClose).ok).toBe(true);
   expect(bindings.device.session.scripts[0]?.isDestroyed).toBe(true);
   expect(bindings.device.session.isDetached()).toBe(true);
 });
@@ -1543,9 +1792,59 @@ it("drains startup when the provider loader initiates shutdown", async () => {
   expect(manager.status(started.value.sessionId)).toBeUndefined();
 });
 
+it("refuses work on a detached session with status-then-close recovery, not a new session", async () => {
+  const { bindings, manager, started } = await openLocalSession();
+  const { sessionId } = started.value;
+  const loaded = await manager.loadScript(sessionId, {
+    sourceKind: "inline",
+    source: 'send("before detach")',
+  });
+  if (!loaded.ok) throw loaded.error;
+  bindings.device.session.scripts[0]?.message.emit(
+    { type: "send", payload: "before detach" },
+    null,
+  );
+  bindings.device.session.markDetached("process-terminated", {
+    summary: "Process crashed: Bad access due to invalid address",
+  });
+  const recovery = `Call frida_session_status with session_id ${sessionId} to read its remaining messages, then close_frida_session to release it. Call start_frida_session to instrument the target again.`;
+  for (const result of [
+    await manager.resumeSession(sessionId),
+    await manager.loadScript(sessionId, { sourceKind: "inline", source: "" }),
+  ])
+    expect(result).toMatchObject({
+      ok: false,
+      error: {
+        _tag: "AnalysisCapabilityUnavailableError",
+        remediationAction: recovery,
+        message: expect.stringContaining("(process-terminated)"),
+      },
+    });
+  expect(manager.status(sessionId)).toMatchObject({
+    state: "detached",
+    detachment: {
+      reason: "process-terminated",
+      crashSummary: "Process crashed: Bad access due to invalid address",
+    },
+    messages: expect.arrayContaining([
+      expect.objectContaining({ payload: "before detach" }),
+    ]),
+  });
+  expect(await manager.closeSession(sessionId)).toMatchObject({ ok: true });
+});
+
+it("keeps Frida's crash summary complete", async () => {
+  const { bindings, manager, started } = await openLocalSession();
+  const summary = `Process crashed: ${"x".repeat(10_000)}`;
+  bindings.device.session.markDetached("process-terminated", { summary });
+  expect(
+    manager.status(started.value.sessionId)?.detachment?.crashSummary,
+  ).toBe(summary);
+  await manager.closeAll();
+});
+
 it("names the unknown session or script ID it rejects", async () => {
-  const { manager, started } = await startLocalAttachedSession();
-  if (!started.ok) throw started.error;
+  const { manager, started } = await openLocalSession();
   const missing = "00000000-0000-4000-8000-000000000009";
   const sessionIssue = {
     path: ["session_id"],
@@ -1560,7 +1859,13 @@ it("names the unknown session or script ID it rejects", async () => {
   ])
     expect(result).toMatchObject({
       ok: false,
-      error: { _tag: "AnalysisInputError", issues: [sessionIssue] },
+      error: {
+        _tag: "AnalysisInputError",
+        issues: [sessionIssue],
+        conformsToInputContract: true,
+        remediationAction:
+          "Use a session_id that start_frida_session returned in this server process; close_frida_session releases a session's ID. Call start_frida_session to begin a new session.",
+      },
     });
   expect(
     await manager.unloadScript(started.value.sessionId, missing),
@@ -1582,15 +1887,12 @@ it("names the unknown session or script ID it rejects", async () => {
 it.each([false, true])(
   "retains messages emitted during cancelled script cleanup after native rejection=%s",
   async (rejectNative) => {
-    const { bindings, manager, started } = await startLocalAttachedSession();
+    const { bindings, manager, started } = await openLocalSession();
     onTestFinished(() => manager.closeAll());
-    if (!started.ok) throw started.error;
     const session = bindings.device.session;
-    const entered = createDeferred<void>();
-    const held = createDeferred<void>();
-    onTestFinished(() => held.resolve());
-    session.onScriptLoadStarted = entered.resolve;
-    session.scriptLoadGate = held.promise;
+    const held = phaseGate();
+    onTestFinished(() => held.release());
+    session.scriptLoad = held;
     const nativeFailure = new Error("native load failed");
     if (rejectNative) session.nextLoadFailure = nativeFailure;
     const controller = new AbortController();
@@ -1600,7 +1902,7 @@ it.each([false, true])(
       { sourceKind: "inline", source: "send('marker')" },
       controller.signal,
     );
-    await entered.promise;
+    await held.reached(loading, "provider lifecycle boundary");
     const script = session.scripts[0];
     if (script === undefined) throw new Error("Missing admitted script");
     const unload = script.unload.bind(script);
@@ -1613,7 +1915,7 @@ it.each([false, true])(
       await unload();
     };
     controller.abort(reason);
-    held.resolve();
+    held.release();
     const loaded = await loading;
     if (loaded.ok) throw new Error("Cancelled load succeeded");
     expect(loaded.error).toBeInstanceOf(FridaScriptLoadCancelledError);
@@ -1638,19 +1940,16 @@ it.each([false, true])(
 );
 
 it("preserves a native rejection observed before cancellation during script cleanup", async () => {
-  const { bindings, manager, started } = await startLocalAttachedSession();
+  const { bindings, manager, started } = await openLocalSession();
   onTestFinished(() => manager.closeAll());
-  if (!started.ok) throw started.error;
   const session = bindings.device.session;
-  const entered = createDeferred<void>();
-  const held = createDeferred<void>();
-  onTestFinished(() => held.resolve());
+  const providerLifecycleBoundary = phaseGate();
+  onTestFinished(() => providerLifecycleBoundary.release());
   const create = session.createScript.bind(session);
   session.createScript = async () => {
     const script = await create();
     script.unload = async () => {
-      entered.resolve();
-      await held.promise;
+      await providerLifecycleBoundary.hold();
       const owned = session.scripts[0];
       if (owned !== undefined) owned.isDestroyed = true;
     };
@@ -1664,9 +1963,12 @@ it("preserves a native rejection observed before cancellation during script clea
     { sourceKind: "inline", source: "void 0" },
     controller.signal,
   );
-  await entered.promise;
+  await providerLifecycleBoundary.reached(
+    loading,
+    "provider lifecycle boundary",
+  );
   controller.abort(new Error("late abort during cleanup"));
-  held.resolve();
+  providerLifecycleBoundary.release();
   const result = await loading;
   if (result.ok) throw new Error("Failed load succeeded");
   expect(result.error).toBeInstanceOf(AnalysisCapabilityUnavailableError);
@@ -1740,4 +2042,184 @@ it("retries only unresolved sessions and resolves the typed close aggregate", as
   await manager.closeAll();
   expect(calls).toEqual([2, 1]);
   expect(failure.cleanupIncomplete).toBe(false);
+});
+
+it.each([{}, { session_bytes: 12345 }, { session_bytes: -1 }])(
+  "keeps observed capture policy unknown for %j",
+  (capture_limits) => {
+    const text = fridaCaptureLimitations({
+      capture_limits,
+      messages_truncated: true,
+      messages: [{ type_truncated: true, description_truncated: true }],
+    }).join("\n");
+    expect(text).toContain("selected value is unknown");
+    for (const invented of ["16777216", "4096", "32768"])
+      expect(text).not.toContain(invented);
+    expect(text).toContain(
+      "Already discarded observations cannot be recovered",
+    );
+  },
+);
+
+it("accounts exact JSON byte charges across unicode, surrogates, control chars, and binary data", async () => {
+  const token = "secret-tok";
+  const bindings = new FakeDeviceManager();
+  const manager = new FridaInstrumentationManager({ deviceManager: bindings });
+  onTestFinished(() => manager.closeAll());
+  const started = await manager.startSession({
+    mode: "attach",
+    remote: { address: "127.0.0.1:27042", token },
+    pid: 512,
+  });
+  if (!started.ok) throw started.error;
+  const loaded = await manager.loadScript(started.value.sessionId, {
+    sourceKind: "inline",
+    source: "send('probe');",
+  });
+  if (!loaded.ok) throw loaded.error;
+  const script = bindings.device.session.scripts[0]!;
+  const richPayload = {
+    del: "\x7f",
+    ctrl: '\x00\n"\\',
+    utf8: "é中😀\ud800",
+    list: [1, true, null, { [token]: "keep" }],
+    secretText: `before-${token}-after`,
+  };
+  script.message.emit(
+    {
+      type: "error",
+      payload: richPayload,
+      description: `err ${token} \x7f 😀`,
+      stack: "stack line 1",
+      fileName: "hook.js",
+      lineNumber: 42,
+      columnNumber: 7,
+    },
+    Buffer.from([1, 2, 3, 4]),
+  );
+  const loadedObserved = manager.status(started.value.sessionId)?.messages[0];
+  const loadedCharge = Buffer.byteLength(JSON.stringify(loadedObserved));
+  const firstObserved = manager.status(started.value.sessionId)
+    ?.messages[1] as Record<string, unknown>;
+  expect(firstObserved.payload).toEqual({
+    del: "\x7f",
+    ctrl: '\x00\n"\\',
+    utf8: "é中😀\ud800",
+    list: [1, true, null, { "[redacted]": "keep" }],
+    secretText: "before-[redacted]-after",
+  });
+  expect(firstObserved.description).toBe("err [redacted] \x7f 😀");
+  expect(firstObserved.data_base64).toBe(
+    Buffer.from([1, 2, 3, 4]).toString("base64"),
+  );
+
+  const paddedPayload = { ...richPayload, pad: "x".repeat(20_000) };
+  script.message.emit(
+    {
+      type: "error",
+      payload: paddedPayload,
+      description: `err ${token} \x7f 😀`,
+      stack: "stack line 1",
+      fileName: "hook.js",
+      lineNumber: 42,
+      columnNumber: 7,
+    },
+    Buffer.from([1, 2, 3, 4]),
+  );
+  const paddedObserved = manager.status(started.value.sessionId)?.messages[2];
+  const paddedCharge = Buffer.byteLength(JSON.stringify(paddedObserved));
+  const secondMessageCharge = Buffer.byteLength(
+    JSON.stringify({
+      script_id: loaded.value.scriptId,
+      type: "send",
+      payload: "ok",
+    }),
+  );
+  const copies = 9;
+  const exactFit = loadedCharge + copies * paddedCharge + secondMessageCharge;
+
+  for (const [sessionBytes, expectedCount, expectedTruncated] of [
+    [exactFit, copies + 2, false],
+    [exactFit - 1, copies + 1, true],
+  ] as const) {
+    const tightBindings = new FakeDeviceManager();
+    const tightManager = new FridaInstrumentationManager({
+      deviceManager: tightBindings,
+    });
+    onTestFinished(() => tightManager.closeAll());
+    const tightSession = await tightManager.startSession({
+      mode: "attach",
+      remote: { address: "127.0.0.1:27042", token },
+      pid: 512,
+      captureLimits: { session_bytes: sessionBytes },
+    });
+    if (!tightSession.ok) throw tightSession.error;
+    const tightLoad = await tightManager.loadScript(
+      tightSession.value.sessionId,
+      {
+        sourceKind: "inline",
+        source: "send('probe');",
+      },
+    );
+    if (!tightLoad.ok) throw tightLoad.error;
+    const tightScript = tightBindings.device.session.scripts[0]!;
+    for (let i = 0; i < copies; i += 1) {
+      tightScript.message.emit(
+        {
+          type: "error",
+          payload: paddedPayload,
+          description: `err ${token} \x7f 😀`,
+          stack: "stack line 1",
+          fileName: "hook.js",
+          lineNumber: 42,
+          columnNumber: 7,
+        },
+        Buffer.from([1, 2, 3, 4]),
+      );
+    }
+    tightScript.message.emit({ type: "send", payload: "ok" }, null);
+    const tightStatus = tightManager.status(tightSession.value.sessionId)!;
+    expect(tightStatus.messages).toHaveLength(expectedCount);
+    expect(tightStatus.messagesTruncated).toBe(expectedTruncated);
+  }
+});
+
+it("evicts at exact session_bytes charge parity with Buffer.byteLength(JSON.stringify)", async () => {
+  const bindings = new FakeDeviceManager();
+  const manager = new FridaInstrumentationManager({ deviceManager: bindings });
+  onTestFinished(() => manager.closeAll());
+  const started = await manager.startSession({
+    mode: "attach",
+    pid: 512,
+    captureLimits: { session_bytes: 65_536 },
+  });
+  if (!started.ok) throw started.error;
+  const loaded = await manager.loadScript(started.value.sessionId, {
+    sourceKind: "inline",
+    source: "send('base');",
+  });
+  if (!loaded.ok) throw loaded.error;
+  const script = bindings.device.session.scripts[0]!;
+  for (let i = 0; i < 40; i += 1) {
+    script.message.emit(
+      {
+        type: "error",
+        description: `d_${i}_\x7f_é_😀`,
+        stack: "s".repeat(1200),
+        fileName: "a.js",
+        lineNumber: i,
+        columnNumber: 1,
+        payload: { i, text: "p".repeat(1200) },
+      },
+      Buffer.alloc(256, i),
+    );
+  }
+  const status = manager.status(started.value.sessionId)!;
+  expect(status.messagesTruncated).toBe(true);
+  const totalJsonBytes = status.messages.reduce<number>(
+    (sum, msg) => sum + Buffer.byteLength(JSON.stringify(msg)),
+    0,
+  );
+  expect(totalJsonBytes).toBeLessThanOrEqual(65_536);
+  expect(totalJsonBytes).toBeGreaterThan(60_000);
 });

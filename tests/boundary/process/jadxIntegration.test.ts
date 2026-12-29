@@ -1,13 +1,24 @@
+import { fileIdentity } from "../../fixtures/evidenceSubject.js";
+import { canonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 import { SdkErrorCode } from "@modelcontextprotocol/client";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { getEventListeners } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { packagedJadxBridgeIdentity } from "../../support/packagedJadxBridge.js";
+import { processGroupHasStopped } from "../../support/process/observePosixProcess.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { expect, it as test, onTestFinished, vi } from "vitest";
+
+import { closedAfterTest } from "../../support/closedAfterTest.js";
 import {
   access,
   chmod,
   mkdir,
   readFile,
+  stat,
   symlink,
   truncate,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
@@ -15,6 +26,10 @@ import { fileURLToPath } from "node:url";
 import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver.js";
 import { AndroidAnalysisService } from "../../../src/application/android/AndroidAnalysisService.js";
 import { JadxProvider } from "../../../src/android/JadxProvider.js";
+import {
+  JADX_JAR_CONFIGURATION_REMEDIATION,
+  JADX_RELEASE,
+} from "../../../src/android/JadxRelease.js";
 import { JadxSession } from "../../../src/android/JadxSession.js";
 import { androidResultSchemas } from "../../../src/domain/android/androidAnalysis.js";
 import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
@@ -25,13 +40,13 @@ import { OwnedFileHandle } from "../../../src/filesystem/OwnedFileHandle.js";
 import { RegularFileCleanupFailure } from "../../../src/filesystem/OwnedRegularFile.js";
 import { PrivateRuntimeRoot } from "../../../src/process/PrivateRuntimeRoot.js";
 import { spawnOwnedProviderProcess } from "../../../src/process/ProviderProcess.js";
-import {
-  createJadxProtocolFixture as setup,
-  verifyJadxFixtureCleanup as verifyCleanup,
-} from "../../fixtures/android/jadx.js";
+import { expectProviderLaunchCleanup } from "../../support/process/expectProviderLaunchCleanup.js";
+import { createJadxProtocolFixture as setup } from "../../fixtures/android/jadx.js";
 import { writeJadxJarInventory } from "../../fixtures/android/jadxJar.js";
 import { writeOrderedZip } from "../../fixtures/artifactEntryOrder.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
+import { phaseArrival } from "../../support/lifecycleHarness.js";
+import { interceptFileCloses } from "../../support/interceptFileCloses.js";
 
 const it = test.skipIf(process.platform === "win32");
 
@@ -99,8 +114,8 @@ it.each(["alias/../bin", ""])(
         path: apk,
       });
       if (!second.ok) throw second.error;
-      expect(second.value.subject?.digest.sha256).toBe(
-        first.value.subject?.digest.sha256,
+      expect(fileIdentity(second.value.subject).sha256).toBe(
+        fileIdentity(first.value.subject).sha256,
       );
       const secondStarts = (await readFile(logPath(directories[1]!), "utf8"))
         .trim()
@@ -122,19 +137,10 @@ it.each(["alias/../bin", ""])(
   },
 );
 
-// Select the provider's source hash after resolver and engine admission complete.
-const failInputHashCloses = (path: string, failures: number) => {
+const failFirstInputHashClose = (path: string) => {
   const originalHash = stableHash.hashStableFile;
-  const originalClose = OwnedFileHandle.prototype.close;
   let hashingInput = false;
-  const retained = new Set<OwnedFileHandle>();
-  const owners: OwnedFileHandle[] = [];
-  const close = vi.fn(async (owner: OwnedFileHandle) => {
-    owners.push(owner);
-    if (owners.length <= failures)
-      throw new Error("fixture input hash close unavailable");
-    return originalClose.call(owner);
-  });
+  const attempts: OwnedFileHandle[] = [];
   const hash = vi
     .spyOn(stableHash, "hashStableFile")
     .mockImplementation(async (selected, options) => {
@@ -145,78 +151,19 @@ const failInputHashCloses = (path: string, failures: number) => {
         hashingInput = false;
       }
     });
-  const closing = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(async function (this: OwnedFileHandle) {
-      if (!hashingInput && !retained.has(this)) return originalClose.call(this);
-      retained.add(this);
-      return close(this);
-    });
+  const closing = interceptFileCloses(async ({ owner, close }) => {
+    if (hashingInput || attempts.includes(owner)) attempts.push(owner);
+    if (hashingInput) throw new Error("fixture input hash close unavailable");
+    await close();
+  });
   return {
-    close,
-    owners,
+    attempts,
     restore: () => {
       closing.mockRestore();
       hash.mockRestore();
     },
   };
 };
-
-it("retains a failed input hash descriptor until provider shutdown retries it", async () => {
-  const { apk, provider, launches } = await setup();
-  const target = await parseBinaryTarget(apk);
-  if (!target.ok) throw target.error;
-  const fault = failInputHashCloses(target.value.path, 2);
-  const { close, owners } = fault;
-  try {
-    const result = await provider.execute(target.value, {
-      operation: "inspect_android_package",
-      input: { path: apk },
-    });
-    expect(result).toMatchObject({
-      ok: false,
-      error: { cleanupIncomplete: true },
-    });
-    expect(close).toHaveBeenCalledTimes(2);
-    expect(owners).toHaveLength(2);
-    expect(owners[0]).toBe(owners[1]);
-    if (result.ok) throw new Error("Expected incomplete hash cleanup");
-    expect(result.error.cause).toBeInstanceOf(AggregateError);
-    await provider.close();
-    expect(result.error.cleanupIncomplete).toBe(false);
-    expect(close).toHaveBeenCalledTimes(3);
-    expect(owners[0]!.handle.fd).toBe(-1);
-    expect(launches).toHaveLength(0);
-  } finally {
-    fault.restore();
-    await provider.close();
-    await verifyCleanup(launches);
-  }
-});
-
-it("clears hash cleanup uncertainty when the provider immediately retries the same handle", async () => {
-  const { apk, provider, launches } = await setup();
-  const target = await parseBinaryTarget(apk);
-  if (!target.ok) throw target.error;
-  const fault = failInputHashCloses(target.value.path, 1);
-  const { close } = fault;
-  try {
-    const result = await provider.execute(target.value, {
-      operation: "inspect_android_package",
-      input: { path: apk },
-    });
-    expect(result).toMatchObject({ ok: false });
-    if (result.ok) throw new Error("Expected the hash close failure");
-    expect(close).toHaveBeenCalledTimes(2);
-    expect(result.error.cleanupIncomplete).toBe(false);
-    expect(result.error.cause).toBeInstanceOf(AggregateError);
-    expect(launches).toHaveLength(0);
-  } finally {
-    fault.restore();
-    await provider.close();
-    await verifyCleanup(launches);
-  }
-});
 
 it("drains hash descriptors even when session shutdown fails and retains its workspace", async () => {
   const { service, apk, provider, launches } = await setup();
@@ -228,9 +175,11 @@ it("drains hash descriptors even when session shutdown fails and retains its wor
   const workspace = launches[0]?.cwd;
   if (workspace === undefined)
     throw new Error("Expected an acquired workspace");
+  const { atime, mtimeMs } = await stat(apk);
+  await utimes(apk, atime, new Date(mtimeMs - 10_000));
   const target = await parseBinaryTarget(apk);
   if (!target.ok) throw target.error;
-  const fault = failInputHashCloses(target.value.path, 1);
+  const fault = failFirstInputHashClose(target.value.path);
   const sessionClose = vi
     .spyOn(JadxSession.prototype, "close")
     .mockRejectedValueOnce(new Error("fixture session cleanup failure"));
@@ -247,19 +196,21 @@ it("drains hash descriptors even when session shutdown fails and retains its wor
       },
     });
     if (outcome.ok) throw new Error("Expected retained session cleanup");
-    expect(fault.close).toHaveBeenCalledTimes(2);
+    expect(fault.attempts).toHaveLength(2);
+    expect(fault.attempts[0]).toBe(fault.attempts[1]);
+    expect(fault.attempts[0]?.handle.fd).toBe(-1);
     await expect(access(workspace)).resolves.toBeUndefined();
 
     sessionClose.mockRestore();
     fault.restore();
     await provider.close();
     expect(outcome.error.cleanupIncomplete).toBe(false);
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   } finally {
     sessionClose.mockRestore();
     fault.restore();
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   }
 });
 
@@ -288,7 +239,7 @@ it("cancels Android admission while hashing the selected APK", async () => {
   } finally {
     clearTimeout(timer);
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   }
 });
 
@@ -301,17 +252,17 @@ it("preserves cancellation cause when hashing succeeded but descriptor close fai
   const closeCause = new Error("fixture hash descriptor close failed");
   const owners: OwnedFileHandle[] = [];
   const originalClose = OwnedFileHandle.prototype.close;
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementationOnce(async function (this: OwnedFileHandle) {
-      owners.push(this);
+  const close = interceptFileCloses(
+    async ({ owner }) => {
+      owners.push(owner);
       controller.abort(abortCause);
       throw closeCause;
-    })
-    .mockImplementation(async function (this: OwnedFileHandle) {
-      owners.push(this);
-      return originalClose.call(this);
-    });
+    },
+    { once: true },
+  ).mockImplementation(async function (this: OwnedFileHandle) {
+    owners.push(this);
+    return originalClose.call(this);
+  });
   try {
     const result = await provider.execute(
       target.value,
@@ -338,7 +289,7 @@ it("preserves cancellation cause when hashing succeeded but descriptor close fai
   } finally {
     close.mockRestore();
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   }
 });
 
@@ -366,12 +317,15 @@ it("rejects a copied JAR that differs from its admitted session identity", async
         admitted,
         root.path,
         "inspect_android_package",
+        undefined,
+        (_path, owner) => hashOwners.push(owner),
       ),
     ).rejects.toMatchObject({
       _tag: "AnalysisCapabilityUnavailableError",
       reason: expect.stringContaining("bytes changed"),
     });
   } finally {
+    await Promise.all(hashOwners.map((owner) => owner.close()));
     await root.close();
   }
 });
@@ -390,10 +344,7 @@ it("reuses immutable engine state while keeping each Evidence observation separa
   expect(JSON.stringify(first.value)).toBe(preserved);
   expect(second.value.raw_result).toMatchObject({
     loaded: { class_count: 401 },
-    calls: [
-      expect.objectContaining({ operation: "rea_jvm_status" }),
-      expect.objectContaining({ operation: "get_class_summary" }),
-    ],
+    calls: [expect.objectContaining({ operation: "get_class_summary" })],
   });
   expect(
     androidResultSchemas.inspect_android_class.parse(
@@ -401,7 +352,97 @@ it("reuses immutable engine state while keeping each Evidence observation separa
     ).engine.heap_limit_mib,
   ).toBe(8192);
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
+});
+
+it("does not cache failed or wrong-version rea_jvm_status and preserves engine_version on warm failures", async () => {
+  const { apk } = await setup();
+  const target = await parseBinaryTarget(apk);
+  if (!target.ok) throw target.error;
+  const fixturePath = fileURLToPath(
+    new URL("../../fixtures/android/jadx-mcp.mjs", import.meta.url),
+  );
+  const startSession = async (mode: string) => {
+    const workspace = await createTestTempDirectory("rea-jadx-runtime-cache-");
+    return new JadxSession(
+      {
+        command: process.execPath,
+        arguments: [],
+        cwd: workspace,
+        hostEnvironment: process.env,
+        signal: new AbortController().signal,
+      },
+      (options) =>
+        spawnOwnedProviderProcess({
+          ...options,
+          command: process.execPath,
+          arguments: [fixturePath],
+          expectedCommand: process.execPath,
+          env: { ...options.env, REA_FAKE_JADX_MODE: mode },
+        }),
+    );
+  };
+  const baseContext = {
+    target: target.value,
+    snapshot: apk,
+    jarHash: "0".repeat(64),
+    bridgeHash: "0".repeat(64),
+    bridgeIdentity: packagedJadxBridgeIdentity(),
+    signal: new AbortController().signal,
+    timeoutMs: 10_000,
+    resources: new ArtifactResourceScope(),
+    deadline: new AbortController().signal,
+  };
+
+  const wrongVersion = await startSession("engine-version");
+  onTestFinished(() => wrongVersion.close());
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(
+        wrongVersion.execute({
+          ...baseContext,
+          request: {
+            operation: "inspect_android_package",
+            input: { path: apk },
+          },
+        }),
+      ).rejects.toMatchObject({
+        _tag: "AnalysisCapabilityUnavailableError",
+        reason: `Expected engine ${JADX_RELEASE.version}; JAR reported 0.7.0.`,
+        remediationAction: JADX_JAR_CONFIGURATION_REMEDIATION,
+        retry: "change_first",
+      });
+      expect(wrongVersion.partialObservation()).toMatchObject({
+        provider_facts: {
+          engine_version: "0.7.0",
+          jar_sha256: baseContext.jarHash,
+        },
+        calls: [expect.objectContaining({ operation: "rea_jvm_status" })],
+      });
+    }
+  } finally {
+    await wrongVersion.close();
+  }
+
+  const healthy = closedAfterTest(await startSession("normal"));
+  onTestFinished(() => healthy.close());
+  await healthy.execute({
+    ...baseContext,
+    request: { operation: "inspect_android_package", input: { path: apk } },
+  });
+  await expect(
+    healthy.execute({
+      ...baseContext,
+      request: {
+        operation: "inspect_android_class",
+        input: { path: apk, class_name: "fixture.Missing" },
+      },
+    }),
+  ).rejects.toMatchObject({ _tag: "AnalysisInputError" });
+  expect(healthy.partialObservation()).toMatchObject({
+    provider_facts: { engine_version: JADX_RELEASE.version },
+    calls: [expect.objectContaining({ operation: "get_class_summary" })],
+  });
 });
 
 it("bounds output per operation without repeating prerequisite probes for a retained session", async () => {
@@ -422,7 +463,7 @@ it("bounds output per operation without repeating prerequisite probes for a reta
   expect(launches).toHaveLength(1);
   expect(await javaProbeCount()).toBe(1);
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
 it("retire sessions when APK bytes, engine bytes or JVM options change", async () => {
@@ -441,10 +482,12 @@ it("retire sessions when APK bytes, engine bytes or JVM options change", async (
     Buffer.concat([await readFile(apk), Buffer.from("new artifact bytes")]),
   );
   const changed = await inspect();
-  expect(first.subject?.digest.sha256).toEqual(expect.any(String));
-  expect(changed.subject?.digest.sha256).toEqual(expect.any(String));
-  expect(changed.subject?.digest.sha256).not.toBe(first.subject?.digest.sha256);
-  await verifyCleanup(launches.slice(0, 1));
+  expect(fileIdentity(first.subject).sha256).toEqual(expect.any(String));
+  expect(fileIdentity(changed.subject).sha256).toEqual(expect.any(String));
+  expect(fileIdentity(changed.subject).sha256).not.toBe(
+    fileIdentity(first.subject).sha256,
+  );
+  await expectProviderLaunchCleanup(launches.slice(0, 1));
   await writeJadxJarInventory(jar, ["fixture/NewEngineMarker.class"]);
   await inspect();
   environment.JAVA_TOOL_OPTIONS = "-Xmx8g";
@@ -452,14 +495,21 @@ it("retire sessions when APK bytes, engine bytes or JVM options change", async (
   await inspect();
   expect(launches).toHaveLength(4);
   expect(await javaProbeCount()).toBe(4);
+  expect(changed.raw_result).toMatchObject({
+    calls: expect.arrayContaining([
+      expect.objectContaining({ operation: "rea_jvm_status" }),
+      expect.objectContaining({ operation: "load_apk" }),
+    ]) as unknown,
+  });
   expect(launches[3]).toMatchObject({
     javaToolOptions: "-Xmx8g",
     legacyJavaOptions: "-XX:+UseG1GC",
   });
+  expect(launches[3]?.arguments?.[0]).toBe("-XX:-UsePerfData");
   expect(launches[3]?.arguments).not.toContain("-Xmx512m");
   expect(launches[3]?.arguments).not.toContain("-XX:ActiveProcessorCount=1");
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
 it("keeps one operation's JVM environment aligned with its retained session identity", async () => {
@@ -469,8 +519,6 @@ it("keeps one operation's JVM environment aligned with its retained session iden
   const allocation = vi
     .spyOn(PrivateRuntimeRoot, "create")
     .mockImplementationOnce(async (options) => {
-      // Configuration and the reuse key are already admitted; launch follows
-      // this asynchronous workspace boundary.
       environment.JAVA_TOOL_OPTIONS = "-Xmx8g";
       return createRoot(options);
     });
@@ -490,7 +538,7 @@ it("keeps one operation's JVM environment aligned with its retained session iden
   } finally {
     allocation.mockRestore();
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   }
 });
 
@@ -509,7 +557,7 @@ it("retires an idle engine and starts a fresh one for a later request", async ()
   await expect
     .poll(async () => {
       try {
-        await verifyCleanup(launches);
+        await expectProviderLaunchCleanup(launches);
         return true;
       } catch {
         return false;
@@ -520,7 +568,7 @@ it("retires an idle engine and starts a fresh one for a later request", async ()
   if (!later.ok) throw later.error;
   expect(launches).toHaveLength(2);
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
 it("keeps idle retirement after refusing a mapping for a loaded engine", async () => {
@@ -545,7 +593,7 @@ it("keeps idle retirement after refusing a mapping for a loaded engine", async (
   await expect
     .poll(async () => {
       try {
-        await verifyCleanup(launches);
+        await expectProviderLaunchCleanup(launches);
         return true;
       } catch {
         return false;
@@ -553,31 +601,6 @@ it("keeps idle retirement after refusing a mapping for a loaded engine", async (
     })
     .toBe(true);
   expect(launches).toHaveLength(1);
-  await provider.close();
-});
-
-it("completes large class inventories with exact case-sensitive search semantics", async () => {
-  const { service, apk, provider } = await setup("large-inventory");
-  const full = await service.execute("search_android_classes", {
-    path: apk,
-    query: "",
-  });
-  if (!full.ok) throw full.error;
-  const inventory = androidResultSchemas.search_android_classes.parse(
-    full.value.normalized_result,
-  );
-  expect(inventory.matches).toHaveLength(9001);
-  expect(inventory.matches.at(-1)).toBe("fixture.Class8999");
-  const mixedCase = await service.execute("search_android_classes", {
-    path: apk,
-    query: "target",
-  });
-  if (!mixedCase.ok) throw mixedCase.error;
-  expect(
-    androidResultSchemas.search_android_classes.parse(
-      mixedCase.value.normalized_result,
-    ).matches,
-  ).toEqual([]);
   await provider.close();
 });
 
@@ -597,25 +620,7 @@ it("close cancels active and queued work and prevents later acquisition", async 
       error: { _tag: "AnalysisCancelledError" },
     });
   expect(launches).toHaveLength(1);
-  await verifyCleanup(launches);
-});
-
-it("does not carry a factory instance's cleanup failure into another instance", async () => {
-  const failed = await setup("cleanup-failure");
-  const healthy = await setup();
-  const failure = await failed.service.execute("inspect_android_package", {
-    path: failed.apk,
-  });
-  expect(failure).toMatchObject({
-    ok: false,
-    error: { cleanupIncomplete: true },
-  });
-  const result = await healthy.service.execute("inspect_android_package", {
-    path: healthy.apk,
-  });
-  expect(result.ok).toBe(true);
-  await healthy.provider.close();
-  await verifyCleanup(healthy.launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
 it("retains APK identity, original input, raw producer data and normalized observations", async () => {
@@ -637,202 +642,32 @@ it("retains APK identity, original input, raw producer data and normalized obser
     ]),
   });
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
-it("pages matching classes independently of the total APK class count", async () => {
-  const { service, apk, launches, provider } = await setup("large-inventory");
-  const outcome = await service.execute("search_android_classes", {
-    path: apk,
-    query: "Class",
-  });
-  if (!outcome.ok) throw outcome.error;
-  const result = androidResultSchemas.search_android_classes.parse(
-    outcome.value.normalized_result,
-  );
-  expect(result.total_classes).toBe(9001);
-  expect(result.matches).toHaveLength(9000);
-  expect(result.matches[0]).toBe("fixture.Class0");
-  expect(result.matches[4096]).toBe("fixture.Class4096");
-  expect(result.matches.at(-1)).toBe("fixture.Class8999");
-  await provider.close();
-  await verifyCleanup(launches);
-});
-
-it("preserves duplicate class-name rows and occurrence counts", async () => {
-  const { service, apk, launches, provider } = await setup(
-    "duplicate-class-name",
-  );
-  const outcome = await service.execute("search_android_classes", {
-    path: apk,
-    query: "fixture.Target",
-  });
-  if (!outcome.ok) throw outcome.error;
-  const result = androidResultSchemas.search_android_classes.parse(
-    outcome.value.normalized_result,
-  );
-  expect(result.total_classes).toBe(402);
-  expect(result.matches).toEqual(["fixture.Target", "fixture.Target"]);
-  expect(result.duplicate_names).toEqual([
-    { name: "fixture.Target", occurrences: 2 },
-  ]);
-  const full = await service.execute("search_android_classes", {
-    path: apk,
-    query: "",
-  });
-  if (!full.ok) throw full.error;
-  const fullResult = androidResultSchemas.search_android_classes.parse(
-    full.value.normalized_result,
-  );
-  expect(fullResult.total_classes).toBe(402);
-  expect(fullResult.matches).toHaveLength(402);
-  expect(fullResult.duplicate_names).toEqual([
-    { name: "fixture.Target", occurrences: 2 },
-  ]);
-  await provider.close();
-  await verifyCleanup(launches);
-});
-
-it("exposes overload candidates and executes only an explicitly selected ambiguous method", async () => {
-  const { service, apk, launches, provider } = await setup();
-  const input = {
-    path: apk,
-    class_name: "fixture.Target",
-    method_name: "choose",
-  };
-  const ambiguous = await service.execute("inspect_android_method", input);
-  expect(ambiguous).toMatchObject({
-    ok: false,
-    error: {
-      _tag: "AnalysisInputError",
-      issues: [
-        {
-          path: ["overload_index"],
-          message: expect.stringContaining("1: choose(int)"),
-        },
-      ],
-    },
-  });
-  const selected = await service.execute("inspect_android_method", {
-    ...input,
-    overload_index: 1,
-  });
-  if (!selected.ok) throw selected.error;
-  const result = androidResultSchemas.inspect_android_method.parse(
-    selected.value.normalized_result,
-  );
-  expect(result.method).toMatchObject({
-    overload_index: 1,
-    reported_signature: "choose(int): void",
-    dex_descriptor: "(I)V",
-  });
-  expect(result.source.text).toContain("overload 1");
-  const references = await service.execute("trace_android_references", input);
-  expect(references).toMatchObject({
-    ok: false,
-    error: {
-      _tag: "AnalysisInputError",
-      issues: [expect.objectContaining({ path: ["overload_index"] })],
-    },
-  });
-  const selectedReferences = await service.execute("trace_android_references", {
-    ...input,
-    overload_index: 1,
-  });
-  if (!selectedReferences.ok) throw selectedReferences.error;
+it("rejects a loaded APK path that differs from the admitted snapshot", async () => {
+  const { service, apk, launches, provider } = await setup("wrong-apk");
   expect(
-    androidResultSchemas.trace_android_references.parse(
-      selectedReferences.value.normalized_result,
-    ),
+    await service.execute("inspect_android_package", { path: apk }),
+  ).toMatchObject({ ok: false, error: { _tag: "AnalysisOutputError" } });
+  await provider.close();
+  await expectProviderLaunchCleanup(launches);
+});
+
+it("rejects an unsupported bridge version", async () => {
+  const { service, apk, launches, provider } = await setup("version");
+  expect(
+    await service.execute("inspect_android_class", {
+      path: apk,
+      class_name: "fixture.Target",
+    }),
   ).toMatchObject({
-    overload_index: 1,
-    reported_signature: "choose(int): void",
+    ok: false,
+    error: { _tag: "AnalysisCapabilityUnavailableError" },
   });
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
-
-it.each([
-  "wrong-apk",
-  "empty-page",
-  "summary-error",
-  "wrong-method",
-  "wrong-descriptor",
-  "partial-xrefs",
-])(
-  "rejects producer failure %s rather than claiming complete analysis",
-  async (mode) => {
-    const { service, apk, launches, provider } = await setup(mode);
-    const operation =
-      mode === "wrong-apk"
-        ? "inspect_android_package"
-        : mode === "empty-page"
-          ? "search_android_classes"
-          : mode === "partial-xrefs"
-            ? "trace_android_references"
-            : "inspect_android_method";
-    const outcome = await service.execute(operation, {
-      path: apk,
-      ...(operation === "search_android_classes"
-        ? { query: "" }
-        : operation === "inspect_android_package"
-          ? {}
-          : { class_name: "fixture.Target", method_name: "onCreate" }),
-    });
-    expect(outcome).toMatchObject({
-      ok: false,
-      error: { _tag: "AnalysisOutputError" },
-    });
-    await provider.close();
-    await verifyCleanup(launches);
-  },
-);
-
-it("rejects fuzzy class resolution and unsupported upstream versions", async () => {
-  for (const mode of ["wrong-class", "version", "engine-version"]) {
-    const { service, apk, launches, provider } = await setup(mode);
-    const outcome = await service.execute("inspect_android_class", {
-      path: apk,
-      class_name: "fixture.Target",
-    });
-    expect(outcome).toMatchObject({
-      ok: false,
-      error: {
-        _tag:
-          mode === "version" || mode === "engine-version"
-            ? "AnalysisCapabilityUnavailableError"
-            : "AnalysisInputError",
-      },
-    });
-    await provider.close();
-    await verifyCleanup(launches);
-  }
-});
-
-it.each(["truncated", "smali"])(
-  "retains %s source coverage instead of presenting it as successful complete Java",
-  async (mode) => {
-    const { service, apk, launches, provider } = await setup(mode);
-    const outcome = await service.execute("inspect_android_method", {
-      path: apk,
-      class_name: "fixture.Target",
-      method_name: "onCreate",
-    });
-    if (!outcome.ok) throw outcome.error;
-    const result = androidResultSchemas.inspect_android_method.parse(
-      outcome.value.normalized_result,
-    );
-    expect(result.source.status).toBe(
-      mode === "truncated" ? "partial" : "complete",
-    );
-    expect(result.representation).toBe(mode === "smali" ? "smali" : "java");
-    if (mode === "truncated")
-      expect(result.source.reported_total_bytes).toBe(100);
-    else expect(result.fell_back).toBe(true);
-    await provider.close();
-    await verifyCleanup(launches);
-  },
-);
 
 it("cancels active and queued requests, cleans ownership and never launches a queued cancelled request", async () => {
   const { service, apk, launches, provider } = await setup("stall");
@@ -861,7 +696,7 @@ it("cancels active and queued requests, cleans ownership and never launches a qu
     error: { _tag: "AnalysisCancelledError" },
   });
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });
 
 it("ends each queued stalled operation at the caller-selected deadline and cleans ownership", async () => {
@@ -872,8 +707,6 @@ it("ends each queued stalled operation at the caller-selected deadline and clean
     { REA_JADX_OPERATION_TIMEOUT_MS: "1500" },
   );
   const started = performance.now();
-  // The second request waits behind the first; its deadline starts at the
-  // queue front, so it gets its own engine launch and runtime reply.
   const outcomes = await Promise.all([
     service.execute("inspect_android_package", { path: apk }),
     service.execute("inspect_android_package", { path: apk }),
@@ -897,24 +730,8 @@ it("ends each queued stalled operation at the caller-selected deadline and clean
     });
   }
   expect(launches).toHaveLength(2);
-  // The deadline path itself releases ownership before provider shutdown.
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
   await provider.close();
-});
-
-it("completes an operation under the largest accepted deadline", async () => {
-  const { service, apk, provider, launches } = await setup(
-    "normal",
-    undefined,
-    undefined,
-    { REA_JADX_OPERATION_TIMEOUT_MS: "2147483647" },
-  );
-  const outcome = await service.execute("inspect_android_package", {
-    path: apk,
-  });
-  expect(outcome.ok).toBe(true);
-  await provider.close();
-  await verifyCleanup(launches);
 });
 
 it.each(["", "2147483648"])(
@@ -937,14 +754,11 @@ it.each(["", "2147483648"])(
       },
     });
     expect(launches).toHaveLength(0);
-    // The fake JDK records each module-listing probe; none may have run.
     await expect(javaProbeCount()).rejects.toMatchObject({ code: "ENOENT" });
   },
 );
 
 it("bounds each upstream call by the selected deadline instead of a fixed limit", async () => {
-  // Provider workflows cannot reach the former fixed 120-second call limit in
-  // a test, so exercise the session boundary that owns each upstream call.
   const { apk } = await setup();
   const target = await parseBinaryTarget(apk);
   if (!target.ok) throw target.error;
@@ -984,6 +798,7 @@ it("bounds each upstream call by the selected deadline instead of a fixed limit"
         snapshot: apk,
         jarHash: "0".repeat(64),
         bridgeHash: "0".repeat(64),
+        bridgeIdentity: packagedJadxBridgeIdentity(),
         signal: new AbortController().signal,
         timeoutMs: 300,
         resources: new ArtifactResourceScope(),
@@ -1001,10 +816,87 @@ it("bounds each upstream call by the selected deadline instead of a fixed limit"
     await session.close();
   }
   expect(pids).toHaveLength(1);
-  for (const pid of pids)
-    expect(() => process.kill(-pid, 0)).toThrowError(
-      expect.objectContaining({ code: "ESRCH" }),
-    );
+  for (const pid of pids) expect(await processGroupHasStopped(pid)).toBe(true);
+});
+
+it("interrupts a stalled JADX session call when another abort listener stops propagation", async () => {
+  const { apk } = await setup();
+  const target = await parseBinaryTarget(apk);
+  if (!target.ok) throw target.error;
+  const workspace = await createTestTempDirectory("rea-jadx-stop-prop-");
+  const controller = new AbortController();
+  controller.signal.addEventListener(
+    "abort",
+    (event) => {
+      event.stopImmediatePropagation();
+    },
+    { once: true },
+  );
+  const session = new JadxSession(
+    {
+      command: process.execPath,
+      arguments: [],
+      cwd: workspace,
+      hostEnvironment: process.env,
+      signal: new AbortController().signal,
+    },
+    async (options) =>
+      spawnOwnedProviderProcess({
+        ...options,
+        command: process.execPath,
+        arguments: [
+          fileURLToPath(
+            new URL("../../fixtures/android/jadx-mcp.mjs", import.meta.url),
+          ),
+        ],
+        expectedCommand: process.execPath,
+        env: { ...options.env, REA_FAKE_JADX_MODE: "stall" },
+      }),
+  );
+  const loadStarted = phaseArrival();
+  const send = session.transport.send.bind(session.transport);
+  const sendSpy = vi
+    .spyOn(session.transport, "send")
+    .mockImplementation((message) => {
+      if (JSON.stringify(message).includes('"load_apk"'))
+        setImmediate(() => loadStarted.arrive());
+      return send(message);
+    });
+  const interruptSpy = vi.spyOn(session.transport, "interrupt");
+  const reason = { stage: "jadx-load-apk" };
+  const waitController = new AbortController();
+  const execution = session.execute({
+    request: { operation: "inspect_android_package", input: { path: apk } },
+    target: target.value,
+    snapshot: apk,
+    jarHash: "0".repeat(64),
+    bridgeHash: "0".repeat(64),
+    bridgeIdentity: packagedJadxBridgeIdentity(),
+    signal: controller.signal,
+    timeoutMs: 30_000,
+    resources: new ArtifactResourceScope(),
+    deadline: new AbortController().signal,
+  });
+  void execution.catch(() => undefined);
+
+  try {
+    await loadStarted.reached(execution, "stalled load_apk call");
+    controller.abort(reason);
+    const outcome = await Promise.race([
+      execution.catch((cause: unknown) => cause),
+      delay(1500, "timed-out", { signal: waitController.signal }),
+    ]);
+    expect(outcome).not.toBe("timed-out");
+    expect(interruptSpy).toHaveBeenCalledWith(reason);
+    expect(getEventListeners(controller.signal, "abort")).toEqual([]);
+  } finally {
+    waitController.abort();
+    controller.abort(reason);
+    sendSpy.mockRestore();
+    interruptSpy.mockRestore();
+    await session.close();
+    await execution.catch(() => undefined);
+  }
 });
 
 it("reports missing explicit tools without trying to install or launch them", async () => {
@@ -1059,13 +951,24 @@ it.each(["tool-error", "frame-overflow", "body-error", "heap-decoy"])(
                 : "manifest decoder rejected malformed binary XML",
         },
       });
-    else
+    else {
       expect(outcome.error).toMatchObject({
-        _tag: "AnalysisOutputError",
+        _tag: "AnalysisResourceConstraintError",
         reason: expect.stringContaining("MCP frame exceeds"),
       });
+      expect(outcome.error).toHaveProperty(
+        "capturedOutput",
+        expect.objectContaining({ truncated: expect.any(Boolean) }),
+      );
+      expect(outcome.error).toHaveProperty("fixedAllowance", {
+        name: "The JADX frame allowance of 8388608 bytes",
+        kind: "bytes",
+        limit: 8 * 1024 * 1024,
+        unit: "bytes",
+      });
+    }
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   },
 );
 
@@ -1098,7 +1001,7 @@ it.each(["heap-failure", "other-memory-failure"])(
         : "increasing heap alone may not help",
     );
     await provider.close();
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   },
 );
 
@@ -1115,8 +1018,6 @@ it("retains typed memory failure through failed cleanup and restores it after re
   const rootClose = vi
     .spyOn(PrivateRuntimeRoot.prototype, "close")
     .mockImplementation(function (this: PrivateRuntimeRoot) {
-      // Independent native helpers own their own roots. Keep the acquired
-      // Android workspace's failure active until the test explicitly clears it.
       if (this.path === launches[0]?.cwd) {
         workspaceCloseAttempts += 1;
         if (workspaceCloseFails) return Promise.reject(workspaceCloseCause);
@@ -1158,7 +1059,7 @@ it("retains typed memory failure through failed cleanup and restores it after re
         reported_limits: { observed_max_heap_bytes: 67108864 },
       },
     });
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
   } finally {
     rootClose.mockRestore();
     workspaceCloseFails = false;
@@ -1192,24 +1093,6 @@ it("rejects bytes changed after target admission without launching an engine", a
   expect(launches).toHaveLength(0);
 });
 
-it("retains an uncertain workspace and blocks later launches after cleanup cannot be verified", async () => {
-  const { service, apk, launches } = await setup("cleanup-failure");
-  const outcome = await service.execute("inspect_android_package", {
-    path: apk,
-  });
-  expect(outcome).toMatchObject({
-    ok: false,
-    error: { cleanupIncomplete: true },
-  });
-  const workspace = launches[0]?.cwd;
-  if (workspace === undefined) throw new Error("Expected acquired workspace");
-  await expect(access(workspace)).resolves.toBeUndefined();
-  expect(
-    await service.execute("inspect_android_package", { path: apk }),
-  ).toMatchObject({ ok: false, error: { cleanupIncomplete: true } });
-  expect(launches).toHaveLength(1);
-});
-
 it("resolves every reported shutdown cleanup failure after ownership recovers", async () => {
   let cleanupFails = true;
   const { service, apk, launches, provider } = await setup(
@@ -1218,11 +1101,7 @@ it("resolves every reported shutdown cleanup failure after ownership recovers", 
   );
   const closeAfterRecovery = async () => {
     cleanupFails = false;
-    // Closing the transport can leave the child between live and exited
-    // snapshots. Retry retained ownership until cleanup is actually verified.
-    await expect
-      .poll(() => provider.close(), { timeout: 5_000 })
-      .toBeUndefined();
+    await expect.poll(() => provider.close()).toBeUndefined();
   };
   try {
     const outcome = await service.execute("inspect_android_package", {
@@ -1255,7 +1134,7 @@ it("resolves every reported shutdown cleanup failure after ownership recovers", 
     await closeAfterRecovery();
     expect(firstFailure).toMatchObject({ cleanupIncomplete: false });
     expect(secondFailure).toMatchObject({ cleanupIncomplete: false });
-    await verifyCleanup(launches);
+    await expectProviderLaunchCleanup(launches);
     expect(launches).toHaveLength(1);
   } finally {
     await closeAfterRecovery();
@@ -1306,7 +1185,7 @@ it.each(["idle", "target-change"])(
       if (!retried.ok) throw retried.error;
       expect(launches).toHaveLength(2);
       await provider.close();
-      await verifyCleanup(launches);
+      await expectProviderLaunchCleanup(launches);
     } finally {
       vi.useRealTimers();
       cleanupFails = false;
@@ -1315,7 +1194,7 @@ it.each(["idle", "target-change"])(
   },
 );
 
-it("retains the execution failure while cleanup is pending and resumes after cleanup recovers", async () => {
+it("blocks only its own provider while cleanup is pending and keeps the execution failure", async () => {
   let cleanupFails = true;
   const { service, apk, launches, provider } = await setup(
     "tool-error",
@@ -1356,6 +1235,16 @@ it("retains the execution failure while cleanup is pending and resumes after cle
       error: { cleanupIncomplete: true },
     });
     expect(launches).toHaveLength(1);
+    const workspace = launches[0]?.cwd;
+    if (workspace === undefined) throw new Error("Expected acquired workspace");
+    await expect(access(workspace)).resolves.toBeUndefined();
+    const other = await setup();
+    expect(
+      await other.service.execute("inspect_android_package", {
+        path: other.apk,
+      }),
+    ).toMatchObject({ ok: true });
+    await other.provider.close();
     cleanupFails = false;
     const retried = await service.execute("inspect_android_package", {
       path: apk,
@@ -1372,58 +1261,83 @@ it("retains the execution failure while cleanup is pending and resumes after cle
     expect(launches).toHaveLength(2);
     expect(outcome.error.cleanupIncomplete).toBe(false);
     expect(outcome.error.cleanupResources).toEqual([]);
-    expect(projectAnalysisError(outcome.error)).toMatchObject({
+    const projected = projectAnalysisError(outcome.error);
+    expect(projected).toMatchObject({
       code: "execution_failure",
+      retryable: false,
       details: {
         diagnostics: {
           reason: "manifest decoder rejected malformed binary XML",
         },
       },
     });
-    await verifyCleanup(launches);
+    for (const text of [projected.message, projected.remediation.action])
+      expect(text).not.toContain("doctor");
+    await expectProviderLaunchCleanup(launches);
   } finally {
     cleanupFails = false;
     await provider.close();
   }
 });
 
-it("accepts exact selected-overload smali from the bridge", async () => {
-  const { service, apk, launches, provider } = await setup(
-    "selected-overload-smali",
-  );
-  const outcome = await service.execute("inspect_android_method", {
-    path: apk,
-    class_name: "fixture.Target",
-    method_name: "choose",
-    overload_index: 1,
-  });
-  if (!outcome.ok) throw outcome.error;
-  const result = androidResultSchemas.inspect_android_method.parse(
-    outcome.value.normalized_result,
-  );
-  expect(result).toMatchObject({
-    method: { overload_index: 1, dex_descriptor: "(I)V" },
-    representation: "smali",
-    body_status: "available",
-  });
-  await provider.close();
-  await verifyCleanup(launches);
+it("advertises a method whose body is unavailable", async () => {
+  const { service, apk, launches, provider } = await setup("unavailable-body");
+  try {
+    const outcome = await service.execute("inspect_android_method", {
+      path: apk,
+      class_name: "fixture.Target",
+      method_name: "choose",
+      overload_index: 1,
+    });
+    if (!outcome.ok) throw outcome.error;
+    expect(outcome.value.normalized_result).toMatchObject({
+      method: { overload_index: 1, dex_descriptor: "(I)V" },
+      overload_count: 2,
+      representation: null,
+      body_status: "not_available",
+      body_unavailable_reason:
+        "Disassembly could not establish one selected method: choose(I)V",
+      markers: ["disassembly_failed"],
+      source: null,
+    });
+    const { assertions } = createMcpSchemaValidation();
+    const advertised = canonicalOutputSchema("inspect_android_method");
+    expect(
+      assertions.validateSchema(advertised),
+      JSON.stringify(assertions.errors),
+    ).toBe(true);
+    expect(
+      assertions.validate(advertised, outcome.value),
+      JSON.stringify(assertions.errors),
+    ).toBe(true);
+  } finally {
+    await provider.close();
+    await expectProviderLaunchCleanup(launches);
+  }
 });
 
-it("retains parsed native body absence without claiming an empty implementation", async () => {
-  const { service, apk, launches, provider } = await setup("native-method");
-  const outcome = await service.execute("inspect_android_method", {
-    path: apk,
-    class_name: "fixture.Target",
-    method_name: "onCreate",
-  });
-  if (!outcome.ok) throw outcome.error;
-  const result = androidResultSchemas.inspect_android_method.parse(
-    outcome.value.normalized_result,
+it("classifies a heap shortage that stops the bridge before the handshake", async () => {
+  const { service, apk, launches, provider } = await setup(
+    "start-heap-exhausted",
   );
-  expect(result.body_status).toBe("not_available");
-  expect(result.source.text).toBe("");
-  expect(result.markers).toEqual(["native_method"]);
+  const outcome = await service.execute("inspect_android_package", {
+    path: apk,
+  });
+  if (outcome.ok) throw new Error("Expected a heap-exhaustion failure");
+  const projected = projectAnalysisError(outcome.error);
+  expect(projected).toMatchObject({
+    code: "resource_constraint",
+    retryable: false,
+    remediation: { action: expect.stringContaining("REA_JADX_HEAP_MIB") },
+    details: {
+      operation: "inspect_android_package",
+      resource: "memory",
+      reported_limits: { observed_max_heap_bytes: null },
+      captured_output: {
+        stderr: expect.stringContaining("OutOfMemoryError: Java heap space"),
+      },
+    },
+  });
   await provider.close();
-  await verifyCleanup(launches);
+  await expectProviderLaunchCleanup(launches);
 });

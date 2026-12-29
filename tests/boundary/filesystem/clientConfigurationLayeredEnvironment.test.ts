@@ -1,3 +1,5 @@
+import { expectResultValue } from "../../support/expectResultValue.js";
+import { HOST_PLATFORM } from "../../../src/platform/HostPlatform.js";
 import { currentClientRegistrationCommand } from "../../../src/application/ClientRegistrationIdentity.js";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -20,6 +22,7 @@ import {
   readClientConfigurationFiles,
 } from "../../../src/application/ClientConfigurationFiles.js";
 import { clientRegistrationEnvironmentDetails } from "../../../src/application/ClientRegistrationEnvironment.js";
+import { supportedClientRegistrationProfile } from "../../fixtures/clientRegistrationProfile.js";
 
 const command = currentClientRegistrationCommand({
   platform: process.platform,
@@ -27,11 +30,12 @@ const command = currentClientRegistrationCommand({
 const language = "x86:LE:32:default";
 const compiler = "borlandcpp";
 
-it.each(["missing", "empty", "legacy", "native"] as const)(
+it.concurrent.for(["missing", "empty", "legacy", "native"] as const)(
   "uses effective OpenCode native activation when the upper layer is %s",
-  async (shape) => {
+  async (shape, { onTestFinished }) => {
     const home = await createTestTempDirectory(
       "rea-opencode-effective-dialect-",
+      onTestFinished,
     );
     const root = join(home, ".config", "opencode");
     await mkdir(root, { recursive: true });
@@ -68,6 +72,7 @@ it.each(["missing", "empty", "legacy", "native"] as const)(
       );
     const client = {
       name: "opencode",
+      registrationProfile: supportedClientRegistrationProfile("opencode"),
       format: "opencode",
       configPath: upper,
       configPaths: [lower, upper],
@@ -75,10 +80,17 @@ it.each(["missing", "empty", "legacy", "native"] as const)(
     expect(
       await configureClientConfiguration(client, {}, command),
     ).toMatchObject({ status: "configured" });
-    const files = await readClientConfigurationFiles(client);
-    expect(files.ok).toBe(true);
+    const files = await readClientConfigurationFiles(
+      client,
+      undefined,
+      HOST_PLATFORM.platform,
+    );
     if (!files.ok) throw new Error(files.error.detail);
-    const effective = effectiveClientConfiguration(files.value);
+    const effective = effectiveClientConfiguration(
+      files.value,
+      undefined,
+      HOST_PLATFORM.platform,
+    );
     expect(effective?.dialect).toBe("opencode_v2");
     expect(
       effective === undefined
@@ -104,8 +116,15 @@ it.each(["missing", "empty", "legacy", "native"] as const)(
   },
 );
 
-const layered = async (lower: unknown, upper: unknown) => {
-  const home = await createTestTempDirectory("rea-layered-environment-");
+const layered = async (
+  lower: unknown,
+  upper: unknown,
+  registerCleanup?: Parameters<typeof createTestTempDirectory>[1],
+) => {
+  const home = await createTestTempDirectory(
+    "rea-layered-environment-",
+    registerCleanup,
+  );
   const directory = join(home, ".config/opencode");
   await mkdir(directory, { recursive: true });
   const paths = [
@@ -126,6 +145,7 @@ const layered = async (lower: unknown, upper: unknown) => {
     await writeFile(path, sources[index]!);
   const client = {
     name: "opencode",
+    registrationProfile: supportedClientRegistrationProfile("opencode"),
     format: "opencode",
     configPath: paths[1]!,
     configPaths: paths,
@@ -133,6 +153,7 @@ const layered = async (lower: unknown, upper: unknown) => {
   const status = async () =>
     (
       await readClientRegistrationStatuses(home, command[1], {
+        platform: HOST_PLATFORM.platform,
         environment: { XDG_CONFIG_HOME: join(home, ".config") },
       })
     ).find(({ client }) => client === "opencode");
@@ -147,13 +168,13 @@ const layered = async (lower: unknown, upper: unknown) => {
   return { client, paths, sources, status, unchanged };
 };
 
-it.skipIf(process.platform !== "win32").each([
+it.skipIf(process.platform !== "win32").concurrent.for([
   { REA_ANALYSIS_PROVIDER: "ghidra", rea_analysis_provider: "hopper" },
   { rea_analysis_provider: "hopper", REA_ANALYSIS_PROVIDER: "ghidra" },
 ])(
   "keeps explicit overrides above inherited Windows aliases: %j",
-  async (lower) => {
-    const fixture = await layered(lower, {});
+  async (lower, { onTestFinished }) => {
+    const fixture = await layered(lower, {}, onTestFinished);
     expect(
       await configureClientConfiguration(
         fixture.client,
@@ -161,13 +182,21 @@ it.skipIf(process.platform !== "win32").each([
         command,
       ),
     ).toMatchObject({ status: "configured" });
-    const sources = await readClientConfigurationFiles(fixture.client);
-    expect(sources.ok).toBe(true);
+    const sources = await readClientConfigurationFiles(
+      fixture.client,
+      undefined,
+      HOST_PLATFORM.platform,
+    );
     if (!sources.ok) throw new Error(sources.error.detail);
     const environment = clientRegistrationEnvironmentDetails(
-      effectiveClientConfiguration(sources.value),
+      effectiveClientConfiguration(
+        sources.value,
+        undefined,
+        HOST_PLATFORM.platform,
+      ),
+      undefined,
+      HOST_PLATFORM.platform,
     );
-    expect(environment.ok).toBe(true);
     if (!environment.ok) throw environment.error;
     expect(environment.value.timeoutInputs?.analysisProvider).toBe("ghidra");
     expect(environment.value.values).toHaveProperty(
@@ -251,9 +280,11 @@ it("keeps higher-priority values and does not copy inherited settings into the w
     ),
   ).toMatchObject({ status: "configured" });
   expect(await readFile(fixture.paths[0]!, "utf8")).toBe(fixture.sources[0]);
-  const configured = parseClientConfiguration(
-    await readFile(fixture.client.configPath, "utf8"),
-    "opencode",
+  const configured = expectResultValue(
+    parseClientConfiguration(
+      await readFile(fixture.client.configPath, "utf8"),
+      "opencode",
+    ),
   );
   expect(effectiveClientServer(configured, "rea")).toHaveProperty(
     "environment",
@@ -277,19 +308,27 @@ it("keeps higher-priority values and does not copy inherited settings into the w
 });
 
 it("merges caller server names as own keys without inventing absent registrations", () => {
-  const lower = parseClientConfiguration(
-    '{"mcp":{"__proto__":{"type":"local","command":["peer"],"environment":{"LOWER":"retained"}}}}',
-    "opencode",
+  const lower = expectResultValue(
+    parseClientConfiguration(
+      '{"mcp":{"__proto__":{"type":"local","command":["peer"],"environment":{"LOWER":"retained"}}}}',
+      "opencode",
+    ),
   );
-  const upper = parseClientConfiguration(
-    '{"mcp":{"__proto__":{"environment":{"UPPER":"selected"}}}}',
-    "opencode",
+  const upper = expectResultValue(
+    parseClientConfiguration(
+      '{"mcp":{"__proto__":{"environment":{"UPPER":"selected"}}}}',
+      "opencode",
+    ),
   );
   expect(effectiveClientServer(lower, "constructor")).toBeUndefined();
-  const effective = effectiveClientConfiguration([
-    { ...lower, sourcePath: "lower.json" },
-    { ...upper, sourcePath: "upper.json" },
-  ]);
+  const effective = effectiveClientConfiguration(
+    [
+      { ...lower, sourcePath: "lower.json" },
+      { ...upper, sourcePath: "upper.json" },
+    ],
+    undefined,
+    HOST_PLATFORM.platform,
+  );
   expect(effective).toBeDefined();
   if (effective === undefined) throw new Error("missing layered configuration");
   expect(Object.keys(effective.servers)).toEqual(["__proto__"]);
@@ -301,14 +340,18 @@ it("merges caller server names as own keys without inventing absent registration
   expect(effectiveClientServer(effective, "toString")).toBeUndefined();
 });
 
-it.each([
+it.concurrent.for([
   ["invalid JSON", { HOPPER_LOADER_ARGS_JSON: "{" }],
   ["invalid value type", { HOPPER_LOADER_ARGS_JSON: 42 }],
   ["invalid environment map", []],
 ])(
   "does not hide a lower-priority %s behind a valid override",
-  async (_name, lower) => {
-    const fixture = await layered(lower, { HOPPER_LOADER_ARGS_JSON: "[]" });
+  async ([, lower], { onTestFinished }) => {
+    const fixture = await layered(
+      lower,
+      { HOPPER_LOADER_ARGS_JSON: "[]" },
+      onTestFinished,
+    );
     expect(
       await inspectClientConfiguration(fixture.client, {}, command),
     ).toMatchObject({
@@ -334,9 +377,11 @@ it("uses inherited settings when creating a missing write layer", async () => {
   expect(
     await configureClientConfiguration(fixture.client, overrides, command),
   ).toMatchObject({ status: "configured" });
-  const parsed = parseClientConfiguration(
-    await readFile(fixture.client.configPath, "utf8"),
-    "opencode",
+  const parsed = expectResultValue(
+    parseClientConfiguration(
+      await readFile(fixture.client.configPath, "utf8"),
+      "opencode",
+    ),
   );
   expect(effectiveClientServer(parsed, "rea")).toHaveProperty(
     "environment",
@@ -362,9 +407,11 @@ it("replaces the selected write layer rather than the last loaded layer", async 
   expect(
     await configureClientConfiguration(client, overrides, command),
   ).toMatchObject({ status: "configured" });
-  const parsed = parseClientConfiguration(
-    await readFile(client.configPath, "utf8"),
-    "opencode",
+  const parsed = expectResultValue(
+    parseClientConfiguration(
+      await readFile(client.configPath, "utf8"),
+      "opencode",
+    ),
   );
   expect(effectiveClientServer(parsed, "rea")).toHaveProperty("environment", {
     REA_GHIDRA_LANGUAGE_ID: language,

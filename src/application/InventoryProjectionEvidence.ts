@@ -1,15 +1,22 @@
+import { unknownTarget } from "../domain/targetIdentity.js";
+import { projectAndroidInventory } from "../domain/android/androidApplication.js";
+import { projectHarmonyInventory } from "../domain/harmony/harmonyApplication.js";
+import {
+  ANDROID_APPLICATION_PROVIDER,
+  HARMONY_APPLICATION_PROVIDER,
+} from "../domain/investigationProviders.js";
 import {
   resolveEvidenceRequest,
   type EvidenceLookup,
 } from "./EvidenceInputResolver.js";
-import type { ExecutionOptions } from "./AnalysisProvider.js";
+import type { ExecutionOptions } from "../ports/AnalysisProvider.js";
 import type { AnalysisInputError } from "../domain/analysisErrorCore.js";
 import type { AnalysisError } from "../domain/analysisErrorBase.js";
 import {
   createEvidence,
   type Evidence,
   type EvidenceProvider,
-  type EvidenceSubjectTarget,
+  evidenceSubjectInput,
 } from "../domain/evidence.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import type { ParsedInventorySet } from "../domain/artifactInventoryEvidence.js";
@@ -30,58 +37,66 @@ export interface InventoryProjectionEvidenceResult {
   readonly sources: readonly Evidence[];
 }
 
-interface InventoryProjectionOptions<
+interface InventoryProjectionSpec<
   Output extends InventoryProjectionResult & JsonValue,
 > {
-  readonly rawInput: unknown;
-  readonly lookup?: EvidenceLookup;
-  readonly execution?: Pick<ExecutionOptions, "signal">;
   readonly project: (
     input: ParsedInventorySet,
   ) => Result<Output, AnalysisInputError>;
   readonly operation: string;
   readonly predicateType: string;
   readonly provider: EvidenceProvider;
-  readonly subjectFormat: (first: Evidence) => EvidenceSubjectTarget["format"];
 }
 
-/** Resolve source inventory once, then wrap its family projection in Evidence. */
-export const projectInventoryEvidence = <
+type ProjectionEvidenceSpec = Omit<
+  InventoryProjectionSpec<InventoryProjectionResult & JsonValue>,
+  "project"
+>;
+
+export const resolveApplicationProjection = <
+  Schema extends typeof applicationInventoryProjectionInputSchema,
+>(
+  operation: string,
+  schema: Schema,
+  rawInput: unknown,
+  lookup: EvidenceLookup | undefined,
+  signal: AbortSignal | undefined,
+) => {
+  const request = resolveEvidenceRequest(operation, rawInput, schema, lookup, {
+    ...(signal === undefined ? {} : { signal }),
+    completeProducers: ["inventory_artifact", "inspect_artifact"],
+  });
+  if (!request.ok) return request;
+  const { input } = request.value;
+  const source = readApplicationInventoryProjection(
+    { inventory_evidence: input.inventory_evidence },
+    operation,
+  );
+  return source.ok ? ok({ source: source.value, input }) : source;
+};
+
+export const applicationProjectionEvidence = <
   Output extends InventoryProjectionResult & JsonValue,
 >(
-  options: InventoryProjectionOptions<Output>,
-): Result<InventoryProjectionEvidenceResult, AnalysisError> => {
-  const request = resolveEvidenceRequest(
-    options.operation,
-    options.rawInput,
-    applicationInventoryProjectionInputSchema,
-    options.lookup,
-    options.execution,
-  );
-  if (!request.ok) return request;
-  const source = readApplicationInventoryProjection(
-    request.value.input,
-    options.operation,
-  );
-  if (!source.ok) return source;
-  const projected = options.project(source.value);
-  if (!projected.ok) return projected;
-  const result = projected.value;
-  const first = source.value.evidence[0];
-  return ok({
+  { predicateType, operation, provider }: ProjectionEvidenceSpec,
+  source: ParsedInventorySet,
+  result: Output,
+  parameters: Readonly<Record<string, JsonValue>> = {},
+): InventoryProjectionEvidenceResult => {
+  const first = source.evidence[0];
+  return {
     evidence: createEvidence(
-      first?.subject === null || first?.subject === undefined
-        ? undefined
-        : {
-            path: first.subject.local_path,
-            sha256: result.root_sha256,
-            format: options.subjectFormat(first),
-          },
-      options.provider,
+      first === undefined
+        ? unknownTarget("derived-from-linked-evidence")
+        : evidenceSubjectInput(first.subject),
+      provider,
       {
-        predicateType: options.predicateType,
-        operation: options.operation,
-        parameters: { inventory_evidence_ids: [...result.source_evidence_ids] },
+        predicateType,
+        operation,
+        parameters: {
+          inventory_evidence_ids: [...result.source_evidence_ids],
+          ...parameters,
+        },
         result,
         rawResult: null,
         confidence: "inferred",
@@ -91,6 +106,44 @@ export const projectInventoryEvidence = <
         evidenceLinks: result.source_evidence_ids,
       },
     ),
-    sources: source.value.evidence,
-  });
+    sources: source.evidence,
+  };
 };
+
+const createApplicationProjection =
+  <Output extends InventoryProjectionResult & JsonValue>(
+    spec: InventoryProjectionSpec<Output>,
+  ) =>
+  (
+    rawInput: unknown,
+    lookup?: EvidenceLookup,
+    execution?: Pick<ExecutionOptions, "signal">,
+  ): Result<InventoryProjectionEvidenceResult, AnalysisError> => {
+    const resolved = resolveApplicationProjection(
+      spec.operation,
+      applicationInventoryProjectionInputSchema,
+      rawInput,
+      lookup,
+      execution?.signal,
+    );
+    if (!resolved.ok) return resolved;
+    const { source } = resolved.value;
+    const projected = spec.project(source);
+    return projected.ok
+      ? ok(applicationProjectionEvidence(spec, source, projected.value))
+      : projected;
+  };
+
+export const projectAndroidApplicationEvidence = createApplicationProjection({
+  project: projectAndroidInventory,
+  operation: "project_android_application_graph",
+  predicateType: "rea.android-application-graph",
+  provider: ANDROID_APPLICATION_PROVIDER,
+});
+
+export const projectHarmonyApplicationEvidence = createApplicationProjection({
+  project: projectHarmonyInventory,
+  operation: "project_harmony_application_graph",
+  predicateType: "rea.harmony-application-graph",
+  provider: HARMONY_APPLICATION_PROVIDER,
+});

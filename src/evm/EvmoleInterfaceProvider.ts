@@ -1,39 +1,46 @@
+import { RetryableClose } from "../kernel/RetryableClose.js";
+import { systemCodeFromError } from "../kernel/reportedSystemCode.js";
+import { finalizedResult, runOwned } from "../providers/runOwned.js";
+import {
+  capturedProviderOutput,
+  providerResultDiagnostics,
+} from "../process/capturedProviderOutput.js";
 import { EvmAdmissionError } from "./EvmAdmissionError.js";
+import { HOST_PLATFORM, type HostPlatform } from "../platform/HostPlatform.js";
 import type { ProviderRejectionCode } from "../domain/providerSelection.js";
 import { snapshotEnvironment } from "../process/snapshotEnvironment.js";
 import type { JsonValue } from "../domain/jsonValue.js";
 import { safeParseUtf8Json } from "../domain/safeJson.js";
-import { createHash, randomUUID } from "node:crypto";
-import { access, readFile, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, stat, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { z } from "zod";
+import type { z } from "zod";
+import {
+  classifyProviderFailure,
+  type ProviderFailureDialect,
+} from "../providers/classifyProviderFailure.js";
 import {
   createAnalysisExecution,
   type ExecutionOptions,
   type ProviderAvailability,
-} from "../application/AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
 import type {
   EvmInterfaceExecution,
   EvmInterfacePort,
-} from "../application/evm/EvmInterfacePort.js";
+} from "../ports/evm/EvmInterfacePort.js";
 import {
   completedStableArtifact,
   readStableArtifact,
-} from "../artifacts/readStableArtifact.js";
-import { completedStableArtifactObservation } from "../artifacts/StableArtifactObservation.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
-import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { ArtifactReaderFailure } from "../artifacts/ArtifactReader.js";
-import {
-  artifactFileCancellationCause,
+  ArtifactResourceScope,
+  ArtifactReaderFailure,
+  artifactFileCancellationError,
   bindArtifactFileCleanup,
-} from "../artifacts/ArtifactFileOperation.js";
-import {
   AnalysisCleanupLease,
   AnalysisCleanupLeaseGroup,
-} from "../artifacts/AnalysisCleanupLease.js";
+} from "../resources/index.js";
+import { analysisErrorWithCleanupDependencies } from "../domain/analysisErrorCleanup.js";
 import {
   OwnedCommandFailure,
   ownedCommandResources,
@@ -44,12 +51,16 @@ import {
   type AnalysisCapturedOutput,
 } from "../domain/analysisErrorBase.js";
 import {
-  AnalysisCancelledError,
+  type AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
-  AnalysisUnsupportedTargetError,
   AnalysisInputError,
+  AnalysisTargetFailureError,
   AnalysisOutputError,
+  cancelledBy,
+  type AbortedSignal,
+  unsupportedTarget,
 } from "../domain/analysisErrorCore.js";
+import { isAbortOf } from "../process/SignalAbort.js";
 import {
   projectAnalysisError,
   projectAnalysisErrorWithoutCapturedOutput,
@@ -57,56 +68,86 @@ import {
 import { evmInterfaceEvidence } from "../domain/evm/evmInterfaceEvidence.js";
 import {
   DEFAULT_EVM_TIMEOUT_MS,
+  selectedEvmProducerLimits,
   type InspectEvmInterfaceInput,
   evmInterfaceSchema,
+  evmCompilerSelection,
+  evmProducerLimitRecovery,
 } from "../domain/evm/evmInterface.js";
-import { solidityMetadataSchema } from "../domain/evm/solidityMetadata.js";
 import { ProviderAdapterError } from "../domain/providerAdapterError.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import { err, ok, type Result } from "../domain/result.js";
 import { PrivateRuntimeRoot } from "../process/PrivateRuntimeRoot.js";
 import type { ProviderProcessSupervisor } from "../process/ProviderProcess.js";
 import {
-  evmInterfaceFailure,
-  capturedEvmOutput,
+  describeLinuxResourceLimitsFailure,
+  readLinuxResourceLimits,
+  type LinuxResourceLimits,
+} from "../process/LinuxResourceLimits.js";
+import {
+  evmFailureDialect,
+  compilerJsonLimitRefusal,
   evmReplyBudgetFailure,
   type EvmFileSizeFailureEvidence,
 } from "./EvmoleFailures.js";
+import { projectEvmoleFunctions } from "./EvmoleInterfaceAdapter.js";
 import {
-  evmoleInterfaceReplySchema,
-  projectEvmoleFunctions,
-} from "./EvmoleInterfaceAdapter.js";
-import {
-  EVM_CPU_SECONDS,
-  EVM_INTERFACE_LIMITS,
+  EVM_WORKER_HEAP_MIB,
   EVM_FILE_SIZE_FAILURE_EXIT,
 } from "./EvmoleRelease.js";
+import {
+  MAX_EVM_WORKER_REQUEST_BYTES,
+  evmWorkerReplySchema,
+} from "./EvmInterfaceWorkerContract.js";
+import { invariantViolation } from "../domain/internalInvariant.js";
+import { SOLC_JSON_LIMITS } from "../domain/evm/solcCompilerJson.js";
+import {
+  compilerDiagnosticsBindCarrier,
+  compilerIdentityBytes,
+} from "../domain/evm/solcArtifact.js";
 import { EVMOLE_PROVIDER_IDENTITY } from "./EvmoleProviderIdentity.js";
 import { decodeEvmBytecodeCarrier } from "./EvmBytecodeCarrier.js";
+import { assertArtifactCommandPath } from "../process/ArtifactCommandPath.js";
+import { classifyLaunchFailure } from "../process/classifyProviderOutcome.js";
 import {
-  selectEvmWorkerLimits,
-  type EvmWorkerLimits,
-} from "./EvmWorkerLimits.js";
+  admitLinuxLimiter,
+  LIMITER_PROBE_LIMITS,
+  readLimiterProbeOutput,
+} from "../process/LinuxLimiterAdmission.js";
+import { launcherFailureOf } from "../process/launchFailure.js";
+import { errorMessage } from "../kernel/errorMessage.js";
+import { sha256Hex } from "../kernel/sha256Hex.js";
 
 const OPERATION = "inspect_evm_interface";
+
+const abortedFailure = (
+  signal: AbortedSignal,
+  retainedOutput: AnalysisCapturedOutput | undefined,
+): AnalysisCancelledError =>
+  cancelledBy(
+    OPERATION,
+    signal,
+    retainedOutput === undefined ? {} : { capturedOutput: retainedOutput },
+  );
 const HOST_REQUIREMENT =
   "Initial real-verified offline EVM interface profile supports Linux x64 only.";
+const HOST_REMEDIATION =
+  "Run inspect_evm_interface on a Linux x64 host with caller-supplied util-linux prlimit (/usr/bin/prlimit or REA_EVM_PRLIMIT_COMMAND); no setting enables it on this host.";
 
-/** The EVM interface profile runs only on Linux x64; discovery and execution share this check. */
 export const evmHostSupported = (
   platform: NodeJS.Platform,
   arch: string,
 ): boolean => platform === "linux" && arch === "x64";
-export const EVM_PRLIMIT_COMMAND_DEFAULT = "/usr/bin/prlimit";
+const EVM_PRLIMIT_COMMAND_DEFAULT = "/usr/bin/prlimit";
 
-export interface EvmLimiterProbeFileSystem {
+interface EvmLimiterProbeFileSystem {
   access(path: string, mode: number): Promise<void>;
   stat(path: string): Promise<{ isFile(): boolean }>;
 }
 
-export interface EvmLimiterProbeOptions {
-  readonly platform?: NodeJS.Platform;
-  readonly arch?: string;
+interface EvmLimiterProbeOptions {
+  readonly platform: NodeJS.Platform;
+  readonly arch: string;
   readonly fs?: EvmLimiterProbeFileSystem;
   readonly signal?: AbortSignal;
 }
@@ -118,27 +159,25 @@ type EvmLimiterSelection = {
 type EvmLimiterUnavailable = EvmLimiterSelection & {
   readonly code: ProviderRejectionCode;
   readonly reason: string;
+  readonly remediation: string;
   readonly cause: unknown;
 };
 
-/** Select and validate the exact limiter using the same owner check at discovery and admission. */
 const selectEvmLimiter = async (
   environment: Readonly<NodeJS.ProcessEnv>,
-  probes?: {
-    readonly platform?: NodeJS.Platform;
-    readonly arch?: string;
+  probes: {
+    readonly platform: NodeJS.Platform;
+    readonly arch: string;
     readonly fs?: EvmLimiterProbeFileSystem;
   },
   signal?: AbortSignal,
   operation = OPERATION,
 ): Promise<Result<EvmLimiterSelection, EvmLimiterUnavailable> | undefined> => {
   const throwIfAborted = (): void => {
-    if (signal?.aborted)
-      throw new AnalysisCancelledError(operation, { cause: signal.reason });
+    if (signal?.aborted) throw cancelledBy(operation, signal);
   };
   throwIfAborted();
-  const platform = probes?.platform ?? process.platform;
-  const arch = probes?.arch ?? process.arch;
+  const { platform, arch } = probes;
   if (!evmHostSupported(platform, arch)) return undefined;
 
   const path =
@@ -149,7 +188,7 @@ const selectEvmLimiter = async (
       throw new EvmAdmissionError("prlimit_not_absolute", {
         setting: "REA_EVM_PRLIMIT_COMMAND",
       });
-    const fs = probes?.fs ?? { access, stat };
+    const fs = probes.fs ?? { access, stat };
     await fs.access(path, constants.X_OK);
     throwIfAborted();
     if (!(await fs.stat(path)).isFile())
@@ -158,7 +197,9 @@ const selectEvmLimiter = async (
     return ok({ path, diagnostics });
   } catch (cause: unknown) {
     throwIfAborted();
-    if (cause instanceof EvmAdmissionError)
+    if (cause instanceof EvmAdmissionError) {
+      const reason = `Selected util-linux prlimit path ${path} ${cause.code === "prlimit_not_absolute" ? "is not an absolute executable regular file" : "is not an absolute executable regular file (not a regular file)"}.`;
+      const remediation = `Set REA_EVM_PRLIMIT_COMMAND to an absolute executable regular file for caller-supplied util-linux prlimit (currently selected: ${path}).`;
       return err({
         path,
         code: "not_configured",
@@ -167,23 +208,20 @@ const selectEvmLimiter = async (
           code: cause.code,
           ...cause.detail,
         },
-        reason: `Set REA_EVM_PRLIMIT_COMMAND to an absolute executable regular file for caller-supplied util-linux prlimit. The selected path ${path} ${cause.code === "prlimit_not_absolute" ? "is not absolute" : "is not a regular file"}.`,
+        reason,
+        remediation,
         cause,
       });
-    const systemCode =
-      cause instanceof Error &&
-      "code" in cause &&
-      typeof cause.code === "string"
-        ? cause.code
-        : undefined;
+    }
+    const systemCode = systemCodeFromError(cause);
     const permissionDenied = systemCode === "EACCES" || systemCode === "EPERM";
     const missing = systemCode === "ENOENT" || systemCode === "ENOTDIR";
     const recovery = permissionDenied
-      ? "Grant execute permission and filesystem access to the selected file, or set REA_EVM_PRLIMIT_COMMAND to an accessible absolute executable regular file for util-linux prlimit."
+      ? `Grant execute permission and filesystem access to ${path}, or set REA_EVM_PRLIMIT_COMMAND to an accessible absolute executable regular file for caller-supplied util-linux prlimit.`
       : missing
-        ? "Set REA_EVM_PRLIMIT_COMMAND to an existing absolute executable regular file for util-linux prlimit."
-        : "Check the selected file and filesystem access, or set REA_EVM_PRLIMIT_COMMAND to an accessible absolute executable regular file for util-linux prlimit.";
-    const reason = `Offline EVM interface inspection requires caller-supplied util-linux prlimit: ${path}; ${cause instanceof Error ? cause.message : String(cause)}. ${recovery}`;
+        ? `Set REA_EVM_PRLIMIT_COMMAND to an existing absolute executable regular file for caller-supplied util-linux prlimit (${path} was not found).`
+        : `Check ${path} and filesystem access, or set REA_EVM_PRLIMIT_COMMAND to an accessible absolute executable regular file for caller-supplied util-linux prlimit.`;
+    const reason = `Offline EVM interface inspection requires caller-supplied util-linux prlimit: ${path}; ${errorMessage(cause)}.`;
     return err({
       path,
       code: missing ? "executable_missing" : "runtime_unavailable",
@@ -192,20 +230,20 @@ const selectEvmLimiter = async (
         ...(systemCode === undefined ? {} : { system_code: systemCode }),
       },
       reason,
+      remediation: recovery,
       cause,
     });
   }
 };
 
-/** Fresh, process-free observation of the limiter prerequisite used by EVM execution. */
 export const evmLimiterAvailability = async (
   environment: Readonly<NodeJS.ProcessEnv>,
-  probes?: EvmLimiterProbeOptions,
+  probes: EvmLimiterProbeOptions,
 ): Promise<ProviderAvailability | undefined> => {
   const selected = await selectEvmLimiter(
     environment,
     probes,
-    probes?.signal,
+    probes.signal,
     "binary_session",
   );
   if (selected === undefined) return undefined;
@@ -220,30 +258,12 @@ export const evmLimiterAvailability = async (
         status: "unavailable",
         code: selected.error.code,
         reason: selected.error.reason,
-        // The limiter owner does not yet author a separate repair (#8508).
-        remediation: selected.error.reason,
+        remediation: selected.error.remediation,
         diagnostics: selected.error.diagnostics,
       };
 };
 
-const replySchema = z.discriminatedUnion("ok", [
-  z.strictObject({
-    ok: z.literal(true),
-    version: z.literal("0.9.3"),
-    bytecode: z.strictObject({
-      sha256: z.string().regex(/^[a-f0-9]{64}$/),
-      bytes: z.int().nonnegative(),
-      hex: z.string().regex(/^(?:[a-f0-9]{2})*$/),
-      metadata: solidityMetadataSchema.optional(),
-    }),
-    raw: evmoleInterfaceReplySchema,
-  }),
-  z.strictObject({
-    ok: z.literal(false),
-    reason: z.enum(["format", "decoder", "output-limit", "unsupported"]),
-    message: z.string(),
-  }),
-]);
+const replySchema = evmWorkerReplySchema;
 type Launcher = NonNullable<Parameters<typeof runOwnedCommand>[2]>["launcher"];
 type EvmOutcome = Result<EvmInterfaceExecution, AnalysisError>;
 type EvmRuntimeRoot = Pick<PrivateRuntimeRoot, "path" | "close">;
@@ -254,7 +274,7 @@ type PendingEvmCleanup = {
   root:
     | { readonly owner: EvmRuntimeRoot; readonly lease: AnalysisCleanupLease }
     | undefined;
-  process: { readonly lease: AnalysisCleanupLease } | undefined;
+  process: AnalysisCleanupLease | undefined;
 };
 
 const ownerCleanupMarker = (
@@ -303,7 +323,7 @@ const retainedCleanupFailure = (cause: unknown): ProviderCleanupError => {
     cause instanceof AnalysisError && cause.cleanupResources.length > 0
       ? cause.cleanupResources
       : ["EVM provider cleanup"],
-    { reason: cause instanceof Error ? cause.message : String(cause) },
+    { reason: errorMessage(cause) },
     {
       operation: OPERATION,
       cause,
@@ -312,11 +332,29 @@ const retainedCleanupFailure = (cause: unknown): ProviderCleanupError => {
   );
 };
 
+const inheritedLimitsDialect = {
+  providerId: EVMOLE_PROVIDER_IDENTITY.id,
+  operation: OPERATION,
+  readCleanup: (read, primary) => {
+    const cleanup = retainedCleanupFailure(read);
+    return primary === undefined
+      ? cleanup
+      : analysisErrorWithCleanupDependencies(primary, cleanup, OPERATION);
+  },
+  unclassified: (failure, details) => {
+    const reason = describeLinuxResourceLimitsFailure(failure);
+    return new AnalysisCapabilityUnavailableError(
+      EVMOLE_PROVIDER_IDENTITY.id,
+      OPERATION,
+      reason,
+      { ...details, cause: failure, userMessage: reason },
+    );
+  },
+} satisfies ProviderFailureDialect;
+
 const compactErrorProjection = (error: AnalysisError) => {
   const projection = projectAnalysisError(error);
   if (error.capturedOutput === undefined) return projection;
-  // The cleanup result owns this exact captured stream. Other diagnostics and
-  // partial Evidence retain their original fields, including stdout/stderr.
   const details = { ...projection.details };
   delete details.captured_output;
   return { ...projection, details };
@@ -355,17 +393,13 @@ const evmCleanupFailure = (
   );
 };
 
-/** The private reply owner separates completed bytes from descriptor finalization. */
 const evmReplyCompletionFailure = (
   cause: ArtifactReaderFailure,
   capturedOutput: AnalysisCapturedOutput,
 ): AnalysisError => {
   const cancellation =
     cause.reason === "cancelled"
-      ? new AnalysisCancelledError(OPERATION, {
-          cause: artifactFileCancellationCause(cause),
-          capturedOutput,
-        })
+      ? artifactFileCancellationError(OPERATION, cause, { capturedOutput })
       : undefined;
   if (cause.cleanup === undefined) {
     if (cancellation !== undefined) return cancellation;
@@ -384,20 +418,15 @@ const evmReplyCompletionFailure = (
   bindArtifactFileCleanup(cause, cleanup);
   return cancellation === undefined
     ? cleanup
-    : analysisErrorWithCleanupFailure(
-        cancellation,
-        cleanup,
-        OPERATION,
-      ).bindCleanupDependencies([cancellation, cleanup]);
+    : analysisErrorWithCleanupDependencies(cancellation, cleanup, OPERATION);
 };
 
-/** Run unchanged EVMole/WASM in an owned worker; no target, chain or network execution. */
 export class EvmoleInterfaceProvider implements EvmInterfacePort {
   readonly #resources = new ArtifactResourceScope();
   #resourceScopeLease: AnalysisCleanupLease | undefined;
   #tail: Promise<void> = Promise.resolve();
   #closing = false;
-  #closePromise: Promise<void> | undefined;
+  readonly #closeAttempt = new RetryableClose();
   #pendingCleanup: PendingEvmCleanup | undefined;
 
   #artifactScopeLease(): AnalysisCleanupLease {
@@ -422,9 +451,9 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
     readonly createRuntime: () => Promise<
       Pick<PrivateRuntimeRoot, "path" | "close">
     > = () => PrivateRuntimeRoot.create({ prefix: "rea-evm-interface-" }),
+    readonly host: HostPlatform = HOST_PLATFORM,
   ) {}
 
-  /** Bind recovered interface candidates to both original carrier and decoded byte identity. */
   inspect(
     input: InspectEvmInterfaceInput,
     options?: ExecutionOptions,
@@ -432,23 +461,27 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
     if (this.#closing) return Promise.resolve(err(this.#closedError()));
     const operation = this.#tail.then(async () => {
       if (this.#closing) return err(this.#closedError());
-      const environment = snapshotEnvironment(this.environment);
+      const environment = snapshotEnvironment(
+        this.environment,
+        this.host.platform,
+      );
       try {
         return await this.#resources.run(() =>
           this.#inspect(input, environment, options),
         );
       } catch (cause: unknown) {
-        const failure = evmInterfaceFailure(
+        const failure = classifyProviderFailure(
           cause,
-          "artifact-read",
-          input.path,
-          undefined,
-          environment.REA_EVM_PRLIMIT_COMMAND ?? EVM_PRLIMIT_COMMAND_DEFAULT,
-          undefined,
-          input.timeout_ms ?? DEFAULT_EVM_TIMEOUT_MS,
+          evmFailureDialect({
+            phase: "artifact-read",
+            path: input.path,
+            limiter:
+              environment.REA_EVM_PRLIMIT_COMMAND ??
+              EVM_PRLIMIT_COMMAND_DEFAULT,
+            timeoutMs: input.timeout_ms ?? DEFAULT_EVM_TIMEOUT_MS,
+            producerLimits: selectedEvmProducerLimits(input.producer_limits),
+          }),
         );
-        if (cause instanceof ArtifactReaderFailure)
-          bindArtifactFileCleanup(cause, failure);
         return err(failure);
       }
     });
@@ -464,12 +497,13 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
     environment: Readonly<NodeJS.ProcessEnv>,
     options?: ExecutionOptions,
   ): Promise<Result<EvmInterfaceExecution, AnalysisError>> {
+    const { encoding } = input;
+    const compilerSelection = evmCompilerSelection(input);
     const pending = await this.#retire();
     if (pending !== undefined) return err(pending);
     let root: Pick<PrivateRuntimeRoot, "path" | "close"> | undefined;
     let rootLease: AnalysisCleanupLease | undefined;
     let processOwner: ProviderProcessSupervisor | undefined;
-    let processLease: AnalysisCleanupLease | undefined;
     let processCleanup:
       | {
           readonly reason: string;
@@ -513,28 +547,59 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
       return rootLease;
     };
     const timeoutMs = input.timeout_ms ?? DEFAULT_EVM_TIMEOUT_MS;
+    const producerLimits = selectedEvmProducerLimits(input.producer_limits);
     let retainedOutput: AnalysisCapturedOutput | undefined;
     let replyFinalization: AnalysisError | undefined;
     let phase: "configuration" | "artifact-read" | "worker" = "configuration";
-    let workerLimits: EvmWorkerLimits | undefined;
+    let workerLimits: LinuxResourceLimits | undefined;
     let limiter =
       environment.REA_EVM_PRLIMIT_COMMAND ?? EVM_PRLIMIT_COMMAND_DEFAULT;
+    const carrierBudget =
+      compilerSelection === undefined
+        ? producerLimits.input_bytes
+        : Math.min(producerLimits.input_bytes, SOLC_JSON_LIMITS.inputBytes);
     let result: Result<EvmInterfaceExecution, AnalysisError>;
     try {
       if (options?.signal?.aborted)
-        throw new AnalysisCancelledError(OPERATION, {
-          cause: options.signal.reason,
-        });
-      if (!evmHostSupported(process.platform, process.arch))
+        throw cancelledBy(OPERATION, options.signal);
+      if (compilerSelection !== undefined) {
+        const identityBytes = compilerIdentityBytes(compilerSelection);
+        if (identityBytes > carrierBudget)
+          throw new AnalysisInputError(
+            OPERATION,
+            {
+              conformsToInputContract: true,
+              userMessage:
+                "The exact compiler identities do not fit the admitted carrier budget.",
+              remediationAction:
+                identityBytes > producerLimits.input_bytes
+                  ? evmProducerLimitRecovery(producerLimits, "input_bytes")
+                  : "Select exact source-unit and contract keys that exist in the compiler output.",
+            },
+            [
+              {
+                path: ["encoding"],
+                reason: "out_of_range",
+                message: `Exact compiler identities occupy ${String(identityBytes)} UTF-8 bytes above the admitted carrier budget of ${String(carrierBudget)} bytes; no admitted carrier can contain these exact keys.`,
+                maximum: carrierBudget,
+                observed: identityBytes,
+              },
+            ],
+          );
+      }
+      if (!evmHostSupported(this.host.platform, this.host.architecture))
         throw new AnalysisCapabilityUnavailableError(
           EVMOLE_PROVIDER_IDENTITY.id,
           OPERATION,
           HOST_REQUIREMENT,
-          { userMessage: HOST_REQUIREMENT },
+          {
+            userMessage: HOST_REQUIREMENT,
+            remediationAction: HOST_REMEDIATION,
+          },
         );
       const selectedLimiter = await selectEvmLimiter(
         environment,
-        undefined,
+        { platform: this.host.platform, arch: this.host.architecture },
         options?.signal,
       );
       if (selectedLimiter === undefined)
@@ -542,7 +607,10 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           EVMOLE_PROVIDER_IDENTITY.id,
           OPERATION,
           HOST_REQUIREMENT,
-          { userMessage: HOST_REQUIREMENT },
+          {
+            userMessage: HOST_REQUIREMENT,
+            remediationAction: HOST_REMEDIATION,
+          },
         );
       if (!selectedLimiter.ok) {
         limiter = selectedLimiter.error.path;
@@ -554,35 +622,24 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
             cause: selectedLimiter.error.cause,
             diagnostics: selectedLimiter.error.diagnostics,
             userMessage: selectedLimiter.error.reason,
+            remediationAction: selectedLimiter.error.remediation,
           },
         );
       }
       limiter = selectedLimiter.value.path;
-      let inheritedLimits: string;
       try {
-        inheritedLimits = await readFile("/proc/self/limits", "utf8");
+        workerLimits = await readLinuxResourceLimits(
+          producerLimits,
+          this.#resources,
+          options?.signal,
+        );
       } catch (cause: unknown) {
-        const reason = `Could not read inherited Linux resource limits at /proc/self/limits: ${cause instanceof Error ? cause.message : String(cause)}`;
-        throw new AnalysisCapabilityUnavailableError(
-          EVMOLE_PROVIDER_IDENTITY.id,
-          OPERATION,
-          reason,
-          { cause, userMessage: reason },
-        );
+        throw classifyProviderFailure(cause, inheritedLimitsDialect);
       }
-      const limits = selectEvmWorkerLimits(inheritedLimits);
-      if (!limits.ok)
-        throw new AnalysisCapabilityUnavailableError(
-          EVMOLE_PROVIDER_IDENTITY.id,
-          OPERATION,
-          limits.error,
-          { userMessage: limits.error },
-        );
-      workerLimits = limits.value;
       phase = "artifact-read";
       const carrier = await readStableArtifact(
         input.path,
-        EVM_INTERFACE_LIMITS.inputBytes,
+        carrierBudget,
         options?.signal,
         undefined,
         this.#resources,
@@ -598,29 +655,140 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         mode: 0o600,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
       });
-      await writeFile(
-        requestPath,
-        JSON.stringify({
-          snapshot_path: snapshotPath,
-          reply_path: replyPath,
-          failure_marker_path: join(root.path, "resource.failure"),
-          encoding: input.encoding,
-        }),
-        { flag: "wx", mode: 0o600 },
-      );
+      const requestJson = JSON.stringify({
+        snapshot_path: snapshotPath,
+        reply_path: replyPath,
+        failure_marker_path: join(root.path, "resource.failure"),
+        file_size_bytes: workerLimits.file_bytes,
+        encoding: input.encoding,
+        ...(input.compiler_selection === undefined
+          ? {}
+          : { compiler_selection: input.compiler_selection }),
+        producer_limits: producerLimits,
+      });
+      if (Buffer.byteLength(requestJson) > MAX_EVM_WORKER_REQUEST_BYTES)
+        throw invariantViolation(
+          "Encoded worker request exceeds the shared request ceiling.",
+        );
+      await writeFile(requestPath, requestJson, { flag: "wx", mode: 0o600 });
       const { NODE_OPTIONS: _ambientNodeOptions, ...workerEnvironment } =
         environment;
+      const retainCleanup = (
+        owner: ProviderProcessSupervisor,
+        cleanup: { readonly reason: string },
+      ) => {
+        processOwner = owner;
+        processLeaseFor(owner);
+        processCleanup = {
+          reason: cleanup.reason,
+          resources:
+            owner.launch.ownership === undefined
+              ? ["owned-worker"]
+              : ownedCommandResources(owner.launch.ownership, root?.path),
+        };
+      };
+      const probeRoot = root.path;
+      const { command: admittedLimiter } = await admitLinuxLimiter({
+        environment,
+        configurationKey: "REA_EVM_PRLIMIT_COMMAND",
+        subject: "inspecting EVM bytecode",
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+        operation: OPERATION,
+        provider: EVMOLE_PROVIDER_IDENTITY.id,
+        probe: async (selected, arguments_) => {
+          let probeCleanupRetained = false;
+          const output = await runOwnedCommand(
+            {
+              command: selected.invocationPath,
+              arguments: arguments_,
+              cwd: probeRoot,
+              expectedCommand: null,
+              runId: `rea-evm-limiter-probe-${randomUUID()}`,
+              hostEnvironment: {
+                ...workerEnvironment,
+                LC_ALL: "C",
+                LANG: "C",
+              },
+            },
+            {
+              timeoutMs: LIMITER_PROBE_LIMITS.command_timeout_ms,
+              diagnosticBytes: LIMITER_PROBE_LIMITS.output_bytes,
+            },
+            {
+              ...(options?.signal === undefined
+                ? {}
+                : { signal: options.signal }),
+              ...(this.launcher === undefined
+                ? {}
+                : { launcher: this.launcher }),
+              retainCleanup: (owner, cleanup) => {
+                probeCleanupRetained = true;
+                retainCleanup(owner, cleanup);
+              },
+            },
+          ).catch((cause: unknown) => {
+            const launchFailure = launcherFailureOf(cause);
+            if (launchFailure !== undefined)
+              throw classifyLaunchFailure(launchFailure, {
+                providerId: EVMOLE_PROVIDER_IDENTITY.id,
+                operation: OPERATION,
+                command: selected.invocationPath,
+                selection: "the selected limiter",
+                fixedArguments: true,
+                details: { cause },
+              });
+            if (
+              cause instanceof OwnedCommandFailure &&
+              cause.reason === "process" &&
+              cause.snapshot !== null &&
+              cause.cleanupOwner === undefined &&
+              cause.cleanupFailure === null
+            )
+              throw new ProviderAdapterError(
+                EVMOLE_PROVIDER_IDENTITY.id,
+                OPERATION,
+                {
+                  cause,
+                  capturedOutput: capturedProviderOutput(cause.snapshot),
+                  diagnostics: {
+                    reason:
+                      "The selected limiter could not be run or exited unsuccessfully",
+                    exit_code: cause.snapshot.exitCode ?? null,
+                  },
+                },
+              );
+            throw cause;
+          });
+          const probeOutput = capturedProviderOutput(output);
+          if (probeCleanupRetained)
+            throw new ProviderAdapterError(
+              EVMOLE_PROVIDER_IDENTITY.id,
+              OPERATION,
+              {
+                capturedOutput: probeOutput,
+                diagnostics: {
+                  reason:
+                    "The selected limiter probe left an unresolved process",
+                },
+              },
+            );
+          return readLimiterProbeOutput(output, OPERATION, probeOutput);
+        },
+      });
+      await assertArtifactCommandPath(admittedLimiter, OPERATION, {
+        signal: options?.signal,
+      });
       const execution = await runOwnedCommand(
         {
-          command: limiter,
+          command: admittedLimiter.invocationPath,
           arguments: [
-            `--as=${String(workerLimits.addressSpaceBytes)}:`,
-            `--fsize=${String(workerLimits.fileSizeBytes)}:`,
+            `--as=${String(workerLimits.address_space_bytes)}:`,
+            `--fsize=${String(workerLimits.file_bytes)}:`,
             "--core=0:",
-            `--cpu=${String(workerLimits.cpuSeconds)}:`,
+            `--cpu=${String(workerLimits.cpu_seconds)}:`,
             "--",
             process.execPath,
-            "--max-old-space-size=256",
+            `--max-old-space-size=${String(EVM_WORKER_HEAP_MIB)}`,
             "--v8-pool-size=1",
             "--disable-wasm-trap-handler",
             fileURLToPath(
@@ -635,25 +803,16 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         },
         {
           timeoutMs,
-          diagnosticBytes: EVM_INTERFACE_LIMITS.diagnosticBytes,
+          diagnosticBytes: producerLimits.diagnostic_bytes,
+          runtime: "v8",
         },
         {
           ...(options?.signal === undefined ? {} : { signal: options.signal }),
           ...(this.launcher === undefined ? {} : { launcher: this.launcher }),
-          retainCleanup: (owner, cleanup) => {
-            processOwner = owner;
-            processLease = processLeaseFor(owner);
-            processCleanup = {
-              reason: cleanup.reason,
-              resources:
-                owner.launch.ownership === undefined
-                  ? ["owned-worker"]
-                  : ownedCommandResources(owner.launch.ownership, root?.path),
-            };
-          },
+          retainCleanup,
         },
       );
-      const capturedOutput = capturedEvmOutput(execution);
+      const capturedOutput = capturedProviderOutput(execution);
       retainedOutput = capturedOutput;
       let reply: z.output<typeof replySchema>;
       try {
@@ -661,7 +820,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         try {
           file = await readStableArtifact(
             replyPath,
-            EVM_INTERFACE_LIMITS.outputBytes,
+            producerLimits.output_bytes,
             options?.signal,
             undefined,
             this.#resources,
@@ -686,8 +845,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           cause instanceof ArtifactReaderFailure &&
           cause.reason === "cancelled"
         ) {
-          const failure = new AnalysisCancelledError(OPERATION, {
-            cause: artifactFileCancellationCause(cause),
+          const failure = artifactFileCancellationError(OPERATION, cause, {
             capturedOutput,
             ...(cleanup === undefined ? {} : { cleanup }),
           });
@@ -699,14 +857,18 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           cause instanceof ArtifactReaderFailure &&
           cause.reason === "limit" &&
           cause.boundary === "file-size"
-            ? evmReplyBudgetFailure(cause.message, {
-                cause,
-                capturedOutput,
-                ...(cleanup === undefined ? {} : { cleanup }),
-              })
+            ? evmReplyBudgetFailure(
+                cause.message,
+                {
+                  cause,
+                  capturedOutput,
+                  ...(cleanup === undefined ? {} : { cleanup }),
+                },
+                producerLimits,
+              )
             : new AnalysisOutputError(
                 OPERATION,
-                `Owned interface worker reply failed for ${input.path}: ${cause instanceof Error ? cause.message : String(cause)}`,
+                `Owned interface worker reply failed for ${input.path}: ${errorMessage(cause)}`,
                 {
                   cause,
                   capturedOutput,
@@ -718,86 +880,244 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         throw failure;
       }
       if (!reply.ok) {
-        if (reply.reason === "unsupported")
-          throw new AnalysisUnsupportedTargetError(
+        if (
+          compilerSelection !== undefined
+            ? reply.carrier_sha256 !== carrier.sha256 ||
+              !compilerDiagnosticsBindCarrier(
+                reply.compiler_diagnostics,
+                carrier.bytes,
+              )
+            : reply.compiler_diagnostics !== undefined ||
+              reply.compiler_diagnostics_omitted !== undefined ||
+              reply.carrier_sha256 !== undefined
+        )
+          throw new AnalysisOutputError(
             OPERATION,
-            input.path,
-            reply.message,
+            "Compiler failure evidence does not bind to the selected carrier.",
             { capturedOutput },
           );
-        if (reply.reason === "format")
-          throw new AnalysisInputError(OPERATION, { capturedOutput }, [
+        const diagnostics =
+          compilerSelection === undefined
+            ? undefined
+            : {
+                carrier_path: input.path,
+                carrier_sha256: carrier.sha256,
+                carrier_bytes: carrier.bytes.length,
+                compiler_selection: compilerSelection,
+                ...(reply.compiler_diagnostics === undefined
+                  ? {}
+                  : { compiler_diagnostics: reply.compiler_diagnostics }),
+                ...(reply.compiler_diagnostics_omitted === undefined
+                  ? {}
+                  : {
+                      compiler_diagnostics_omitted:
+                        reply.compiler_diagnostics_omitted,
+                    }),
+              };
+        if (reply.reason === "unsupported")
+          throw unsupportedTarget(
+            OPERATION,
+            input.path,
+            "evm-bytecode",
+            reply.message,
+            { capturedOutput, diagnostics },
+          );
+        if (reply.reason === "resource") {
+          if (reply.limit === undefined)
+            throw invariantViolation(
+              "A compiler JSON resource refusal carries the parser ceiling that stopped it.",
+            );
+          const { name, maximum, required } = reply.limit;
+          throw compilerJsonLimitRefusal(
+            reply.message,
+            required === undefined
+              ? { name, maximum }
+              : { name, maximum, required },
+            { capturedOutput, diagnostics },
+          );
+        }
+        if (reply.reason === "malformed")
+          throw new AnalysisTargetFailureError(
+            OPERATION,
+            input.path,
             {
-              path: ["path"],
-              reason: "invalid_format",
-              message: reply.message,
+              kind: "malformed",
+              format:
+                compilerSelection === undefined ? "evm-bytecode" : "solc-json",
+              detail: reply.message,
             },
-          ]);
+            { capturedOutput, diagnostics },
+          );
+        if (reply.reason === "selection")
+          throw new AnalysisInputError(
+            OPERATION,
+            {
+              capturedOutput,
+              diagnostics,
+              conformsToInputContract: true,
+              userMessage: reply.message,
+              remediationAction:
+                "Check the exact source-unit and contract keys in the selected compiler output and select an existing contract.",
+            },
+            [
+              {
+                path: ["encoding"],
+                reason: "invalid_value",
+                message: reply.message,
+              },
+            ],
+          );
         if (reply.reason === "output-limit")
-          throw evmReplyBudgetFailure(reply.message, {
-            capturedOutput,
-          });
+          throw evmReplyBudgetFailure(
+            reply.message,
+            {
+              capturedOutput,
+              diagnostics,
+            },
+            producerLimits,
+            workerLimits.file_bytes,
+          );
         throw new ProviderAdapterError(EVMOLE_PROVIDER_IDENTITY.id, OPERATION, {
           diagnostics: {
             phase,
             failure_kind: reply.reason,
             reason: reply.message,
-            stdout: execution.stdout.text,
-            stderr: execution.stderr.text,
+            ...diagnostics,
+            stdout: capturedOutput.stdout,
+            stderr: capturedOutput.stderr,
             captured_output: { ...capturedOutput },
           },
         });
       }
-      const selectedBytes = decodeEvmBytecodeCarrier(
-        carrier.bytes,
-        input.encoding,
-      );
-      const selectedHex = Buffer.from(selectedBytes).toString("hex");
-      const decodedHash = createHash("sha256")
-        .update(selectedBytes)
-        .digest("hex");
+      const compilerArtifact = reply.compiler_artifact;
+      if (compilerSelection !== undefined) {
+        if (
+          compilerArtifact === undefined ||
+          reply.carrier_sha256 !== carrier.sha256 ||
+          compilerArtifact.selection.source_unit !==
+            compilerSelection.source_unit ||
+          compilerArtifact.selection.contract_name !==
+            compilerSelection.contract_name ||
+          compilerArtifact.selection.bytecode_kind !==
+            compilerSelection.bytecode_kind ||
+          (compilerArtifact.status === "concrete"
+            ? compilerArtifact.object?.toLowerCase() !== reply.bytecode.hex ||
+              reply.raw === null
+            : reply.raw !== null)
+        )
+          throw new AnalysisOutputError(
+            OPERATION,
+            "Compiler worker changed the selected carrier or exact compiler selection.",
+            { capturedOutput },
+          );
+        if (
+          !compilerDiagnosticsBindCarrier(
+            compilerArtifact.diagnostics,
+            carrier.bytes,
+          )
+        )
+          throw new AnalysisOutputError(
+            OPERATION,
+            "Compiler worker diagnostics do not match the retained carrier text.",
+            { capturedOutput },
+          );
+      } else {
+        if (input.encoding === "solc-json")
+          throw new AnalysisOutputError(
+            OPERATION,
+            "Compiler encoding has no parsed compiler selection.",
+            { capturedOutput },
+          );
+        const selectedBytes = decodeEvmBytecodeCarrier(
+          carrier.bytes,
+          input.encoding,
+        );
+        if (
+          compilerArtifact !== undefined ||
+          reply.raw === null ||
+          Buffer.from(selectedBytes).toString("hex") !== reply.bytecode.hex
+        )
+          throw new AnalysisOutputError(
+            OPERATION,
+            "Decoded bytecode does not match the selected raw/hex carrier.",
+            { capturedOutput },
+          );
+      }
       if (
-        decodedHash !== reply.bytecode.sha256 ||
-        selectedHex !== reply.bytecode.hex ||
-        selectedBytes.length !== reply.bytecode.bytes
+        reply.bytecode.hex !== null &&
+        (sha256Hex(Buffer.from(reply.bytecode.hex, "hex")) !==
+          reply.bytecode.sha256 ||
+          reply.bytecode.hex.length / 2 !== reply.bytecode.bytes)
       )
         throw new AnalysisOutputError(
           OPERATION,
-          "Decoded bytecode representation does not match the selected carrier, encoding or reported SHA-256.",
+          "Decoded byte identity does not match reported bytecode.",
           { capturedOutput },
         );
       const limitations = [
-        `Configured worker resource soft limits: address_space_bytes=${String(workerLimits.addressSpaceBytes)}, cpu_seconds=${String(workerLimits.cpuSeconds)}, file_size_bytes=${String(workerLimits.fileSizeBytes)}. Selected from inherited tighter limits; original hard limits are retained. Effective worker limits are not independently probed.`,
+        `Configured worker resource soft limits: address_space_bytes=${String(workerLimits.address_space_bytes)}, cpu_seconds=${String(workerLimits.cpu_seconds)}, file_size_bytes=${String(workerLimits.file_bytes)}. Selected from inherited tighter limits; original hard limits are retained. Effective worker limits are not independently probed.`,
         "Upstream may also report terminal metadata while recovering selectors. Its reported values are retained in raw_result, but integer precision and non-text-key coverage are unknown in the JS binding; complete original bytecode remains available.",
         "Recovered selectors, argument strings and mutability are upstream inferences, not verified ABI signatures or names. Empty results do not prove the absence of callable dispatch.",
-        "Bytecode kind, hardfork and deployed-contract authenticity are unknown. This inspection performs no target runtime execution, chain/RPC lookup or network request.",
+        compilerArtifact === undefined
+          ? "Bytecode kind, hardfork and deployed-contract authenticity are unknown. This inspection performs no target runtime execution, chain/RPC lookup or network request."
+          : "Creation/deployed kind and compiler metadata are recorded compiler-artifact facts, not authenticated compilation or deployment evidence. Hardfork and deployed-contract authenticity remain unknown. No compiler, source acquisition, chain/RPC lookup or target runtime execution is performed.",
         "Original carrier and decoded bytecode SHA-256 are distinct identities; SHA-256 is not the Ethereum Keccak code hash.",
         "Terminal CBOR metadata is an independently decoded candidate, not proof of Solidity origin, source identity or deployment. Nested or unsupported values retain explicit unavailable interpretation and original byte ranges.",
-        `The owned worker has a 256 MiB JavaScript heap. The profile maxima are ${String(EVM_INTERFACE_LIMITS.addressSpaceBytes)} address-space bytes and ${String(EVM_CPU_SECONDS)} CPU seconds; the configured soft limits above retain tighter inherited limits. The command deadline is timeout_ms at ${String(timeoutMs)} ms (default ${String(DEFAULT_EVM_TIMEOUT_MS)}). Those byte, address-space, and CPU maxima have no runtime override, and timeout_ms does not raise them. Virtual address space is distinct from resident memory; limits fail without partial success.`,
+        `The owned worker has a 256 MiB JavaScript heap. The profile maxima are ${String(producerLimits.address_space_bytes)} address-space bytes and ${String(producerLimits.cpu_seconds)} CPU seconds; the configured soft limits above retain tighter inherited limits. The command deadline is timeout_ms at ${String(timeoutMs)} ms (default ${String(DEFAULT_EVM_TIMEOUT_MS)}). producer_limits can change those requested byte, address-space and CPU allowances on the next call without restart; timeout_ms does not raise them. The 256 MiB worker heap remains independent. Virtual address space is distinct from resident memory; limits fail without partial success.`,
       ];
+      if (compilerArtifact !== undefined) {
+        if (compilerArtifact.status !== "concrete")
+          limitations.push(
+            "Interface inference is unavailable because the selected compiler object is absent or contains unresolved library placeholders. Decoded hex and byte digest are unavailable; no addresses were substituted.",
+          );
+        if (
+          compilerArtifact.link_references === null ||
+          compilerArtifact.immutable_references === null
+        )
+          limitations.push(
+            "Omitted compiler link/immutable reference facets were not supplied; missing facets do not establish absence of references.",
+          );
+        if (compilerArtifact.reference_bounds === "unavailable")
+          limitations.push(
+            "Selected compiler bytecode is absent; recorded reference spans are retained but their byte bounds cannot be verified.",
+          );
+        if (compilerArtifact.metadata.parse_status !== "valid")
+          limitations.push(
+            "Recorded selected-contract metadata is absent, malformed or resource-limited; compiler version and settings are unavailable.",
+          );
+        if (compilerArtifact.diagnostics === null)
+          limitations.push(
+            "Compiler diagnostics were not supplied; their absence does not establish successful compilation.",
+          );
+      }
       const validated = evmInterfaceSchema.safeParse({
         artifact: {
           path: input.path,
           sha256: carrier.sha256,
           bytes: carrier.bytes.length,
-          encoding: input.encoding,
+          encoding,
         },
         bytecode: {
           ...reply.bytecode,
           digest_algorithm: "sha256",
-          kind: "unknown",
+          kind: compilerArtifact?.selection.bytecode_kind ?? "unknown",
           deployment_authenticity: "unknown",
           hardfork: "unknown",
         },
+        ...(compilerArtifact === undefined
+          ? {}
+          : {
+              compiler_artifact: compilerArtifact,
+              inference_status:
+                compilerArtifact.status === "concrete"
+                  ? "examined"
+                  : "unavailable",
+            }),
         evidence_kind: "inferred",
-        functions: projectEvmoleFunctions(reply.raw),
+        functions: reply.raw === null ? [] : projectEvmoleFunctions(reply.raw),
         discovery_completeness: "unknown",
         runtime_execution: "not-performed",
-        diagnostics: {
-          stdout: execution.stdout.text,
-          stderr: execution.stderr.text,
-          truncated: capturedOutput.truncated,
-        },
+        diagnostics: providerResultDiagnostics(capturedOutput),
         limitations,
       });
       if (!validated.success)
@@ -821,7 +1141,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         cause.cleanupOwner !== undefined
       ) {
         processOwner = cause.cleanupOwner;
-        processLease = processLeaseFor(cause.cleanupOwner);
+        processLeaseFor(cause.cleanupOwner);
       }
       let fileFailure: EvmFileSizeFailureEvidence | undefined;
       let markerCleanupFailure: ArtifactReaderFailure | undefined;
@@ -860,56 +1180,33 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         } catch (markerFailure: unknown) {
           fileFailure = {
             verified: false,
-            failure:
-              markerFailure instanceof Error
-                ? markerFailure.message
-                : String(markerFailure),
+            failure: errorMessage(markerFailure),
           };
         }
       }
-      let failure =
-        options?.signal?.aborted &&
-        (cause === options.signal.reason ||
-          (cause instanceof Error && cause.name === "AbortError"))
-          ? new AnalysisCancelledError(OPERATION, {
-              cause,
-              ...(retainedOutput === undefined
-                ? {}
-                : { capturedOutput: retainedOutput }),
-              ...(cause instanceof ArtifactReaderFailure &&
-              cause.cleanup !== undefined
-                ? { cleanup: cause.cleanup }
-                : {}),
-            })
-          : evmInterfaceFailure(
-              cause,
+      const signal = options?.signal;
+      let failure = isAbortOf(cause, signal)
+        ? abortedFailure(signal, retainedOutput)
+        : classifyProviderFailure(
+            cause,
+            evmFailureDialect({
               phase,
-              input.path,
+              path: input.path,
               workerLimits,
               limiter,
               fileFailure,
               timeoutMs,
-            );
+              producerLimits,
+              compilerJsonCarrier: compilerSelection !== undefined,
+            }),
+          );
       if (markerCleanupFailure !== undefined) {
         const cleanup = retainedCleanupFailure(markerCleanupFailure);
-        failure = analysisErrorWithCleanupFailure(
+        failure = analysisErrorWithCleanupDependencies(
           failure,
           cleanup,
           OPERATION,
-        ).bindCleanupDependencies([failure, cleanup]);
-      }
-      const artifactFailure =
-        cause instanceof ArtifactReaderFailure ? cause : undefined;
-      if (artifactFailure !== undefined)
-        bindArtifactFileCleanup(artifactFailure, failure);
-      // Only the selected-carrier read can establish caller-path snapshot identity.
-      if (phase === "artifact-read") {
-        const observation = completedStableArtifactObservation(
-          cause,
-          input.path,
         );
-        if (observation !== undefined)
-          failure.retainPartialObservation(observation);
       }
       result = err(failure);
     }
@@ -922,11 +1219,11 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
       } else {
         result = err(
           replyFinalization.cleanupIncomplete
-            ? analysisErrorWithCleanupFailure(
+            ? analysisErrorWithCleanupDependencies(
                 result.error,
                 replyFinalization,
                 OPERATION,
-              ).bindCleanupDependencies([result.error, replyFinalization])
+              )
             : result.error.retainSecondaryFailure(replyFinalization, {
                 reply_finalization_error:
                   projectAnalysisErrorWithoutCapturedOutput(replyFinalization),
@@ -934,19 +1231,69 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
         );
       }
     }
-    const retainCancellation = (outcome: EvmOutcome): EvmOutcome =>
-      outcome.ok && options?.signal?.aborted
-        ? err(
-            new AnalysisCancelledError(OPERATION, {
-              cause: options.signal.reason,
-              partialObservation: evmInterfaceEvidence(input, outcome.value),
-              ...(retainedOutput === undefined
-                ? {}
-                : { capturedOutput: retainedOutput }),
-            }),
-          )
-        : outcome;
-    result = retainCancellation(result);
+    let rootCleanup:
+      | { readonly owner: EvmRuntimeRoot; readonly lease: AnalysisCleanupLease }
+      | undefined;
+    const finalized = await runOwned(async () => result, {
+      providerId: EVMOLE_PROVIDER_IDENTITY.id,
+      operation: OPERATION,
+      signal: options?.signal,
+      partial: (execution) => evmInterfaceEvidence(input, execution),
+      capturedOutput: (_execution, replacement) =>
+        replacement === "cancellation" ? retainedOutput : undefined,
+      close: async () => {
+        if (root === undefined || processOwner !== undefined) return;
+        const lease = rootLeaseFor(root);
+        try {
+          await lease.release();
+        } catch (cause: unknown) {
+          rootCleanup = { owner: root, lease };
+          const failure = result.ok
+            ? evmCleanupFailure(
+                input,
+                result,
+                [root.path],
+                errorMessage(cause),
+                retainedOutput,
+                cause,
+              )
+            : new ProviderCleanupError(
+                EVMOLE_PROVIDER_IDENTITY.id,
+                [root.path],
+                { reason: errorMessage(cause) },
+                { operation: OPERATION, cause },
+              );
+          bindEvmCleanupOwners(failure, [lease]);
+          throw failure;
+        }
+      },
+      composeCleanupFailure: (primary, cleanup) =>
+        evmCleanupFailure(
+          input,
+          err(primary),
+          cleanup.cleanupResources,
+          errorMessage(cleanup.cause),
+          retainedOutput,
+          cleanup.cause,
+        ),
+    });
+    if (rootCleanup !== undefined) {
+      const cleanup = rootCleanup;
+      const primary =
+        finalized.kind === "completed-cleanup-retained"
+          ? ok(finalized.value)
+          : finalized.kind === "failed" || finalized.kind === "cancelled"
+            ? err(finalized.error.cleanupPrimary ?? finalized.error)
+            : result;
+      this.#pendingCleanup = {
+        input,
+        result: primary,
+        output: retainedOutput,
+        root: cleanup,
+        process: undefined,
+      };
+    }
+    result = finalizedResult(finalized);
     if (processOwner !== undefined) {
       const lease = processLeaseFor(processOwner);
       const rootOwnerLease =
@@ -959,7 +1306,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           root === undefined || rootOwnerLease === undefined
             ? undefined
             : { owner: root, lease: rootOwnerLease },
-        process: { lease },
+        process: lease,
       };
       if (processCleanup === undefined) {
         const owners = [lease, rootOwnerLease].filter(
@@ -1011,44 +1358,13 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
       );
       return err(failure);
     }
-    if (root !== undefined) {
-      try {
-        await rootLeaseFor(root).release();
-      } catch (cause: unknown) {
-        const retainedRoot = root;
-        const lease = rootLeaseFor(retainedRoot);
-        const cleanupResult = retainCancellation(result);
-        this.#pendingCleanup = {
-          input,
-          result: cleanupResult,
-          output: retainedOutput,
-          root: { owner: retainedRoot, lease },
-          process: undefined,
-        };
-        root = undefined;
-        const failure = evmCleanupFailure(
-          input,
-          cleanupResult,
-          [retainedRoot.path],
-          cause instanceof Error ? cause.message : String(cause),
-          retainedOutput,
-          cause,
-        );
-        bindEvmCleanupOwners(
-          failure,
-          [lease],
-          cleanupResult.ok ? undefined : cleanupResult.error,
-        );
-        return err(failure);
-      }
-    }
-    return retainCancellation(result);
+    return result;
   }
 
   async close(): Promise<void> {
     this.#closing = true;
-    this.#closePromise ??= this.#tail
-      .then(async () => {
+    return this.#closeAttempt.run(() =>
+      this.#tail.then(async () => {
         const [retirement, artifacts] = await Promise.allSettled([
           this.#retire(),
           this.#artifactScopeLease().release(),
@@ -1079,29 +1395,22 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
             EVMOLE_PROVIDER_IDENTITY.id,
             [...new Set(resources)],
             {
-              failures: failures.map((failure) =>
-                failure instanceof Error ? failure.message : String(failure),
-              ),
+              failures: failures.map((failure) => errorMessage(failure)),
             },
             { operation: OPERATION, cause: new AggregateError(failures) },
           );
           failure.bindCleanupDependencies(failures);
           throw failure;
         }
-      })
-      .catch((cause: unknown) => {
-        this.#closePromise = undefined;
-        throw cause;
-      });
-    return this.#closePromise;
+      }),
+    );
   }
 
-  #closedError(): ProviderCleanupError {
-    return new ProviderCleanupError(
+  #closedError(): AnalysisCapabilityUnavailableError {
+    return new AnalysisCapabilityUnavailableError(
       EVMOLE_PROVIDER_IDENTITY.id,
-      [],
-      { reason: "Provider is closing" },
-      { operation: OPERATION },
+      OPERATION,
+      "Provider is closing; create a new EVM inspection service.",
     );
   }
 
@@ -1110,7 +1419,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
     if (pending === undefined) return undefined;
     if (pending.process !== undefined) {
       try {
-        await pending.process.lease.release();
+        await pending.process.release();
       } catch (cause: unknown) {
         const failure = evmCleanupFailure(
           pending.input,
@@ -1118,17 +1427,17 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           [
             ...new Set([
               ...(pending.root === undefined ? [] : [pending.root.owner.path]),
-              ...(pending.process.lease.cleanupResources ?? []),
+              ...(pending.process.cleanupResources ?? []),
             ]),
           ],
-          cause instanceof Error ? cause.message : String(cause),
+          errorMessage(cause),
           pending.output,
           cause,
         );
         bindEvmCleanupOwners(
           failure,
           [
-            pending.process.lease,
+            pending.process,
             ...(pending.root === undefined ? [] : [pending.root.lease]),
           ],
           pending.result.ok ? undefined : pending.result.error,
@@ -1147,7 +1456,7 @@ export class EvmoleInterfaceProvider implements EvmInterfacePort {
           pending.input,
           pending.result,
           lease.cleanupResources ?? [root.path],
-          cause instanceof Error ? cause.message : String(cause),
+          errorMessage(cause),
           pending.output,
           cause,
         );

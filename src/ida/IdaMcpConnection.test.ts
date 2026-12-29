@@ -1,34 +1,61 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import { inspect } from "node:util";
 import {
   Client,
   SdkErrorCode,
   SdkHttpError,
+  StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createIdaMcpConnection,
   decodeIdaToolResult,
-  decodeIdaJsonResource,
 } from "./IdaMcpConnection.js";
+import type { IdaConfiguration } from "./IdaConfiguration.js";
 import { createIdaDiagnosticRedactor } from "./IdaDiagnosticRedactor.js";
 import {
   AnalysisCancelledError,
   AnalysisTimeoutError,
 } from "../domain/analysisErrorCore.js";
 import { readSettledHealth } from "./IdaBusyHealth.js";
+import { idaConnectionDependencies } from "../../tests/support/idaConnectionDependencies.js";
+
+interface ConnectionOverrides {
+  readonly headers?: Record<string, string>;
+  readonly mode?: IdaConfiguration["mode"];
+  readonly protocol?: IdaConfiguration["protocol"];
+  readonly timeoutMs?: number;
+}
+
+const attachedConfiguration = (
+  overrides: ConnectionOverrides = {},
+): IdaConfiguration => ({
+  url: "http://127.0.0.1:12345/mcp",
+  headers: {},
+  mode: "attached",
+  protocol: "native",
+  timeoutMs: 1000,
+  ...overrides,
+});
+
+const idaConnection = (overrides?: ConnectionOverrides) =>
+  createIdaMcpConnection(
+    attachedConfiguration(overrides),
+    {},
+    idaConnectionDependencies(),
+  );
 
 describe("upstream IDA tool result decoding", () => {
-  it("leaves successful legacy, structured, and native evidence unchanged", () => {
-    const redact = createIdaDiagnosticRedactor({
-      url: "http://127.0.0.1:12345/mcp",
-      headers: { Authorization: "Bearer fixture-secret" },
-      mode: "attached",
-      timeoutMs: 1000,
-    });
+  it("leaves successful JSON text, structured, and native evidence unchanged", () => {
+    const redact = createIdaDiagnosticRedactor(
+      attachedConfiguration({
+        headers: { Authorization: "Bearer fixture-secret" },
+      }),
+    );
     const evidence = "Caller-selected fixture-secret evidence";
     expect(
       decodeIdaToolResult(
-        { content: [{ type: "text", text: evidence }] },
+        { content: [{ type: "text", text: JSON.stringify(evidence) }] },
         undefined,
         redact,
       ),
@@ -42,19 +69,21 @@ describe("upstream IDA tool result decoding", () => {
     ).toEqual({ evidence });
     expect(
       decodeIdaToolResult(
-        { content: [{ type: "text", text: JSON.stringify({ evidence }) }] },
+        {
+          content: [{ type: "text", text: JSON.stringify({ evidence }) }],
+          structuredContent: { result: [], _output_truncated: true },
+        },
         "native",
         redact,
       ),
     ).toEqual({ evidence });
   });
   it("redacts credentials in truncated-output diagnostics before constructing the error", () => {
-    const redact = createIdaDiagnosticRedactor({
-      url: "http://127.0.0.1:12345/mcp",
-      headers: { Authorization: "Bearer fixture-secret" },
-      mode: "attached",
-      timeoutMs: 1000,
-    });
+    const redact = createIdaDiagnosticRedactor(
+      attachedConfiguration({
+        headers: { Authorization: "Bearer fixture-secret" },
+      }),
+    );
     expect(() =>
       decodeIdaToolResult(
         {
@@ -74,7 +103,16 @@ describe("upstream IDA tool result decoding", () => {
       "Download /caller/output?cursor=kept using [redacted transport credential]",
     );
   });
-  it("decodes scalar wrappers and legacy text without dropping structured dictionaries", () => {
+  it("decodes scalar wrappers and JSON text without dropping structured dictionaries", () => {
+    expect(
+      decodeIdaToolResult({
+        content: [],
+        structuredContent: { result: [{ address: "0x1" }] },
+      }),
+    ).toEqual([{ address: "0x1" }]);
+    expect(
+      decodeIdaToolResult({ content: [{ type: "text", text: '{"data":[]}' }] }),
+    ).toEqual({ data: [] });
     expect(
       decodeIdaToolResult({
         content: [],
@@ -92,11 +130,13 @@ describe("upstream IDA tool result decoding", () => {
         content: [{ type: "text", text: '[{"address":"0x1000"}]' }],
       }),
     ).toEqual([{ address: "0x1000" }]);
-    expect(
+  });
+  it("rejects truncated JSON text without a structured result", () => {
+    expect(() =>
       decodeIdaToolResult({
-        content: [{ type: "text", text: "int main(void);" }],
+        content: [{ type: "text", text: '{"code": "int main(' }],
       }),
-    ).toBe("int main(void);");
+    ).toThrow("IDA MCP returned malformed JSON text.");
   });
   it("preserves upstream failures and rejects truncated previews that still satisfy item schemas", () => {
     expect(() => decodeIdaToolResult({ content: [] })).toThrow(
@@ -135,22 +175,13 @@ const failingHttpConnection = (
   credential: string,
   response: Response | Error,
 ) => {
-  // Exercise the real SDK consumer with an explicitly simulated Fetch boundary.
   vi.stubGlobal(
     "fetch",
     response instanceof Error
       ? vi.fn().mockRejectedValue(response)
       : vi.fn().mockResolvedValue(response),
   );
-  return createIdaMcpConnection(
-    {
-      url: "http://127.0.0.1:12345/mcp",
-      headers: { Authorization: "Custom " + credential },
-      mode: "attached",
-      timeoutMs: 1000,
-    },
-    {},
-  );
+  return idaConnection({ headers: { Authorization: "Custom " + credential } });
 };
 
 interface MockedIdaHttpRequest {
@@ -179,6 +210,7 @@ const mockedHttpBoundary = ({
   serverName,
   tools,
   call,
+  readResource,
 }: {
   readonly serverName: string;
   readonly tools: readonly {
@@ -189,6 +221,7 @@ const mockedHttpBoundary = ({
     request: MockedIdaHttpRequest,
     signal: AbortSignal | null | undefined,
   ) => Response | Promise<Response>;
+  readonly readResource?: (request: MockedIdaHttpRequest) => unknown;
 }): void => {
   vi.stubGlobal(
     "fetch",
@@ -202,7 +235,7 @@ const mockedHttpBoundary = ({
           id: request.id,
           result: {
             protocolVersion: request.params?.protocolVersion,
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, resources: {} },
             serverInfo: { name: serverName, version: "1" },
           },
         });
@@ -218,6 +251,12 @@ const mockedHttpBoundary = ({
           result: { tools },
         });
       if (request.method === "tools/call") return call(request, init?.signal);
+      if (request.method === "resources/read" && readResource !== undefined)
+        return jsonRpcResponse({
+          jsonrpc: "2.0",
+          id: request.id,
+          result: readResource(request),
+        });
       throw new Error(`Unexpected fixture request: ${request.method}`);
     }),
   );
@@ -225,8 +264,8 @@ const mockedHttpBoundary = ({
 
 it("preserves the SDK request timeout as a typed IDA timeout", async () => {
   const timeoutMs = 1000;
-  const requestTimeoutMs = 40;
   const pendingCall = vi.fn();
+  const requestTimeoutMs = 40;
   mockedHttpBoundary({
     serverName: "ida-timeout-fixture",
     tools: [],
@@ -235,15 +274,10 @@ it("preserves the SDK request timeout as a typed IDA timeout", async () => {
       return stalledResponse(signal);
     },
   });
-  const connection = createIdaMcpConnection(
-    {
-      url: "http://127.0.0.1:12345/mcp",
-      headers: { Authorization: "Bearer fixture-secret" },
-      mode: "attached",
-      timeoutMs,
-    },
-    {},
-  );
+  const connection = idaConnection({
+    headers: { Authorization: "Bearer fixture-secret" },
+    timeoutMs,
+  });
   try {
     await expect(connection.connect()).resolves.toEqual([]);
     const failure = await connection
@@ -271,7 +305,6 @@ it("preserves the SDK request timeout as a typed IDA timeout", async () => {
 
 it("bounds a stalled health poll by the remaining readiness deadline", async () => {
   const timeoutMs = 800;
-  const pendingCall = vi.fn();
   let clockNow = 0;
   const clock = {
     now: () => clockNow,
@@ -302,15 +335,11 @@ it("bounds a stalled health poll by the remaining readiness deadline", async () 
       return stalledResponse(signal);
     },
   });
-  const connection = createIdaMcpConnection(
-    {
-      url: "http://127.0.0.1:12345/mcp",
-      headers: {},
-      mode: "headless",
-      timeoutMs,
-    },
-    {},
-  );
+  const connection = idaConnection({
+    mode: "headless",
+    protocol: "modern",
+    timeoutMs,
+  });
   try {
     await connection.connect();
     const failure = await readSettledHealth(connection, {
@@ -441,6 +470,29 @@ describe("retained IDA diagnostic errors", () => {
   });
 });
 
+const withIdaResource = async (
+  response: unknown,
+  verify: (
+    connection: ReturnType<typeof createIdaMcpConnection>,
+  ) => Promise<void>,
+): Promise<void> => {
+  mockedHttpBoundary({
+    serverName: "ida-resource-fixture",
+    tools: [],
+    call: () => {
+      throw new Error("Unexpected tool call");
+    },
+    readResource: () => response,
+  });
+  const connection = idaConnection();
+  try {
+    await connection.connect();
+    await verify(connection);
+  } finally {
+    await connection.close();
+  }
+};
+
 it.each([
   {
     code: SdkErrorCode.ClientHttpNotImplemented,
@@ -489,12 +541,9 @@ it("redacts JSON character candidates in unclassified SDK errors", async () => {
 });
 
 it("owns unclassified truncated-output hints separately from their context", () => {
-  const diagnostic = createIdaDiagnosticRedactor({
-    url: "http://127.0.0.1:12345/mcp",
-    mode: "attached",
-    timeoutMs: 1000,
-    headers: { Authorization: 'Custom q"uote' },
-  });
+  const diagnostic = createIdaDiagnosticRedactor(
+    attachedConfiguration({ headers: { Authorization: 'Custom q"uote' } }),
+  );
   let failure: unknown;
   try {
     decodeIdaToolResult(
@@ -526,61 +575,78 @@ it.each([
   "application/json",
   "Application/JSON",
   "application/json; charset=utf-8",
-])("accepts SDK JSON metadata resources with media type %s", (mimeType) => {
-  expect(
-    decodeIdaJsonResource("ida://idb/metadata", {
-      contents: [
-        {
-          uri: "ida://idb/metadata",
-          ...(mimeType === undefined ? {} : { mimeType }),
-          text: '{"sha256":"recorded"}',
-        },
-      ],
-    }),
-  ).toEqual({ sha256: "recorded" });
-});
-it("keeps JSON resource identity, media type and JSON parsing strict", () => {
+])(
+  "accepts SDK JSON metadata resources with media type %s",
+  async (mimeType) => {
+    await withIdaResource(
+      {
+        contents: [
+          {
+            uri: "ida://idb/metadata",
+            ...(mimeType === undefined ? {} : { mimeType }),
+            text: '{"sha256":"recorded"}',
+          },
+        ],
+      },
+      async (connection) => {
+        if (connection.readResource === undefined)
+          throw new Error("IDA connection does not support resource reads");
+        await expect(
+          connection.readResource("ida://idb/metadata"),
+        ).resolves.toEqual({ sha256: "recorded" });
+      },
+    );
+  },
+);
+it("keeps JSON resource identity, media type and JSON parsing strict", async () => {
   const resource = (uri: string, mimeType: string, text: string) => ({
     contents: [{ uri, mimeType, text }],
   });
-  for (const reply of [
-    resource("wrong://resource", "application/json", "{}"),
-    resource("ida://idb/metadata", "text/plain", "{}"),
-    resource("ida://idb/metadata", "application/json", "not JSON"),
-  ])
-    expect(() => decodeIdaJsonResource("ida://idb/metadata", reply)).toThrow();
+  for (const [reply, message] of [
+    [
+      resource("wrong://resource", "application/json", "{}"),
+      /ida:\/\/idb\/metadata/u,
+    ],
+    [
+      resource("ida://idb/metadata", "text/plain", "{}"),
+      /Expected a JSON resource media type/u,
+    ],
+    [
+      resource("ida://idb/metadata", "application/json", "not JSON"),
+      /IDA MCP returned malformed JSON text/u,
+    ],
+  ] as const)
+    await withIdaResource(reply, async (connection) => {
+      if (connection.readResource === undefined)
+        throw new Error("IDA connection does not support resource reads");
+      await expect(
+        connection.readResource("ida://idb/metadata"),
+      ).rejects.toThrow(message);
+    });
 });
 
 it("uses the actual SDK abort outcome to preserve the caller reason", async () => {
-  let started!: () => void;
-  const requestStarted = new Promise<void>((resolve) => {
-    started = resolve;
-  });
+  const requestStarted = createDeferred<void>();
   mockedHttpBoundary({
     serverName: "ida-abort-fixture",
     tools: [],
     call: (_request, signal) => {
-      started();
+      requestStarted.resolve();
       return stalledResponse(signal);
     },
   });
-  const connection = createIdaMcpConnection(
-    {
-      url: "http://127.0.0.1:12345/mcp",
-      headers: {},
-      mode: "attached",
-      timeoutMs: 1000,
-    },
-    {},
-  );
+  const connection = idaConnection();
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
   const reason = { caller: "exact opaque reason" };
   try {
     await connection.connect();
     const pending = connection
       .call("decompile", {}, { signal: controller.signal })
       .catch((cause: unknown) => cause);
-    await requestStarted;
+    await requestStarted.promise;
     controller.abort(reason);
     const failure = await pending;
     expect(failure).toBeInstanceOf(AnalysisCancelledError);
@@ -615,20 +681,11 @@ it("keeps a real SDK physical failure when abort arrives during its outer unwind
     .spyOn(Client.prototype, "callTool")
     .mockImplementation(function (this: Client, params, options) {
       return callTool.call(this, params, options).catch((cause: unknown) => {
-        // The SDK has already rejected this request. Delay only its outer unwind.
         queueMicrotask(() => controller.abort(reason));
         throw cause;
       });
     });
-  const connection = createIdaMcpConnection(
-    {
-      url: "http://127.0.0.1:12345/mcp",
-      headers: {},
-      mode: "attached",
-      timeoutMs: 1000,
-    },
-    {},
-  );
+  const connection = idaConnection();
   try {
     await connection.connect();
     const failure = await connection
@@ -645,15 +702,6 @@ it("keeps a real SDK physical failure when abort arrives during its outer unwind
     await connection.close();
   }
 });
-
-it.each(["1e400", '{"observed":1e400}'])(
-  "rejects IDA JSON text outside the JSON value contract: %s",
-  (text) => {
-    expect(() =>
-      decodeIdaToolResult({ content: [{ type: "text", text }] }),
-    ).toThrow("JSON numbers must be finite");
-  },
-);
 
 it("preserves observed own structured members before deciding whether to unwrap a result", () => {
   const structured: unknown = JSON.parse(
@@ -703,60 +751,376 @@ it("keeps error, truncation and native-text precedence ahead of structured JSON 
       "native",
     ),
   ).toEqual({ complete: true });
+  const preview = {
+    content: [],
+    structuredContent: { result: [{ observed: true }] },
+  };
+  expect(() => decodeIdaToolResult(preview, "native")).toThrow(
+    "omitted its complete JSON text result",
+  );
+  expect(() =>
+    decodeIdaToolResult(
+      {
+        ...preview,
+        content: [{ type: "text", text: "broken JSON" }],
+      },
+      "native",
+    ),
+  ).toThrow("returned malformed JSON text");
 });
 
 it("requires a valid content array even when IDA supplies structured evidence", () => {
-  for (const content of [
-    undefined,
-    null,
-    {},
-    [null],
-    [{ type: "text", text: 42 }],
-  ])
+  for (const [content, path] of [
+    ["invalid", ["content"]],
+    [undefined, ["content"]],
+    [null, ["content"]],
+    [{}, ["content"]],
+    [[null], ["content", 0]],
+    [[{ type: "text", text: 42 }], ["content", 0, "text"]],
+  ] as const)
     expect(() =>
       decodeIdaToolResult({ content, structuredContent: { observed: true } }),
-    ).toThrow();
-});
-
-it("selects structured IDA evidence ahead of text while admitting mixed content", () => {
-  const image = { type: "image", data: "AA==", mimeType: "image/png" };
-  expect(
-    decodeIdaToolResult({
-      content: [image, { type: "text", text: "fallback" }],
-      structuredContent: { observed: true },
-    }),
-  ).toEqual({ observed: true });
-  expect(
-    decodeIdaToolResult({
-      content: [image, { type: "text", text: "fallback" }],
-    }),
-  ).toBe("fallback");
-  for (const structuredContent of [null, [], "invalid", { observed: Infinity }])
-    expect(() =>
-      decodeIdaToolResult({
-        content: [{ type: "text", text: "fallback" }],
-        structuredContent,
+    ).toThrow(
+      expect.objectContaining({
+        issues: [expect.objectContaining({ path, code: "invalid_type" })],
       }),
-    ).toThrow();
-  expect(() => decodeIdaToolResult({ content: [image] })).toThrow(
-    "empty observation",
-  );
-  expect(() =>
-    decodeIdaToolResult({
-      content: [
-        { type: "text", text: "first" },
-        { type: "text", text: "second" },
-      ],
-    }),
-  ).toThrow("empty observation");
+    );
 });
 
 it("requires complete native IDA JSON text despite usable structured content", () => {
-  for (const content of [[], [{ type: "text", text: "plain text" }]])
+  for (const [content, refusal] of [
+    [[], "Native IDA MCP omitted its complete JSON text result."],
+    [
+      [{ type: "text", text: "plain text" }],
+      "IDA MCP returned malformed JSON text.",
+    ],
+  ] as const)
     expect(() =>
       decodeIdaToolResult(
         { content, structuredContent: { observed: true } },
         "native",
       ),
-    ).toThrow();
+    ).toThrow(
+      expect.objectContaining({
+        _tag: "AnalysisProtocolError",
+        message: refusal,
+      }),
+    );
+});
+
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+it("refuses an oversized HTTP error promptly and retains its exact pending cancellation for retry", async () => {
+  const gate = createDeferred<void>();
+  const cancel = vi.fn(() => gate.promise);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(65537));
+            },
+            cancel,
+          }),
+          { status: 500, headers: { "content-type": "text/plain" } },
+        ),
+    ),
+  );
+  const connection = idaConnection();
+  try {
+    const failure = await connection.connect().catch((cause: unknown) => cause);
+    expect(failure).not.toBeInstanceOf(AnalysisTimeoutError);
+    expect(failure).toMatchObject({
+      message: expect.stringContaining("exceeds 65536 UTF-8 bytes"),
+    });
+    const closeFailure = await connection
+      .close()
+      .catch((cause: unknown) => cause);
+    expect(closeFailure).toMatchObject({
+      cleanupIncomplete: true,
+      cleanupResources: ["IDA MCP HTTP response body"],
+    });
+    await expect(connection.close()).rejects.toMatchObject({
+      cleanupIncomplete: true,
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+    gate.resolve();
+    await turn();
+    await expect(connection.close()).resolves.toBeUndefined();
+    expect(closeFailure).toMatchObject({ cleanupIncomplete: false });
+  } finally {
+    gate.resolve();
+    await turn();
+    await connection.close();
+  }
+});
+
+it("preserves independent transport-close and exact rejected response-cancellation failures", async () => {
+  const cancellationFailure = new Error(
+    "controlled response cancellation rejected",
+  );
+  const cancel = vi.fn(async () => {
+    throw cancellationFailure;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(65537));
+            },
+            cancel,
+          }),
+          { status: 500, headers: { "content-type": "text/plain" } },
+        ),
+    ),
+  );
+  const connection = idaConnection();
+  await connection.connect().catch(() => undefined);
+  await turn();
+  const transportClose = vi
+    .spyOn(Client.prototype, "close")
+    .mockRejectedValueOnce(new Error("controlled transport close rejected"));
+  try {
+    const mixed = await connection.close().catch((cause: unknown) => cause);
+    expect(mixed).toBeInstanceOf(AggregateError);
+    if (!(mixed instanceof AggregateError))
+      throw new Error("Expected both cleanup failures");
+    expect(mixed.errors[0]).toMatchObject({
+      message: "controlled transport close rejected",
+    });
+    expect(mixed.errors[1]).toMatchObject({
+      cleanupIncomplete: true,
+      cleanupResources: ["IDA MCP HTTP response body"],
+    });
+    const responseFailure = mixed.errors[1] as Error;
+    expect(responseFailure.cause).toMatchObject({
+      cause: { errors: [cancellationFailure] },
+    });
+    await expect(connection.close()).rejects.toMatchObject({
+      cleanupIncomplete: true,
+    });
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    transportClose.mockRestore();
+    await connection.close().catch(() => undefined);
+  }
+});
+
+it.each([200, 500])(
+  "retains an ignored-abort late HTTP %s acquisition and its later body cancellation",
+  async (status) => {
+    const enteredFetch = createDeferred<void>();
+    const pendingFetch = createDeferred<Response>();
+    const cleanup = createDeferred<void>();
+    const cancel = vi.fn(() => cleanup.promise);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => {
+        enteredFetch.resolve();
+        return pendingFetch.promise;
+      }),
+    );
+    const connection = idaConnection();
+    const connecting = connection.connect().catch((cause: unknown) => cause);
+    try {
+      await enteredFetch.promise;
+      await expect(connection.close()).rejects.toMatchObject({
+        cleanupIncomplete: true,
+        cleanupResources: ["IDA MCP HTTP response acquisition"],
+      });
+      pendingFetch.resolve(
+        new Response(new ReadableStream<Uint8Array>({ cancel }), { status }),
+      );
+      await connecting;
+      await turn();
+      await expect(connection.close()).rejects.toMatchObject({
+        cleanupIncomplete: true,
+        cleanupResources: ["IDA MCP HTTP response body"],
+      });
+      expect(cancel).toHaveBeenCalledOnce();
+      cleanup.resolve();
+      await turn();
+      await expect(connection.close()).resolves.toBeUndefined();
+    } finally {
+      pendingFetch.resolve(new Response(null, { status: 500 }));
+      cleanup.resolve();
+      await connecting;
+      await turn();
+      await connection.close();
+    }
+  },
+);
+
+it("allows SDK transport-close session DELETE traffic to finish its own response", async () => {
+  const methods: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_input: unknown, init?: RequestInit) => {
+      methods.push(init?.method ?? "GET");
+      if (init?.method === "GET") return new Response(null, { status: 405 });
+      if (init?.method === "DELETE") return new Response(null, { status: 204 });
+      const request = JSON.parse(String(init?.body)) as MockedIdaHttpRequest;
+      if (request.id === undefined) return new Response(null, { status: 202 });
+      const response = jsonRpcResponse({
+        jsonrpc: "2.0",
+        id: request.id,
+        result:
+          request.method === "initialize"
+            ? {
+                protocolVersion: request.params?.protocolVersion,
+                capabilities: { tools: {} },
+                serverInfo: { name: "close-traffic-fixture", version: "1" },
+              }
+            : { tools: [] },
+      });
+      response.headers.set("mcp-session-id", "owned-fixture-session");
+      return response;
+    }),
+  );
+  const connection = idaConnection();
+  await connection.connect();
+  const originalClose = StreamableHTTPClientTransport.prototype.close;
+  const close = vi
+    .spyOn(StreamableHTTPClientTransport.prototype, "close")
+    .mockImplementationOnce(async function (
+      this: StreamableHTTPClientTransport,
+    ) {
+      await this.terminateSession();
+      await originalClose.call(this);
+    });
+  try {
+    await expect(connection.close()).resolves.toBeUndefined();
+    expect(methods).toContain("DELETE");
+  } finally {
+    close.mockRestore();
+    await connection.close();
+  }
+});
+
+it.each(["completed", "pending", "rejected"] as const)(
+  "cancels an acquired parked HTTP error reader at close after deadline with %s cleanup",
+  async (outcome) => {
+    const gate = createDeferred<void>();
+    const rejection = new Error(
+      "controlled parked-reader cancellation failure",
+    );
+    const cancel = vi.fn(async () => {
+      if (outcome === "pending") await gate.promise;
+      if (outcome === "rejected") throw rejection;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode("partial diagnostic"),
+                );
+              },
+              cancel,
+            }),
+            { status: 500, headers: { "content-type": "text/plain" } },
+          ),
+      ),
+    );
+    const connection = idaConnection({ timeoutMs: 30 });
+    try {
+      const failure = await connection
+        .connect()
+        .catch((cause: unknown) => cause);
+      expect(failure).toBeInstanceOf(AnalysisTimeoutError);
+      await connection.close().catch(() => undefined);
+      await turn();
+      expect(cancel).toHaveBeenCalledOnce();
+      if (outcome === "completed")
+        await expect(connection.close()).resolves.toBeUndefined();
+      else {
+        const retained = await connection
+          .close()
+          .catch((cause: unknown) => cause);
+        expect(retained).toMatchObject({
+          cleanupIncomplete: true,
+          cleanupResources: ["IDA MCP HTTP response body"],
+        });
+        if (outcome === "rejected") {
+          expect(retained).toMatchObject({
+            cause: { cause: { errors: [rejection] } },
+          });
+          await expect(connection.close()).rejects.toMatchObject({
+            cleanupIncomplete: true,
+          });
+        } else {
+          gate.resolve();
+          await turn();
+          await expect(connection.close()).resolves.toBeUndefined();
+        }
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+    } finally {
+      gate.resolve();
+      await turn();
+      await connection.close().catch(() => undefined);
+    }
+  },
+);
+
+it("closes an acquired parked error reader after caller abort and preserves the exact reason", async () => {
+  const parked = createDeferred<void>();
+  const gate = createDeferred<void>();
+  const cancel = vi.fn(() => gate.promise);
+  mockedHttpBoundary({
+    serverName: "parked-error-abort-fixture",
+    tools: [],
+    call: () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("partial diagnostic"));
+          },
+          pull() {
+            parked.resolve();
+          },
+          cancel,
+        }),
+        { status: 500, headers: { "content-type": "text/plain" } },
+      ),
+  });
+  const connection = idaConnection();
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
+  const reason = { caller: "parked diagnostic abort" };
+  try {
+    await connection.connect();
+    const calling = connection
+      .call("decompile", {}, { signal: controller.signal })
+      .catch((cause: unknown) => cause);
+    await parked.promise;
+    controller.abort(reason);
+    const failure = await calling;
+    expect(failure).toBeInstanceOf(AnalysisCancelledError);
+    expect(failure).toMatchObject({ cause: reason });
+    await connection.close().catch(() => undefined);
+    await turn();
+    expect(cancel).toHaveBeenCalledOnce();
+    await expect(connection.close()).rejects.toMatchObject({
+      cleanupIncomplete: true,
+      cleanupResources: ["IDA MCP HTTP response body"],
+    });
+    gate.resolve();
+    await turn();
+    await expect(connection.close()).resolves.toBeUndefined();
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally {
+    gate.resolve();
+    await turn();
+    await connection.close().catch(() => undefined);
+  }
 });

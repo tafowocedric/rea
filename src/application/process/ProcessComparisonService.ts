@@ -1,21 +1,28 @@
 import { processComparisonInputSchema } from "../../contracts/processComparisonContracts.js";
 import { AnalysisError } from "../../domain/analysisErrorBase.js";
-import { AnalysisInputError } from "../../domain/analysisErrorCore.js";
+import {
+  AnalysisInputError,
+  cancelledBy,
+} from "../../domain/analysisErrorCore.js";
 import { describeValidationFailure } from "../../domain/validationFailure.js";
 import { EvidenceIntegrityError } from "../../domain/evidenceErrors.js";
+import { validationIssueOptions } from "../../domain/evidenceValidation.js";
 import {
   PROCESS_COMPARISON_DIMENSIONS,
   type ProcessCaptureComparison,
+  type ProcessCaptureComparisonOptions,
 } from "../../domain/process/processComparison.js";
 import {
-  compareProcessCaptureEvidence,
+  compareProcessCaptureEvidenceSteps,
   type ParsedProcessCaptureEvidence,
 } from "../../domain/process/processComparisonEvidence.js";
 import { PROCESS_PROVIDER } from "../../domain/process/processEvidenceProvider.js";
 import type { RecordUnknownInput } from "../../domain/residualUnknown.js";
 import { err, ok, type Result } from "../../domain/result.js";
+import { dispatchQueuedInterrupts } from "../../process/queuedInterrupts.js";
 import {
   parseProcessCaptureEvidence,
+  wrongWorkflowIssueFacts,
   type ProcessCaptureEvidenceFailure,
 } from "./ProcessEvidence.js";
 import {
@@ -28,47 +35,72 @@ interface ProcessComparisonExecution extends EvidenceWorkflowExecution {
   readonly unknown: RecordUnknownInput | undefined;
 }
 
-/** Shared exact-source selection and process-capture interpretation for CLI/MCP. */
-export const compareProcessEvidence = (
+export const acquireProcessComparisonEvidence = async (
   input: unknown,
-  lookup?: EvidenceLookup,
-  options: {
-    readonly signal?: AbortSignal;
-    readonly now?: () => number;
-  } = {},
-): Result<ProcessComparisonExecution, AnalysisError> => {
+  lookup: EvidenceLookup,
+  signal: AbortSignal,
+): Promise<
+  Result<
+    () => Promise<Result<ProcessComparisonExecution, AnalysisError>>,
+    AnalysisError
+  >
+> => {
+  const operation = "compare_process_captures";
   const selected = resolveEvidenceRequest(
-    "compare_process_captures",
+    operation,
     input,
     processComparisonInputSchema,
     lookup,
-    options,
+    { signal },
   );
   if (!selected.ok) return selected;
   const request = selected.value.input;
   const left = readProcessComparisonSource("left", request.left);
   if (!left.ok) return left;
+  await dispatchQueuedInterrupts();
+  if (signal.aborted) return err(cancelledBy(operation, signal));
   const right = readProcessComparisonSource("right", request.right);
   if (!right.ok) return right;
-  return compareParsedProcessEvidence(left.value, right.value, {
-    ...(request.max_capture_age_ms === undefined
-      ? {}
-      : { maxCaptureAgeMs: request.max_capture_age_ms }),
-    ...(request.trace_spec === undefined
-      ? {}
-      : { traceSpecification: request.trace_spec }),
-    ...(options.now === undefined ? {} : { now: options.now }),
+  return ok(async () => {
+    const steps = compareParsedProcessEvidenceSteps(left.value, right.value, {
+      ...(request.max_capture_age_ms === undefined
+        ? {}
+        : { maxCaptureAgeMs: request.max_capture_age_ms }),
+      ...(request.trace_spec === undefined
+        ? {}
+        : { traceSpecification: request.trace_spec }),
+    });
+    try {
+      while (!signal.aborted) {
+        const step = steps.next();
+        if (step.done) return step.value;
+        await dispatchQueuedInterrupts();
+      }
+      return err(cancelledBy(operation, signal));
+    } finally {
+      steps.return(undefined as never);
+    }
   });
 };
 
-/** Compare authenticated facts without reinterpreting or copying source carriers. */
 export const compareParsedProcessEvidence = (
   left: ParsedProcessCaptureEvidence,
   right: ParsedProcessCaptureEvidence,
-  options: Parameters<typeof compareProcessCaptureEvidence>[2] = {},
+  options: ProcessCaptureComparisonOptions = {},
 ): Result<ProcessComparisonExecution, AnalysisError> => {
+  const steps = compareParsedProcessEvidenceSteps(left, right, options);
+  let step = steps.next();
+  while (!step.done) step = steps.next();
+  return step.value;
+};
+
+function* compareParsedProcessEvidenceSteps(
+  left: ParsedProcessCaptureEvidence,
+  right: ParsedProcessCaptureEvidence,
+  options: ProcessCaptureComparisonOptions,
+): Generator<void, Result<ProcessComparisonExecution, AnalysisError>> {
   try {
-    const { comparison, evidence } = compareProcessCaptureEvidence(
+    const { comparison, evidence } = yield* compareProcessCaptureEvidenceSteps(
       left,
       right,
       options,
@@ -89,9 +121,8 @@ export const compareParsedProcessEvidence = (
     if (cause instanceof AnalysisError) return err(cause);
     throw cause;
   }
-};
+}
 
-/** Authenticate each selected capture before a caller admits its next source. */
 export const readProcessComparisonSource = (
   side: "left" | "right",
   value: unknown,
@@ -112,6 +143,8 @@ export const readProcessComparisonSource = (
       return err(
         new EvidenceIntegrityError(`${side} Evidence failed validation`, {
           cause: failure.cause,
+          side,
+          ...validationIssueOptions(failure.cause, []),
           userMessage: `The ${side} Evidence failed validation (${describeValidationFailure(failure.cause)}). Supply unmodified capture Evidence from capture_process_scenario.`,
         }),
       );
@@ -122,31 +155,41 @@ export const readProcessComparisonSource = (
             path: [side],
             reason: "invalid_value",
             message: `Expected process capture Evidence (operation ${failure.expected.operation}, predicate ${failure.expected.predicate}); the ${side} Evidence has operation ${failure.actual.operation} and predicate ${failure.actual.predicate}.`,
+            ...wrongWorkflowIssueFacts(failure),
           },
         ]),
       );
     case "unsupported-provider":
-      return err(
-        new AnalysisInputError(operation, undefined, [
-          {
-            path: [side, "provider"],
-            reason: "invalid_value",
-            message: `The ${side} Evidence provider ${failure.provider.id} v${failure.provider.version} (${failure.provider.name}) is not the current or supported legacy ${PROCESS_PROVIDER.id} v${PROCESS_PROVIDER.version} process capture provider.`,
-          },
-        ]),
-      );
+      return err(unsupportedProcessCaptureProvider(side, failure));
     case "invalid-capture":
       return err(
         new EvidenceIntegrityError(
           `${side} process capture failed validation`,
           {
             cause: failure.cause,
+            side,
+            ...validationIssueOptions(failure.cause, ["normalized_result"]),
             userMessage: `The ${side} Evidence has an invalid process capture result (${describeValidationFailure(failure.cause)}). Recreate the capture with capture_process_scenario.`,
           },
         ),
       );
   }
 };
+
+export const unsupportedProcessCaptureProvider = (
+  side: "left" | "right",
+  failure: Extract<
+    ProcessCaptureEvidenceFailure,
+    { kind: "unsupported-provider" }
+  >,
+): AnalysisInputError =>
+  new AnalysisInputError("compare_process_captures", undefined, [
+    {
+      path: [side, "provider"],
+      reason: "invalid_value",
+      message: `The ${side} Evidence provider ${failure.provider.id} v${failure.provider.version} (${failure.provider.name}) is not the current or supported legacy ${PROCESS_PROVIDER.id} v${PROCESS_PROVIDER.version} process capture provider.`,
+    },
+  ]);
 
 const comparisonUnknownInput = (
   parsed: {
@@ -158,13 +201,13 @@ const comparisonUnknownInput = (
 ): RecordUnknownInput | undefined => {
   if (comparison.status === "unchanged") return undefined;
   const differingScopes = PROCESS_COMPARISON_DIMENSIONS.filter(
-    (dimension) => comparison[dimension] !== "unchanged",
+    (dimension) =>
+      comparison[dimension] !== undefined &&
+      comparison[dimension] !== "unchanged",
   ).join(", ");
   const contradictory =
     comparison.status === "changed" &&
     parsed.left_evidence_id !== parsed.right_evidence_id;
-  // Unknown identity uses the question, not its supporting records. Bind the
-  // question to this comparison so distinct capture pairs and policies coexist.
   return {
     question: `${contradictory ? "Process captures disagree" : `Process comparison is ${comparison.status}`} across: ${differingScopes} (comparison ${parsed.comparison_evidence_id})`,
     severity: "high",

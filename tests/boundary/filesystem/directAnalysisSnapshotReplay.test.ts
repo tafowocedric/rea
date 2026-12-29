@@ -1,24 +1,35 @@
+import { noProviderEffects } from "../../fixtures/analysisExecution.js";
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
+import { withVerifierCleanup } from "../../../scripts/lib/verifier-cleanup.mjs";
+import {
+  parseEvidenceBundle,
+  createEvidenceBundle,
+} from "../../../src/domain/evidenceBundle.js";
+import { EvidenceIntegrityError } from "../../../src/domain/evidenceErrors.js";
 import { ProviderCleanupError } from "../../../src/domain/providerCleanupError.js";
 import { AnalysisCancelledError } from "../../../src/domain/analysisErrorCore.js";
 import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
 import type { AnalysisError } from "../../../src/domain/analysisErrorBase.js";
 import { projectCliAnalysisResult } from "../../../src/cli/projectCliAnalysisResult.js";
+import { publishCliAnalysisEvidence } from "../../../src/cli/analysisEvidenceDelivery.js";
 import { parseConfig } from "../../../src/config/parseConfig.js";
 import { readFile, symlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+
+import { closedAfterTest } from "../../support/closedAfterTest.js";
 import { z } from "zod";
 
 import { runDirectAnalysis } from "../../../src/application/DirectAnalysis.js";
-import type {
-  AnalysisProvider,
-  CapabilityDescriptor,
-  ProviderIdentity,
-} from "../../../src/application/AnalysisProvider.js";
+import {
+  createAnalysisExecution,
+  type AnalysisProvider,
+  type CapabilityDescriptor,
+  type ProviderIdentity,
+} from "../../../src/ports/AnalysisProvider.js";
 import type { DirectAnalysisDependencies } from "../../../src/application/DirectAnalysisDependencies.js";
 import { createAnalysisProfile } from "../../../src/domain/analysisProfile.js";
-import { createAnalysisExecution } from "../../../src/application/AnalysisProvider.js";
 import { err, ok } from "../../../src/domain/result.js";
 import {
   readAnalysisSnapshot,
@@ -26,18 +37,20 @@ import {
 } from "../../../src/application/binary/AnalysisSnapshotFiles.js";
 import {
   createEvidence,
+  evidenceSubject,
+  evidenceSubjectTarget,
   parseEvidence,
   type Evidence,
 } from "../../../src/domain/evidence.js";
-import { createEvidenceBundle } from "../../../src/domain/evidenceBundle.js";
 import { REA_WORKFLOW_PROVIDER } from "../../../src/domain/investigationProviders.js";
 import { workflowAnalysisProfile } from "../../../src/application/WorkflowAnalysisProfile.js";
 import {
   analysisQueryId,
+  evidenceMatchesEntry,
   createAnalysisSnapshotWorkflowEntry,
   type AnalysisSnapshot,
 } from "../../../src/domain/analysisSnapshot.js";
-import { withArtifactResourceScope } from "../../fixtures/artifactInventory.js";
+import { withArtifactResourceScope } from "../../fixtures/artifactResourceScope.js";
 import {
   createTestBinarySession,
   createTestProviderRouter,
@@ -146,6 +159,7 @@ const expectSourceSnapshotRetained = (snapshot: AnalysisSnapshot) => {
 
 interface SnapshotProviderTrace {
   readonly starts: string[];
+  readonly sources: Map<string, Evidence>;
   readonly queries: Array<{
     readonly operation: string;
     readonly parameters: Readonly<Record<string, unknown>>;
@@ -159,6 +173,8 @@ interface SnapshotProviderOptions {
   readonly supportedOperations?: readonly CapabilityDescriptor["operation"][];
   readonly limitations?: readonly string[];
   readonly sourceEvidence?: boolean;
+  readonly sourceMissingLink?: boolean;
+  readonly cachePolicy?: CapabilityDescriptor["cachePolicy"];
 }
 
 const makeProvider = (
@@ -175,7 +191,7 @@ const makeProvider = (
       provider: identity,
       available: true,
       reason: null,
-      cachePolicy: "snapshot",
+      cachePolicy: options.cachePolicy ?? "snapshot",
       effects: {
         mutatesArtifact: false,
         launchesProcess: true,
@@ -251,22 +267,24 @@ const makeProvider = (
               `Unmodeled snapshot provider operation: ${operation}`,
             );
           const result = results[operation];
+          const source = options.sourceEvidence
+            ? createEvidence(target, profile.provider, {
+                operation: "health",
+                parameters: {},
+                result: "fixture source",
+                ...(options.sourceMissingLink
+                  ? { evidenceLinks: [`ev_${"0".repeat(64)}`] }
+                  : {}),
+              })
+            : undefined;
+          if (source !== undefined)
+            trace.sources.set(source.evidence_id, source);
           return ok(
             createAnalysisExecution(result, profile.provider, {
               analysisProfile: profile,
               rawResult: result,
               limitations: options.limitations ?? [],
-              ...(options.sourceEvidence
-                ? {
-                    sourceEvidence: [
-                      createEvidence(target, profile.provider, {
-                        operation: "health",
-                        parameters: {},
-                        result: "fixture source",
-                      }),
-                    ],
-                  }
-                : {}),
+              ...(source === undefined ? {} : { sourceEvidence: [source] }),
             }),
           );
         },
@@ -276,29 +294,73 @@ const makeProvider = (
   };
 };
 
+const ghidraProfile = () =>
+  createAnalysisProfile(
+    { ...GHIDRA_PROVIDER_IDENTITY, version: "12.1.4" },
+    { fixture: true },
+  );
+
+type RunArguments = Parameters<typeof runDirectAnalysis>;
+
 const createSnapshotReplayFixture = async (
   directoryPrefix: string,
+  registerCleanup: typeof onTestFinished = onTestFinished,
   snapshotRelativePath = "snapshot.json",
 ) => {
-  const directory = await createTestTempDirectory(directoryPrefix);
+  const directory = await createTestTempDirectory(
+    directoryPrefix,
+    registerCleanup,
+  );
   const path = join(directory, "fixture.hop");
   const snapshotPath = join(directory, snapshotRelativePath);
   await writeFile(path, "fixture");
   const starts: string[] = [];
+  const sources = new Map<string, Evidence>();
   const queries: SnapshotProviderTrace["queries"] = [];
   const resolutions: string[] = [];
+
+  const query = (
+    dependencies: RunArguments[0],
+    operation: RunArguments[2],
+    parameters: RunArguments[3],
+    input = path,
+  ) =>
+    runDirectAnalysis(dependencies, input, operation, parameters, {
+      snapshotPath,
+    });
 
   return {
     path,
     snapshotPath,
+    query,
+    analyze: async (...arguments_: Parameters<typeof query>) =>
+      projectCliAnalysisResult(await query(...arguments_)),
+    async saved(source = snapshotPath): Promise<AnalysisSnapshot> {
+      const snapshot = await readAnalysisSnapshot(source);
+      if (!snapshot.ok) throw snapshot.error;
+      return snapshot.value;
+    },
+    async save(
+      snapshot: AnalysisSnapshot,
+      destination = snapshotPath,
+      replace = true,
+    ): Promise<void> {
+      const written = await withArtifactResourceScope(
+        (resources) =>
+          writeAnalysisSnapshot(snapshot, destination, replace, resources),
+        registerCleanup,
+      );
+      if (!written.ok) throw written.error;
+    },
     starts,
+    sources,
     get calls() {
       return queries.map(({ operation }) => operation);
     },
     queries,
     resolutions,
     createProvider(options: SnapshotProviderOptions = {}): AnalysisProvider {
-      return makeProvider({ starts, queries, resolutions }, options);
+      return makeProvider({ starts, sources, queries, resolutions }, options);
     },
     dependencies(provider: AnalysisProvider): DirectAnalysisDependencies {
       return {
@@ -314,15 +376,12 @@ const createSnapshotReplayFixture = async (
   };
 };
 
-describe("one-shot Ghidra pseudocode snapshots", () => {
+describe("one-shot Ghidra target snapshots", () => {
   it("keeps persistent documentless reads out of the provider cache", async () => {
     const fixture = await createSnapshotReplayFixture("rea-session-code-");
     const session = createTestBinarySession(
       fixture.createProvider({
-        profile: createAnalysisProfile(
-          { ...GHIDRA_PROVIDER_IDENTITY, version: "12.1.4" },
-          { fixture: true },
-        ),
+        profile: ghidraProfile(),
         supportedOperations: ["procedure_pseudo_code"],
       }),
     );
@@ -349,46 +408,229 @@ describe("one-shot Ghidra pseudocode snapshots", () => {
   });
 
   it.skipIf(process.platform === "win32")(
-    "replays the exact selected-target answer without opening another provider",
+    "replays the exact selected-target answer and reruns when provenance is ambiguous",
     async () => {
       const fixture = await createSnapshotReplayFixture("rea-one-shot-code-");
-      const profile = createAnalysisProfile(
-        { ...GHIDRA_PROVIDER_IDENTITY, version: "12.1.4" },
-        { fixture: true },
-      );
+      const profile = ghidraProfile();
       const dependencies = fixture.dependencies(
         fixture.createProvider({
           profile,
           supportedOperations: ["procedure_pseudo_code"],
         }),
       );
-      const options = { snapshotPath: fixture.snapshotPath };
       const parameters = { procedure: "fixture" };
-      const first = await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        "procedure_pseudo_code",
-        parameters,
-        options,
-      );
-      expect(first.ok).toBe(true);
-      const second = await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        "procedure_pseudo_code",
-        parameters,
-        options,
-      );
-      expect(second).toEqual(first);
+      const query = (selected = dependencies) =>
+        fixture.query(selected, "procedure_pseudo_code", parameters);
+      const first = await query();
+      if (!first.ok) throw first.error;
+      expect(await query()).toEqual(first);
       expect(fixture.starts).toHaveLength(1);
-      const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!saved.ok) throw saved.error;
-      expect(saved.value.entries).toMatchObject([
+      const saved = await fixture.saved();
+      expect(saved.entries).toMatchObject([
         { operation: "procedure_pseudo_code", parameters },
       ]);
+      expect(first.value.caller_input_path).toBe(fixture.path);
+      expect(
+        saved.evidence_bundle.records.filter(
+          ({ operation }) => operation === "procedure_pseudo_code",
+        ),
+      ).toEqual([first.value]);
+
+      const parent = first.value;
+      const target = evidenceSubjectTarget(parent.subject);
+      if (target === undefined)
+        throw new Error("Expected a file Evidence subject");
+      const alternative = createEvidence(target, parent.provider, {
+        operation: parent.operation,
+        parameters: parent.parameters,
+        result: parent.normalized_result,
+        rawResult: parent.raw_result,
+        analysisProfile: profile,
+        limitations: parent.limitations,
+        ...(parent.relationship_coverage === null
+          ? {}
+          : { relationshipCoverage: parent.relationship_coverage }),
+        locations: parent.locations,
+        evidenceLinks: [parent.evidence_id],
+      });
+      expect(alternative.evidence_id).not.toBe(parent.evidence_id);
+      const entry = saved.entries[0]!;
+      expect(evidenceMatchesEntry(alternative, entry, saved)).toBe(true);
+      await fixture.save({
+        ...saved,
+        evidence_bundle: createEvidenceBundle([
+          ...saved.evidence_bundle.records,
+          alternative,
+        ]),
+      });
+      const fresh = await query(
+        fixture.dependencies(
+          fixture.createProvider({
+            profile,
+            supportedOperations: ["procedure_pseudo_code"],
+            limitations: ["Observed after ambiguous snapshot"],
+          }),
+        ),
+      );
+      if (!fresh.ok) throw fresh.error;
+      expect(fresh.value.limitations).toContain(
+        "Observed after ambiguous snapshot",
+      );
+      expect(
+        fixture.calls.filter(
+          (operation) => operation === "procedure_pseudo_code",
+        ),
+      ).toHaveLength(2);
+      expect(fixture.starts).toHaveLength(2);
+    },
+  );
+});
+
+describe("one-shot documentless read snapshots", () => {
+  it.skipIf(process.platform === "win32").each([
+    ["search_procedures", { pattern: "fixture" }],
+    ["xrefs", { address: "0x1000" }],
+  ] as const)(
+    "replays a documentless %s answer for the one-shot target",
+    async (operation, parameters) => {
+      const fixture = await createSnapshotReplayFixture("rea-one-shot-read-");
+      const profile = ghidraProfile();
+      const dependencies = fixture.dependencies(
+        fixture.createProvider({ profile, supportedOperations: [operation] }),
+      );
+      const query = () => fixture.query(dependencies, operation, parameters);
+      const first = await query();
+      if (!first.ok) throw first.error;
+      expect(first.value.limitations).not.toContainEqual(
+        expect.stringContaining("Not saved for snapshot replay"),
+      );
+      expect(await query()).toEqual(first);
+      expect(fixture.starts).toHaveLength(1);
+      expect(fixture.calls.filter((name) => name === operation)).toHaveLength(
+        1,
+      );
+      const saved = await fixture.saved();
+      expect(saved.entries).toMatchObject([{ operation, parameters }]);
     },
   );
 
+  it("says a live one-shot read is recorded but not replayable", async () => {
+    const fixture = await createSnapshotReplayFixture("rea-one-shot-live-");
+    const profile = ghidraProfile();
+    const dependencies = fixture.dependencies(
+      fixture.createProvider({
+        profile,
+        supportedOperations: ["search_procedures"],
+        cachePolicy: "live",
+      }),
+    );
+    const parameters = { pattern: "fixture" };
+    for (let index = 0; index < 2; index++) {
+      const result = await fixture.query(
+        dependencies,
+        "search_procedures",
+        parameters,
+      );
+      if (!result.ok) throw result.error;
+      expect(result.value.limitations).toContainEqual(
+        expect.stringContaining("ghidra declares this result live"),
+      );
+    }
+    expect(fixture.starts).toHaveLength(2);
+    const saved = await fixture.saved();
+    expect(saved.entries).toEqual([]);
+    expect(
+      saved.evidence_bundle.records.map(({ operation }) => operation),
+    ).toContain("search_procedures");
+
+    const unsaved = await runDirectAnalysis(
+      dependencies,
+      fixture.path,
+      "search_procedures",
+      parameters,
+      { snapshotPath: undefined },
+    );
+    if (!unsaved.ok) throw unsaved.error;
+    expect(unsaved.value.limitations).not.toContainEqual(
+      expect.stringContaining("Not saved for snapshot replay"),
+    );
+  });
+});
+
+describe("one-shot function and workflow snapshot disclosure", () => {
+  it.skipIf(process.platform === "win32")(
+    "says a live function dossier saved with --snapshot will not replay",
+    async () => {
+      const fixture = await createSnapshotReplayFixture("rea-one-shot-fn-");
+      const profile = ghidraProfile();
+      const dependencies = fixture.dependencies(
+        fixture.createProvider({
+          profile,
+          supportedOperations: ["analyze_function"],
+          cachePolicy: "live",
+        }),
+      );
+      const run = (snapshotPath: string | undefined) =>
+        runDirectAnalysis(
+          dependencies,
+          fixture.path,
+          "analyze_function",
+          { procedure: "fixture" },
+          { snapshotPath },
+        );
+      const saved = await run(fixture.snapshotPath);
+      if (!saved.ok) throw saved.error;
+      expect(saved.value.limitations).toContainEqual(
+        expect.stringContaining("Not saved for snapshot replay"),
+      );
+      const plain = await run(undefined);
+      if (!plain.ok) throw plain.error;
+      expect(plain.value.limitations).not.toContainEqual(
+        expect.stringContaining("Not saved for snapshot replay"),
+      );
+    },
+  );
+});
+
+describe("one-shot composed snapshot disclosure", () => {
+  it.skipIf(process.platform === "win32")(
+    "words a composed notice for recomposition, and decompile-all as unwritten",
+    async () => {
+      const fixture = await createSnapshotReplayFixture("rea-one-shot-flow-");
+      const dependencies = fixture.dependencies(
+        fixture.createProvider({ cachePolicy: "live" }),
+      );
+      const overview = await fixture.query(dependencies, "binary_overview", {});
+      if (!overview.ok) throw overview.error;
+      const notices = overview.value.limitations.filter((text) =>
+        text.startsWith("Not saved"),
+      );
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain("as a composed answer");
+      expect(notices[0]).toContain("source reads");
+
+      const all = await runDirectAnalysis(
+        dependencies,
+        fixture.path,
+        "decompile_all",
+        {
+          output_directory: join(dirname(fixture.snapshotPath), "export"),
+          layout: "address",
+          resume: false,
+        },
+        { snapshotPath: join(dirname(fixture.snapshotPath), "unwritten.json") },
+      );
+      if (!all.ok) throw all.error;
+      expect(all.value.limitations).toContainEqual(
+        expect.stringContaining(
+          "decompile_all does not write analysis snapshots",
+        ),
+      );
+    },
+  );
+});
+
+describe("one-shot implicit document snapshots", () => {
   it("does not make another provider's implicit document replayable", async () => {
     const fixture = await createSnapshotReplayFixture("rea-implicit-document-");
     const dependencies = fixture.dependencies(
@@ -397,19 +639,25 @@ describe("one-shot Ghidra pseudocode snapshots", () => {
       }),
     );
     for (let index = 0; index < 2; index++) {
-      const result = await runDirectAnalysis(
+      const result = await fixture.query(
         dependencies,
-        fixture.path,
         "procedure_pseudo_code",
         { procedure: "fixture" },
-        { snapshotPath: fixture.snapshotPath },
       );
       expect(result.ok).toBe(true);
     }
     expect(fixture.starts).toHaveLength(2);
-    const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!saved.ok) throw saved.error;
-    expect(saved.value.entries).toEqual([]);
+    const saved = await fixture.saved();
+    expect(saved.entries).toEqual([]);
+    expect(
+      saved.evidence_bundle.records.find(
+        ({ operation }) => operation === "procedure_pseudo_code",
+      )?.limitations,
+    ).toContainEqual(
+      expect.stringContaining(
+        "does not bind this read to the snapshot's target and profile",
+      ),
+    );
   });
 });
 
@@ -420,51 +668,29 @@ describe("legacy one-shot Ghidra pseudocode snapshots", () => {
       const fixture = await createSnapshotReplayFixture("rea-legacy-code-");
       const dependencies = fixture.dependencies(
         fixture.createProvider({
-          profile: createAnalysisProfile(
-            { ...GHIDRA_PROVIDER_IDENTITY, version: "12.1.4" },
-            { fixture: true },
-          ),
+          profile: ghidraProfile(),
           supportedOperations: ["procedure_pseudo_code"],
         }),
       );
       const parameters = { procedure: "fixture" };
       const query = () =>
-        runDirectAnalysis(
-          dependencies,
-          fixture.path,
-          "procedure_pseudo_code",
-          parameters,
-          { snapshotPath: fixture.snapshotPath },
-        );
+        fixture.query(dependencies, "procedure_pseudo_code", parameters);
       const first = await query();
       if (!first.ok) throw new Error(JSON.stringify(first.error));
-      const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!saved.ok) throw saved.error;
-      const written = await withArtifactResourceScope((resources) =>
-        writeAnalysisSnapshot(
-          { ...saved.value, entries: [] },
-          fixture.snapshotPath,
-          true,
-          resources,
-        ),
-      );
-      if (!written.ok) throw written.error;
-      const legacy = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!legacy.ok) throw legacy.error;
-      expect(legacy.value.entries).toEqual([]);
-      expect(legacy.value.evidence_bundle).toEqual(saved.value.evidence_bundle);
+      const saved = await fixture.saved();
+      await fixture.save({ ...saved, entries: [] });
+      const legacy = await fixture.saved();
+      expect(legacy.entries).toEqual([]);
+      expect(legacy.evidence_bundle).toEqual(saved.evidence_bundle);
 
       const upgraded = await query();
       expect(upgraded).toEqual(first);
       expect(fixture.starts).toHaveLength(2);
-      const restored = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!restored.ok) throw restored.error;
-      expect(restored.value.entries).toMatchObject([
+      const restored = await fixture.saved();
+      expect(restored.entries).toMatchObject([
         { operation: "procedure_pseudo_code", parameters },
       ]);
-      expect(restored.value.evidence_bundle).toEqual(
-        saved.value.evidence_bundle,
-      );
+      expect(restored.evidence_bundle).toEqual(saved.evidence_bundle);
 
       const replay = await query();
       expect(replay).toEqual(first);
@@ -496,11 +722,11 @@ const withAlternateWorkflowProfile = (
   const result = current.normalized_result;
   const subject = {
     path,
-    sha256: snapshot.target.sha256,
-    format: snapshot.target.format,
-    ...(snapshot.target.architecture === null
+    sha256: snapshot.target.identity.sha256,
+    format: snapshot.target.identity.format,
+    ...(snapshot.target.identity.architecture === null
       ? {}
-      : { architecture: snapshot.target.architecture }),
+      : { architecture: snapshot.target.identity.architecture }),
   };
   const alternateEvidence = createEvidence(subject, REA_WORKFLOW_PROVIDER, {
     operation: current.operation,
@@ -524,7 +750,7 @@ const withAlternateWorkflowProfile = (
       analysisProfile: alternateProfile,
       limitations: current.limitations,
       locations: current.locations,
-      subject,
+      subject: alternateEvidence.subject,
     },
   });
   return {
@@ -546,7 +772,7 @@ const withEarlierHistoricalEvidence = (
     createEvidence(
       {
         path,
-        sha256: snapshot.target.sha256,
+        sha256: snapshot.target.identity.sha256,
         format: "analysis-database",
       },
       REA_WORKFLOW_PROVIDER,
@@ -594,11 +820,15 @@ describe("snapshot output cleanup lifecycle", () => {
               ["fixture provider"],
               {},
               {
-                partialObservation: createEvidence(undefined, IDENTITY, {
-                  operation: "health",
-                  parameters: {},
-                  result: "cleanup facts",
-                }),
+                partialObservation: createEvidence(
+                  unknownTarget("not-observed"),
+                  IDENTITY,
+                  {
+                    operation: "health",
+                    parameters: {},
+                    result: "cleanup facts",
+                  },
+                ),
               },
             )
           : new AnalysisCancelledError("close_binary");
@@ -607,61 +837,57 @@ describe("snapshot output cleanup lifecycle", () => {
         .fn()
         .mockResolvedValueOnce(err(failure))
         .mockResolvedValue(ok(null));
-      const session = createTestBinarySession({
-        ...provider,
-        createClient: (target, options) => ({
-          ...provider.createClient(target, options),
-          close,
+      const session = closedAfterTest(
+        createTestBinarySession({
+          ...provider,
+          createClient: (target, options) => ({
+            ...provider.createClient(target, options),
+            close,
+          }),
         }),
+      );
+      const opened = await session.open(fixture.path);
+      if (!opened.ok) throw opened.error;
+      const analyzed = sourceEvidence
+        ? await session.execute("list_strings", { document: "fixture" })
+        : await session.execute("list_segments", {});
+      if (!analyzed.ok) throw analyzed.error;
+      const closed = await session.closeWithSnapshot(
+        fixture.snapshotPath,
+        false,
+      );
+      if (closed.ok) throw new Error("Expected close failure");
+      const committed = await readFile(fixture.snapshotPath);
+      const snapshot = await fixture.saved();
+      if (sourceEvidence) expectSourceSnapshotRetained(snapshot);
+      const receipt = {
+        path: fixture.snapshotPath,
+        bytes: committed.byteLength,
+        primitive_entries: snapshot.entries.length,
+        workflow_entries: snapshot.workflow_entries.length,
+        evidence_records: snapshot.evidence_bundle.records.length,
+      };
+      expect(
+        projectAnalysisError(closed.error).details?.partial_observation,
+      ).toEqual({
+        saved_snapshot: receipt,
+        ...(cleanupObservation === undefined
+          ? {}
+          : { cleanup_observation: cleanupObservation }),
       });
-      try {
-        const opened = await session.open(fixture.path);
-        if (!opened.ok) throw opened.error;
-        const analyzed = sourceEvidence
-          ? await session.execute("list_strings", { document: "fixture" })
-          : await session.execute("list_segments", {});
-        if (!analyzed.ok) throw analyzed.error;
-        const closed = await session.closeWithSnapshot(
-          fixture.snapshotPath,
-          false,
-        );
-        expect(closed.ok).toBe(false);
-        if (closed.ok) throw new Error("Expected close failure");
-        const committed = await readFile(fixture.snapshotPath);
-        const snapshot = await readAnalysisSnapshot(fixture.snapshotPath);
-        if (!snapshot.ok) throw snapshot.error;
-        if (sourceEvidence) expectSourceSnapshotRetained(snapshot.value);
-        const receipt = {
-          path: fixture.snapshotPath,
-          bytes: committed.byteLength,
-          primitive_entries: snapshot.value.entries.length,
-          workflow_entries: snapshot.value.workflow_entries.length,
-          evidence_records: snapshot.value.evidence_bundle.records.length,
-        };
-        expect(
-          projectAnalysisError(closed.error).details?.partial_observation,
-        ).toEqual({
-          saved_snapshot: receipt,
-          ...(cleanupObservation === undefined
-            ? {}
-            : { cleanup_observation: cleanupObservation }),
-        });
-        expect((await session.close()).ok).toBe(true);
-        expect(close).toHaveBeenCalledTimes(2);
-        expect((await readFile(fixture.snapshotPath)).equals(committed)).toBe(
-          true,
-        );
-        expect(
-          projectAnalysisError(closed.error).details?.partial_observation,
-        ).toEqual({
-          saved_snapshot: receipt,
-          ...(cleanupObservation === undefined
-            ? {}
-            : { cleanup_observation: cleanupObservation }),
-        });
-      } finally {
-        await session.close();
-      }
+      expect((await session.close()).ok).toBe(true);
+      expect(close).toHaveBeenCalledTimes(2);
+      expect((await readFile(fixture.snapshotPath)).equals(committed)).toBe(
+        true,
+      );
+      expect(
+        projectAnalysisError(closed.error).details?.partial_observation,
+      ).toEqual({
+        saved_snapshot: receipt,
+        ...(cleanupObservation === undefined
+          ? {}
+          : { cleanup_observation: cleanupObservation }),
+      });
     },
   );
 
@@ -673,17 +899,14 @@ describe("snapshot output cleanup lifecycle", () => {
       .spyOn(OwnedStagedOutput.prototype, "close")
       .mockRejectedValueOnce(new Error("transient staging cleanup failure"));
     try {
-      const output = await runDirectAnalysis(
+      const output = await fixture.analyze(
         fixture.dependencies(fixture.createProvider()),
-        fixture.path,
         "binary_overview",
         {},
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      );
       expect(parseEvidence(output).operation).toBe("binary_overview");
-      const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!saved.ok) throw saved.error;
-      expect(saved.value.workflow_entries).toHaveLength(1);
+      const saved = await fixture.saved();
+      expect(saved.workflow_entries).toHaveLength(1);
       expect(cleanup).toHaveBeenCalledTimes(2);
     } finally {
       cleanup.mockRestore();
@@ -705,9 +928,8 @@ describe("snapshot output cleanup lifecycle", () => {
         );
         const saved = await session.closeWithSnapshot(path, false);
         if (!saved.ok) throw saved.error;
-        const loaded = await readAnalysisSnapshot(path);
-        if (!loaded.ok) throw loaded.error;
-        expect(loaded.value.target.sha256).toBe(opened.value.sha256);
+        const loaded = await fixture.saved(path);
+        expect(loaded.target.identity.sha256).toBe(opened.value.sha256);
       }
     } finally {
       const closed = await session.close();
@@ -755,9 +977,11 @@ const verifyWindowsSnapshotAdmission = async (
   const arguments_ = { pattern: "fixture", document: "fixture" };
   const options = {
     snapshotPath: fixture.snapshotPath,
-    formatHint: "raw-binary" as const,
-    architecture: "6502" as const,
-    entryPoint: "0x8001",
+    loadSelection: {
+      format: "raw-binary" as const,
+      architecture: "6502" as const,
+      entryPoint: "0x8001",
+    },
   };
   const first = await runDirectAnalysis(
     dependencies,
@@ -785,9 +1009,8 @@ const verifyWindowsSnapshotAdmission = async (
   ).toHaveLength(1);
 };
 
-it.each([
+it.concurrent.for([
   { tool: "binary_overview", arguments: {}, priorRevision: 5 },
-  // Revision 4 overviews predate inventory_coverage and must not replay.
   { tool: "binary_overview", arguments: {}, priorRevision: 4 },
   {
     tool: "inspect_native_api",
@@ -796,50 +1019,36 @@ it.each([
   },
 ] as const)(
   "refreshes unattributed $tool Evidence and replays the current revision",
-  async (scenario) => {
-    const fixture = await createSnapshotReplayFixture("rea-prior-coverage-");
+  async (scenario, { onTestFinished }) => {
+    const fixture = await createSnapshotReplayFixture(
+      "rea-prior-coverage-",
+      onTestFinished,
+    );
     const limitation = "Original PDB names may be missing.";
     const provider = fixture.createProvider({
       supportedOperations: workflowProviderOperations,
       limitations: [limitation],
     });
     const dependencies = fixture.dependencies(provider);
-    const options = { snapshotPath: fixture.snapshotPath };
     const first = parseEvidence(
-      await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        scenario.tool,
-        scenario.arguments,
-        options,
-      ).then(projectCliAnalysisResult),
+      await fixture.analyze(dependencies, scenario.tool, scenario.arguments),
     );
-    const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!saved.ok) throw saved.error;
+    const saved = await fixture.saved();
     const priorProfile = createAnalysisProfile(REA_WORKFLOW_PROVIDER, {
-      upstream_analysis_profile: saved.value.binding.analysis_profile,
+      upstream_analysis_profile: saved.binding.analysis_profile,
       ...(scenario.priorRevision === undefined
         ? {}
         : { workflow_revision: scenario.priorRevision }),
     });
     const prior = withAlternateWorkflowProfile(
-      saved.value,
+      saved,
       fixture.path,
       { ...first, limitations: ["Derived by an REA composed workflow."] },
       priorProfile,
     );
-    const written = await withArtifactResourceScope((resources) =>
-      writeAnalysisSnapshot(prior, fixture.snapshotPath, true, resources),
-    );
-    if (!written.ok) throw written.error;
+    await fixture.save(prior);
     const refreshed = parseEvidence(
-      await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        scenario.tool,
-        scenario.arguments,
-        options,
-      ).then(projectCliAnalysisResult),
+      await fixture.analyze(dependencies, scenario.tool, scenario.arguments),
     );
     expect(refreshed.limitations).toEqual(
       expect.arrayContaining(first.limitations),
@@ -849,13 +1058,11 @@ it.each([
     expect(refreshed.normalized_result).toEqual(first.normalized_result);
     const starts = [...fixture.starts];
     const calls = [...fixture.calls];
-    const replayed = await runDirectAnalysis(
+    const replayed = await fixture.analyze(
       dependencies,
-      fixture.path,
       scenario.tool,
       scenario.arguments,
-      options,
-    ).then(projectCliAnalysisResult);
+    );
     expect(replayed).toEqual(refreshed);
     expect(fixture.starts).toEqual(starts);
     expect(fixture.calls).toEqual(calls);
@@ -872,7 +1079,7 @@ describe("direct analysis composed snapshot replay", () => {
     () => verifyWindowsSnapshotAdmission("direct"),
   );
 
-  it.each([
+  it.concurrent.for([
     {
       tool: "search_strings",
       arguments: { pattern: "uncached", document: "fixture" },
@@ -880,9 +1087,10 @@ describe("direct analysis composed snapshot replay", () => {
     { tool: "inspect_native_api", arguments: { procedure: "0x2000" } },
   ] as const)(
     "reuses the previewed profile on a $tool snapshot miss",
-    async (scenario) => {
+    async (scenario, { onTestFinished }) => {
       const fixture = await createSnapshotReplayFixture(
         "rea-snapshot-miss-route-",
+        onTestFinished,
       );
       const profile = createAnalysisProfile(IDENTITY, { fixture: true });
       const provider = fixture.createProvider({
@@ -891,34 +1099,24 @@ describe("direct analysis composed snapshot replay", () => {
         supportedOperations: workflowProviderOperations,
       });
       const dependencies = fixture.dependencies(provider);
-      await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        "binary_overview",
-        {},
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      await fixture.analyze(dependencies, "binary_overview", {});
       expect(fixture.resolutions).toHaveLength(1);
 
-      const first = await runDirectAnalysis(
+      const first = await fixture.analyze(
         dependencies,
-        fixture.path,
         scenario.tool,
         scenario.arguments,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      );
       expect(first).toMatchObject({ operation: scenario.tool });
       expect(fixture.resolutions).toHaveLength(2);
       expect(fixture.starts).toHaveLength(2);
       const callsAfterMiss = [...fixture.calls];
 
-      const replay = await runDirectAnalysis(
+      const replay = await fixture.analyze(
         dependencies,
-        fixture.path,
         scenario.tool,
         scenario.arguments,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      );
       expect(replay).toEqual(first);
       expect(fixture.resolutions).toHaveLength(3);
       expect(fixture.starts).toHaveLength(2);
@@ -926,7 +1124,7 @@ describe("direct analysis composed snapshot replay", () => {
     },
   );
 
-  for (const scenario of [
+  it.concurrent.for([
     {
       tool: "inspect_native_api",
       arguments: { procedure: "0x1000" },
@@ -943,62 +1141,66 @@ describe("direct analysis composed snapshot replay", () => {
       tool: "trace_native_values",
       arguments: { procedure: "0x1000" },
     },
-  ] as const) {
-    it(`persists and replays ${scenario.tool} without provider startup`, async () => {
+  ] as const)(
+    "persists and replays $tool without provider startup",
+    async (scenario, { onTestFinished }) => {
       const fixture = await createSnapshotReplayFixture(
         "rea-workflow-command-",
+        onTestFinished,
       );
       const provider = fixture.createProvider({
         identity: IDENTITY,
         supportedOperations: workflowProviderOperations,
       });
       const dependencies = fixture.dependencies(provider);
-      const first = await runDirectAnalysis(
+      const first = await fixture.analyze(
         dependencies,
-        fixture.path,
         scenario.tool,
         scenario.arguments,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      );
       expect(first).toMatchObject({ operation: scenario.tool });
+      if (scenario.tool === "trace_feature")
+        expect(parseEvidence(first).analysis_profile?.parameters).toMatchObject(
+          {
+            workflow_revision: 11,
+            source_limitations: "provider-operation-caveats-v1",
+          },
+        );
       const callsAfterFirst = [...fixture.calls];
       const startsAfterFirst = [...fixture.starts];
-      const loaded = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!loaded.ok) throw loaded.error;
+      const loaded = await fixture.saved();
       expect(
-        loaded.value.workflow_entries.map(({ operation }) => operation),
+        loaded.workflow_entries.map(({ operation }) => operation),
       ).toContain(scenario.tool);
       if (scenario.tool === "inspect_native_api")
-        expectWorkflowQuestionsRetained(loaded.value, scenario.tool);
+        expectWorkflowQuestionsRetained(loaded, scenario.tool);
 
-      const second = await runDirectAnalysis(
+      const second = await fixture.analyze(
         dependencies,
-        fixture.path,
         scenario.tool,
         scenario.arguments,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      );
 
       expect(second).toEqual(first);
       expect(fixture.calls).toEqual(callsAfterFirst);
       expect(fixture.starts).toEqual(startsAfterFirst);
-    });
-  }
+    },
+  );
 });
 
-describe("Ghidra composed workflow snapshot replay", () => {
-  it.each([
+describe("Ghidra composed workflow runtime-budget admission", () => {
+  it.concurrent.for([
     { tool: "binary_overview", arguments: {} },
     { tool: "inspect_native_api", arguments: { procedure: "0x1000" } },
     { tool: "trace_feature", arguments: { query: "fixture" } },
   ] as const)(
-    "persists $tool with production Ghidra capability policies",
-    async ({ tool, arguments: parameters }) => {
-      const fixture = await createSnapshotReplayFixture("rea-ghidra-workflow-");
-      const profile = createAnalysisProfile(
-        { ...GHIDRA_PROVIDER_IDENTITY, version: "12.1.4" },
-        { fixture: true },
+    "recomputes $tool with production Ghidra capability policies",
+    async ({ tool, arguments: parameters }, { onTestFinished }) => {
+      const fixture = await createSnapshotReplayFixture(
+        "rea-ghidra-workflow-",
+        onTestFinished,
       );
+      const profile = ghidraProfile();
       const provider: AnalysisProvider = {
         ...fixture.createProvider({
           profile,
@@ -1007,96 +1209,78 @@ describe("Ghidra composed workflow snapshot replay", () => {
         capabilities: () => GHIDRA_CAPABILITIES,
       };
       const dependencies = fixture.dependencies(provider);
-      const first = await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        tool,
-        parameters,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
+      const first = await fixture.analyze(dependencies, tool, parameters);
       expect(first).toMatchObject({ operation: tool });
-      const snapshot = await readAnalysisSnapshot(fixture.snapshotPath);
-      if (!snapshot.ok) throw snapshot.error;
-      expect(snapshot.value.workflow_entries).toEqual([
-        expect.objectContaining({ operation: tool }),
-      ]);
+      const snapshot = await fixture.saved();
+      expect(snapshot.workflow_entries).toEqual([]);
       const initialCalls = [...fixture.calls];
 
-      const replay = await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        tool,
-        parameters,
-        { snapshotPath: fixture.snapshotPath },
-      ).then(projectCliAnalysisResult);
-      expect(replay).toEqual(first);
-      if (process.platform === "win32") {
-        // The first provider call in a new CLI session admits its source.
+      const replay = await fixture.analyze(dependencies, tool, parameters);
+      expect(parseEvidence(replay).normalized_result).toEqual(
+        parseEvidence(first).normalized_result,
+      );
+      if (tool !== "binary_overview") {
+        expect(fixture.starts).toHaveLength(2);
+        expect(fixture.calls.length).toBeGreaterThan(initialCalls.length);
+        if (tool === "inspect_native_api")
+          expect(
+            fixture.calls.filter(
+              (operation) => operation === "analyze_function",
+            ),
+          ).toHaveLength(2);
+      } else if (process.platform === "win32") {
         expect(fixture.starts).toHaveLength(2);
         expect(fixture.calls.length).toBeGreaterThan(initialCalls.length);
       } else {
         expect(fixture.starts).toHaveLength(1);
         expect(fixture.calls).toEqual(initialCalls);
+        expect(parseEvidence(replay).limitations).toEqual(
+          expect.arrayContaining([
+            expect.stringContaining(
+              "Loaded from a local REA analysis snapshot",
+            ),
+          ]),
+        );
       }
     },
   );
 });
 
 describe("binary overview snapshot replay", () => {
-  it("replays the identical binary overview without provider startup or calls", async () => {
+  it("replays bound overviews without provider work and recomposes unbound history", async () => {
     const fixture = await createSnapshotReplayFixture("rea-workflow-snapshot-");
     const provider = fixture.createProvider();
     const dependencies = fixture.dependencies(provider);
 
-    const first = await runDirectAnalysis(
-      dependencies,
-      fixture.path,
-      "binary_overview",
-      {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    const first = await fixture.analyze(dependencies, "binary_overview", {});
     expect(parseEvidence(first).caller_input_path).toBe(fixture.path);
     expect(fixture.calls.toSorted()).toEqual(operations.toSorted());
     expect(fixture.starts).toHaveLength(1);
 
-    const loaded = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!loaded.ok) throw loaded.error;
-    expect(loaded.value.workflow_entries).toHaveLength(1);
-    const current = loaded.value.evidence_bundle.records.find(
+    const loaded = await fixture.saved();
+    expect(loaded.workflow_entries).toHaveLength(1);
+    const current = loaded.evidence_bundle.records.find(
       (record) => record.operation === "binary_overview",
     );
     if (current === undefined)
       throw new Error("composed Evidence was not saved");
-    const written = await withArtifactResourceScope((resources) =>
-      writeAnalysisSnapshot(
-        withEarlierHistoricalEvidence(loaded.value, fixture.path, current),
-        fixture.snapshotPath,
-        true,
-        resources,
-      ),
+    await fixture.save(
+      withEarlierHistoricalEvidence(loaded, fixture.path, current),
     );
-    if (!written.ok) throw written.error;
 
-    const second = await runDirectAnalysis(
-      dependencies,
-      fixture.path,
-      "binary_overview",
-      {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    const second = await fixture.analyze(dependencies, "binary_overview", {});
     expect(second).toEqual(first);
     expect(fixture.calls.toSorted()).toEqual(operations.toSorted());
     expect(fixture.starts).toHaveLength(1);
 
     const relocatedPath = join(dirname(fixture.path), "relocated.hop");
     await writeFile(relocatedPath, "fixture");
-    const relocated = await runDirectAnalysis(
+    const relocated = await fixture.analyze(
       dependencies,
-      relocatedPath,
       "binary_overview",
       {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+      relocatedPath,
+    );
     const firstEvidence = parseEvidence(first);
     const relocatedEvidence = parseEvidence(relocated);
     expect(relocatedEvidence).toMatchObject({
@@ -1115,18 +1299,51 @@ describe("binary overview snapshot replay", () => {
     expect(fixture.calls.toSorted()).toEqual(operations.toSorted());
     expect(fixture.starts).toHaveLength(1);
 
-    const persisted = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!persisted.ok) throw persisted.error;
+    const persisted = await fixture.saved();
     expect(
-      persisted.value.evidence_bundle.records.find(
+      persisted.evidence_bundle.records.find(
         (record) => record.evidence_id === firstEvidence.evidence_id,
       )?.subject?.local_path,
     ).toBe(fixture.path);
     expect(
-      persisted.value.evidence_bundle.records.find(
+      persisted.evidence_bundle.records.find(
         (record) => record.evidence_id === firstEvidence.evidence_id,
       )?.caller_input_path,
     ).toBe(fixture.path);
+
+    const historicalOnly = withEarlierHistoricalEvidence(
+      loaded,
+      fixture.path,
+      current,
+    );
+    const unboundPath = join(dirname(fixture.snapshotPath), "unbound.json");
+    await fixture.save(
+      {
+        ...historicalOnly,
+        workflow_entries: [],
+        evidence_bundle: createEvidenceBundle(
+          historicalOnly.evidence_bundle.records.filter(
+            (record) => record.evidence_id !== current.evidence_id,
+          ),
+        ),
+      },
+      unboundPath,
+      false,
+    );
+    const recomposed = parseEvidence(
+      await runDirectAnalysis(
+        dependencies,
+        fixture.path,
+        "binary_overview",
+        {},
+        { snapshotPath: unboundPath },
+      ).then(projectCliAnalysisResult),
+    );
+    expect(recomposed.operation).toBe("binary_overview");
+    expect(recomposed.normalized_result).toEqual(
+      firstEvidence.normalized_result,
+    );
+    expect(recomposed.caller_input_path).toBe(fixture.path);
   });
 });
 
@@ -1143,16 +1360,9 @@ it.skipIf(process.platform === "win32")(
     });
     const dependencies = fixture.dependencies(provider);
     const parameters = { pattern: "fixture", document: "fixture" };
-    const options = { snapshotPath: fixture.snapshotPath };
 
     const first = parseEvidence(
-      await runDirectAnalysis(
-        dependencies,
-        alias,
-        "search_strings",
-        parameters,
-        options,
-      ).then(projectCliAnalysisResult),
+      await fixture.analyze(dependencies, "search_strings", parameters, alias),
     );
     expect(first).toMatchObject({
       caller_input_path: alias,
@@ -1163,21 +1373,20 @@ it.skipIf(process.platform === "win32")(
       fixture.queries.filter(({ operation }) => operation === "search_strings"),
     ).toEqual([{ operation: "search_strings", parameters }]);
 
-    const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!saved.ok) throw saved.error;
-    expect(saved.value.entries).toEqual([
+    const saved = await fixture.saved();
+    expect(saved.entries).toEqual([
       expect.objectContaining({
         operation: "search_strings",
         parameters,
         query_id: analysisQueryId(
-          saved.value.target,
-          saved.value.binding,
+          saved.target,
+          saved.binding,
           "search_strings",
           parameters,
         ),
       }),
     ]);
-    expect(saved.value.evidence_bundle.records).toContainEqual(
+    expect(saved.evidence_bundle.records).toContainEqual(
       expect.objectContaining({
         evidence_id: first.evidence_id,
         caller_input_path: alias,
@@ -1189,13 +1398,7 @@ it.skipIf(process.platform === "win32")(
     const queries = [...fixture.queries];
 
     const replay = parseEvidence(
-      await runDirectAnalysis(
-        dependencies,
-        fixture.path,
-        "search_strings",
-        parameters,
-        options,
-      ).then(projectCliAnalysisResult),
+      await fixture.analyze(dependencies, "search_strings", parameters),
     );
     expect(replay).toMatchObject({
       evidence_id: first.evidence_id,
@@ -1209,35 +1412,23 @@ it.skipIf(process.platform === "win32")(
       true,
     );
 
-    // A file saved before caller_input_path existed still authenticates and
-    // supplies the current request's spelling without rewriting history.
-    const legacy = structuredClone(saved.value);
+    const legacy = structuredClone(saved);
     for (const record of legacy.evidence_bundle.records)
       Reflect.deleteProperty(record, "caller_input_path");
-    const written = await withArtifactResourceScope((resources) =>
-      writeAnalysisSnapshot(legacy, fixture.snapshotPath, true, resources),
-    );
-    if (!written.ok) throw written.error;
+    await fixture.save(legacy);
     const historicalBytes = await readFile(fixture.snapshotPath);
-    const historical = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!historical.ok) throw historical.error;
-    expect(historical.value.evidence_bundle.records).toContainEqual(
+    const historical = await fixture.saved();
+    expect(historical.evidence_bundle.records).toContainEqual(
       expect.objectContaining({ evidence_id: first.evidence_id }),
     );
     expect(
-      historical.value.evidence_bundle.records.find(
+      historical.evidence_bundle.records.find(
         (record) => record.evidence_id === first.evidence_id,
       ),
     ).not.toHaveProperty("caller_input_path");
 
     const historicalReplay = parseEvidence(
-      await runDirectAnalysis(
-        dependencies,
-        alias,
-        "search_strings",
-        parameters,
-        options,
-      ).then(projectCliAnalysisResult),
+      await fixture.analyze(dependencies, "search_strings", parameters, alias),
     );
     expect(historicalReplay).toMatchObject({
       evidence_id: first.evidence_id,
@@ -1254,7 +1445,7 @@ it.skipIf(process.platform === "win32")(
 );
 
 describe("preview and active route policies", () => {
-  it.each([
+  it.concurrent.for([
     {
       tool: "search_strings",
       arguments: { pattern: "fixture", document: "fixture" },
@@ -1263,9 +1454,10 @@ describe("preview and active route policies", () => {
     { tool: "binary_overview", arguments: {}, replayed: false },
   ] as const)(
     "keeps $tool replay policy consistent across a composite route",
-    async ({ tool, arguments: arguments_, replayed }) => {
+    async ({ tool, arguments: arguments_, replayed }, { onTestFinished }) => {
       const fixture = await createSnapshotReplayFixture(
         "rea-composite-replay-policy-",
+        onTestFinished,
       );
       const provider = fixture.createProvider({
         supportedOperations: [...operations, "search_strings"],
@@ -1293,8 +1485,6 @@ describe("preview and active route policies", () => {
         if (!preview.ok) throw preview.error;
         const opened = await session.openResolvedTarget(preview.value);
         if (!opened.ok) throw opened.error;
-        // An enhanced operation has no exact descriptor here. Both stages must
-        // attribute it to the selected deep provider rather than the composite.
         expect(
           routeProviderIdentity(preview.value.route, "analyze_function"),
         ).toEqual(IDENTITY);
@@ -1310,16 +1500,12 @@ describe("preview and active route policies", () => {
         createBinarySession: createSession,
       };
       const first = parseEvidence(
-        await runDirectAnalysis(dependencies, fixture.path, tool, arguments_, {
-          snapshotPath: fixture.snapshotPath,
-        }).then(projectCliAnalysisResult),
+        await fixture.analyze(dependencies, tool, arguments_),
       );
       const starts = fixture.starts.length;
       const queries = fixture.queries.length;
       const second = parseEvidence(
-        await runDirectAnalysis(dependencies, fixture.path, tool, arguments_, {
-          snapshotPath: fixture.snapshotPath,
-        }).then(projectCliAnalysisResult),
+        await fixture.analyze(dependencies, tool, arguments_),
       );
       if (replayed) expect(second).toEqual(first);
       expect(second).toMatchObject({
@@ -1347,28 +1533,21 @@ describe("snapshot replay provider identity", () => {
       supportedOperations: ["search_strings"],
     });
     const dependencies = fixture.dependencies(provider);
-    const first = await runDirectAnalysis(
-      dependencies,
-      fixture.path,
-      "search_strings",
-      { pattern: "fixture", document: "fixture" },
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    const first = await fixture.analyze(dependencies, "search_strings", {
+      pattern: "fixture",
+      document: "fixture",
+    });
     const callsAfterFirst = [...fixture.calls];
     const startsAfterFirst = [...fixture.starts];
-    const firstSnapshot = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!firstSnapshot.ok) throw firstSnapshot.error;
-    expect(firstSnapshot.value.entries[0]?.execution.provider.version).toBe(
+    const firstSnapshot = await fixture.saved();
+    expect(firstSnapshot.entries[0]?.execution.provider.version).toBe(
       "launcher-sha256:fixture",
     );
 
-    const second = await runDirectAnalysis(
-      dependencies,
-      fixture.path,
-      "search_strings",
-      { pattern: "fixture", document: "fixture" },
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    const second = await fixture.analyze(dependencies, "search_strings", {
+      pattern: "fixture",
+      document: "fixture",
+    });
     expect(fixture.calls).toEqual(callsAfterFirst);
     expect(fixture.starts).toEqual(startsAfterFirst);
     expect(second).toEqual(first);
@@ -1381,13 +1560,11 @@ describe("snapshot replay provider identity", () => {
       identity: unresolvedIdentity,
       supportedOperations: ["search_strings"],
     });
-    const changedProfileResult = await runDirectAnalysis(
+    const changedProfileResult = await fixture.analyze(
       fixture.dependencies(changedProfileProvider),
-      fixture.path,
       "search_strings",
       { pattern: "fixture", document: "fixture" },
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    );
     expect(changedProfileResult).not.toEqual(first);
     expect(changedProfileResult).toMatchObject({
       code: "evidence_integrity_mismatch",
@@ -1420,13 +1597,11 @@ describe("snapshot replay provider identity", () => {
       identity: changedProviderIdentity,
       supportedOperations: ["search_strings"],
     });
-    const changedProviderResult = await runDirectAnalysis(
+    const changedProviderResult = await fixture.analyze(
       fixture.dependencies(changedProvider),
-      fixture.path,
       "search_strings",
       { pattern: "fixture", document: "fixture" },
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    );
     expect(changedProviderResult).not.toEqual(first);
     expect(changedProviderResult).toMatchObject({
       code: "evidence_integrity_mismatch",
@@ -1444,20 +1619,21 @@ describe("snapshot replay provider identity", () => {
 
     const changedTarget = join(dirname(fixture.path), "changed.hop");
     await writeFile(changedTarget, "different target");
-    const changedTargetResult = await runDirectAnalysis(
+    const changedTargetResult = await fixture.analyze(
       dependencies,
-      changedTarget,
       "search_strings",
       { pattern: "fixture", document: "fixture" },
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+      changedTarget,
+    );
     expect(changedTargetResult).toMatchObject({
       code: "evidence_integrity_mismatch",
       details: {
         binding_mismatch: {
           target: {
-            snapshot: { sha256: firstSnapshot.value.target.sha256 },
-            selected: { sha256: expect.any(String) },
+            snapshot: {
+              identity: { sha256: firstSnapshot.target.identity.sha256 },
+            },
+            selected: { identity: { sha256: expect.any(String) } },
           },
           profile_comparison: "not_compared",
         },
@@ -1471,18 +1647,13 @@ describe("snapshot replay provider identity", () => {
 const assertEvidenceSurvivesSnapshotSaveFailure = async (): Promise<void> => {
   const fixture = await createSnapshotReplayFixture(
     "rea-workflow-save-error-",
+    onTestFinished,
     join("missing", "snapshot.json"),
   );
   const provider = fixture.createProvider();
   const dependencies = fixture.dependencies(provider);
 
-  const result = await runDirectAnalysis(
-    dependencies,
-    fixture.path,
-    "binary_overview",
-    {},
-    { snapshotPath: fixture.snapshotPath },
-  ).then(projectCliAnalysisResult);
+  const result = await fixture.analyze(dependencies, "binary_overview", {});
 
   expect(result).toMatchObject({
     code: "invalid_request",
@@ -1511,37 +1682,22 @@ describe("workflow snapshot profile and cancellation binding", () => {
     const fixture = await createSnapshotReplayFixture("rea-workflow-profile-");
     const provider = fixture.createProvider();
     const dependencies = fixture.dependencies(provider);
-    await runDirectAnalysis(
-      dependencies,
-      fixture.path,
-      "binary_overview",
-      {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
-    const loaded = await readAnalysisSnapshot(fixture.snapshotPath);
-    if (!loaded.ok) throw loaded.error;
-    const current = loaded.value.evidence_bundle.records.find(
+    await fixture.analyze(dependencies, "binary_overview", {});
+    const loaded = await fixture.saved();
+    const current = loaded.evidence_bundle.records.find(
       (record) => record.operation === "binary_overview",
     );
     if (current === undefined)
       throw new Error("composed Evidence was not saved");
-    const written = await withArtifactResourceScope((resources) =>
-      writeAnalysisSnapshot(
-        withAlternateWorkflowProfile(loaded.value, fixture.path, current),
-        fixture.snapshotPath,
-        true,
-        resources,
-      ),
+    await fixture.save(
+      withAlternateWorkflowProfile(loaded, fixture.path, current),
     );
-    if (!written.ok) throw written.error;
 
-    const refreshed = await runDirectAnalysis(
+    const refreshed = await fixture.analyze(
       dependencies,
-      fixture.path,
       "binary_overview",
       {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    );
     expect(refreshed).toMatchObject({
       normalized_result: { document: "fixture" },
     });
@@ -1555,13 +1711,7 @@ describe("workflow snapshot profile and cancellation binding", () => {
     const fixture = await createSnapshotReplayFixture("rea-workflow-cancel-");
     const provider = fixture.createProvider();
     const initialDependencies = fixture.dependencies(provider);
-    await runDirectAnalysis(
-      initialDependencies,
-      fixture.path,
-      "binary_overview",
-      {},
-      { snapshotPath: fixture.snapshotPath },
-    ).then(projectCliAnalysisResult);
+    await fixture.analyze(initialDependencies, "binary_overview", {});
 
     const controller = new AbortController();
     const router = createTestProviderRouter(provider);
@@ -1599,13 +1749,14 @@ describe("workflow snapshot profile and cancellation binding", () => {
 
 const expectReaderBindingMismatch = (
   error: AnalysisError,
+  snapshotVersion: string,
   selectedVersion: string,
   snapshotDigest: string,
 ): void => {
   expect(projectAnalysisError(error).details).toMatchObject({
     binding_mismatch: {
       provider: {
-        snapshot: { version: "apple-metadata-reader-2" },
+        snapshot: { version: snapshotVersion },
         selected: { version: selectedVersion },
       },
       profile_digest: { snapshot: snapshotDigest },
@@ -1639,132 +1790,133 @@ const expectProfilelessWorkflowSnapshotRejections = async (
   snapshot: AnalysisSnapshot,
 ): Promise<void> => {
   const session = createTestBinarySession(provider);
-  const opened = await session.open(path);
-  if (!opened.ok) throw opened.error;
-  const readerIdentity = APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE.provider;
-  const wrongReader = structuredClone(snapshot);
-  // Reader v2 could discard owners when their adopted-protocol list was unreadable.
-  const otherReaderProfile = createAnalysisProfile(
-    { ...readerIdentity, version: "apple-metadata-reader-2" },
-    {
-      operation: "inspect_native_dispatch_metadata",
-      reader: "apple-dispatch-metadata",
-      revision: 2,
-    },
-  );
-  wrongReader.binding = {
-    provider: otherReaderProfile.provider,
-    analysis_profile: otherReaderProfile,
-  };
-  const rejectedReader = session.importAnalysisSnapshot(wrongReader);
-  expect(rejectedReader.ok).toBe(false);
-  if (!rejectedReader.ok) {
-    expectReaderBindingMismatch(
-      rejectedReader.error,
-      readerIdentity.version,
-      otherReaderProfile.digest,
+  await withVerifierCleanup(async () => {
+    const opened = await session.open(path);
+    if (!opened.ok) throw opened.error;
+    const readerIdentity = APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE.provider;
+    for (const revision of [2, 6, 7, 8]) {
+      const wrongReader = structuredClone(snapshot);
+      const otherReaderProfile = createAnalysisProfile(
+        {
+          ...readerIdentity,
+          version: `apple-metadata-reader-${String(revision)}`,
+        },
+        {
+          operation: "inspect_native_dispatch_metadata",
+          reader: "apple-dispatch-metadata",
+          revision,
+        },
+      );
+      wrongReader.binding = {
+        provider: otherReaderProfile.provider,
+        analysis_profile: otherReaderProfile,
+      };
+      const rejectedReader = session.importAnalysisSnapshot(wrongReader);
+      expect(rejectedReader.ok).toBe(false);
+      if (!rejectedReader.ok) {
+        expectReaderBindingMismatch(
+          rejectedReader.error,
+          otherReaderProfile.provider.version,
+          readerIdentity.version,
+          otherReaderProfile.digest,
+        );
+      }
+    }
+
+    expectProfilelessOperationMismatch(session, snapshot);
+
+    const mixedOperation = "inspect_native_api";
+    const mixedProfile = workflowAnalysisProfile(
+      APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE,
+      mixedOperation,
     );
-  }
+    const mixedSnapshot = {
+      ...snapshot,
+      workflow_entries: [
+        ...snapshot.workflow_entries,
+        createAnalysisSnapshotWorkflowEntry({
+          target: snapshot.target,
+          binding: snapshot.binding,
+          operation: mixedOperation,
+          parameters: {},
+          execution: {
+            result: null,
+            rawResult: null,
+            provider: mixedProfile.provider,
+            analysisProfile: mixedProfile,
+            limitations: [],
+            locations: [],
+            subject: evidenceSubject(unknownTarget("not-observed")),
+          },
+        }),
+      ],
+    };
+    const rejectedMixed = session.importAnalysisSnapshot(mixedSnapshot);
+    expect(rejectedMixed.ok).toBe(false);
+    if (!rejectedMixed.ok)
+      expect(projectAnalysisError(rejectedMixed.error).details).toMatchObject({
+        binding_mismatch: { workflow_scope: "incompatible" },
+      });
 
-  expectProfilelessOperationMismatch(session, snapshot);
-
-  const mixedOperation = "inspect_native_api";
-  const mixedProfile = workflowAnalysisProfile(
-    APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE,
-    mixedOperation,
-  );
-  const mixedSnapshot = {
-    ...snapshot,
-    workflow_entries: [
-      ...snapshot.workflow_entries,
-      createAnalysisSnapshotWorkflowEntry({
-        target: snapshot.target,
-        binding: snapshot.binding,
-        operation: mixedOperation,
-        parameters: {},
-        execution: {
-          result: null,
-          rawResult: null,
-          provider: mixedProfile.provider,
-          analysisProfile: mixedProfile,
-          limitations: [],
-          locations: [],
-          subject: null,
-        },
-      }),
-    ],
-  };
-  const rejectedMixed = session.importAnalysisSnapshot(mixedSnapshot);
-  expect(rejectedMixed.ok).toBe(false);
-  if (!rejectedMixed.ok)
-    expect(projectAnalysisError(rejectedMixed.error).details).toMatchObject({
-      binding_mismatch: { workflow_scope: "incompatible" },
-    });
-
-  const deepProfile = createAnalysisProfile(
-    { id: "ghidra", name: "Ghidra", version: "fixture-version" },
-    { fixture: "deep-provider-only" },
-  );
-  const deepWorkflowProfile = workflowAnalysisProfile(
-    deepProfile,
-    "inspect_native_dispatch_metadata",
-  );
-  const originalWorkflow = snapshot.workflow_entries[0]!;
-  const deepSnapshot = {
-    ...snapshot,
-    binding: {
-      provider: deepProfile.provider,
-      analysis_profile: deepProfile,
-    },
-    workflow_entries: [
-      createAnalysisSnapshotWorkflowEntry({
-        target: snapshot.target,
-        binding: {
-          provider: deepProfile.provider,
-          analysis_profile: deepProfile,
-        },
-        operation: "inspect_native_dispatch_metadata",
-        parameters: originalWorkflow.parameters,
-        execution: {
-          result: originalWorkflow.execution.result,
-          rawResult: originalWorkflow.execution.raw_result,
-          provider: deepWorkflowProfile.provider,
-          analysisProfile: deepWorkflowProfile,
-          limitations: originalWorkflow.execution.limitations,
-          ...(originalWorkflow.execution.relationship_coverage === null
-            ? {}
-            : {
-                relationshipCoverage:
-                  originalWorkflow.execution.relationship_coverage,
-              }),
-          locations: originalWorkflow.execution.locations,
-          subject:
-            originalWorkflow.execution.subject === null
-              ? null
-              : {
-                  path: originalWorkflow.execution.subject.path,
-                  sha256: originalWorkflow.execution.subject.sha256,
-                  format: originalWorkflow.execution.subject.format,
-                  ...(originalWorkflow.execution.subject.architecture === null
-                    ? {}
-                    : {
-                        architecture:
-                          originalWorkflow.execution.subject.architecture,
-                      }),
-                },
-        },
-      }),
-    ],
-  } as AnalysisSnapshot;
-  const rejectedDeepOnly = session.importAnalysisSnapshot(deepSnapshot);
-  expect(rejectedDeepOnly.ok).toBe(false);
-  if (!rejectedDeepOnly.ok)
-    expect(projectAnalysisError(rejectedDeepOnly.error).details).toMatchObject({
-      binding_mismatch: {
-        provider: { snapshot: { id: "ghidra" } },
-        profile_digest: { snapshot: deepProfile.digest },
+    const deepProfile = createAnalysisProfile(
+      { id: "ghidra", name: "Ghidra", version: "fixture-version" },
+      { fixture: "deep-provider-only" },
+    );
+    const deepWorkflowProfile = workflowAnalysisProfile(
+      deepProfile,
+      "inspect_native_dispatch_metadata",
+    );
+    const originalWorkflow = snapshot.workflow_entries[0]!;
+    const deepSnapshot = {
+      ...snapshot,
+      binding: {
+        provider: deepProfile.provider,
+        analysis_profile: deepProfile,
       },
-    });
+      workflow_entries: [
+        createAnalysisSnapshotWorkflowEntry({
+          target: snapshot.target,
+          binding: {
+            provider: deepProfile.provider,
+            analysis_profile: deepProfile,
+          },
+          operation: "inspect_native_dispatch_metadata",
+          parameters: originalWorkflow.parameters,
+          execution: {
+            result: originalWorkflow.execution.result,
+            rawResult: originalWorkflow.execution.raw_result,
+            provider: deepWorkflowProfile.provider,
+            analysisProfile: deepWorkflowProfile,
+            limitations: originalWorkflow.execution.limitations,
+            ...(originalWorkflow.execution.relationship_coverage === null
+              ? {}
+              : {
+                  relationshipCoverage:
+                    originalWorkflow.execution.relationship_coverage,
+                }),
+            locations: originalWorkflow.execution.locations,
+            subject: originalWorkflow.execution.subject,
+          },
+        }),
+      ],
+    } as AnalysisSnapshot;
+    const rejectedDeepOnly = session.importAnalysisSnapshot(deepSnapshot);
+    expect(rejectedDeepOnly.ok).toBe(false);
+    if (!rejectedDeepOnly.ok)
+      expect(
+        projectAnalysisError(rejectedDeepOnly.error).details,
+      ).toMatchObject({
+        binding_mismatch: {
+          provider: { snapshot: { id: "ghidra" } },
+          profile_digest: { snapshot: deepProfile.digest },
+        },
+      });
+  }, [
+    async () => {
+      const closed = await session.close();
+      if (!closed.ok) throw closed.error;
+    },
+  ]);
 };
 
 it("retains a native dispatch workflow snapshot without a deep provider profile", async () => {
@@ -1784,15 +1936,7 @@ it("retains a native dispatch workflow snapshot without a deep provider profile"
       available: true,
       reason: null,
       cachePolicy: "snapshot",
-      effects: {
-        mutatesArtifact: false,
-        launchesProcess: false,
-        mayShowUi: false,
-        mayAccessNetwork: false,
-        mayWriteFilesystem: false,
-        changesPermissions: false,
-        requiresRoot: false,
-      },
+      effects: noProviderEffects(),
       limitations: [],
     },
   ];
@@ -1832,43 +1976,179 @@ it("retains a native dispatch workflow snapshot without a deep provider profile"
   };
   const dependencies = fixture.dependencies(provider);
 
-  const result = await runDirectAnalysis(
+  const result = await fixture.analyze(
     dependencies,
-    fixture.path,
     "inspect_native_dispatch_metadata",
     { max_records: 100 },
-    { snapshotPath: fixture.snapshotPath },
-  ).then(projectCliAnalysisResult);
+  );
 
   expect(result).toMatchObject({
     operation: "inspect_native_dispatch_metadata",
   });
-  const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-  if (!saved.ok) throw saved.error;
-  expect(saved.value.binding.analysis_profile).toEqual(
+  const saved = await fixture.saved();
+  expect(saved.binding.analysis_profile).toEqual(
     APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE,
   );
-  expect(saved.value.entries).toEqual([]);
-  expect(saved.value.workflow_entries).toEqual([
+  expect(saved.entries).toEqual([]);
+  expect(saved.workflow_entries).toEqual([
     expect.objectContaining({ operation: "inspect_native_dispatch_metadata" }),
   ]);
 
-  const replay = await runDirectAnalysis(
+  const replay = await fixture.analyze(
     dependencies,
-    fixture.path,
     "inspect_native_dispatch_metadata",
     { max_records: 100 },
-    { snapshotPath: fixture.snapshotPath },
-  ).then(projectCliAnalysisResult);
+  );
   expect(replay).toEqual(result);
   expect(dispatchCalls).toBe(1);
 
   await expectProfilelessWorkflowSnapshotRejections(
     fixture.path,
     provider,
-    saved.value,
+    saved,
   );
 });
+
+it.concurrent.for([false, true])(
+  "does not replay a fresh decompile from a selected snapshot (document supplied: %s)",
+  async (withDocument, { onTestFinished }) => {
+    const fixture = await createSnapshotReplayFixture(
+      "rea-fresh-decompile-snapshot-",
+      onTestFinished,
+    );
+    const original = fixture.createProvider({
+      supportedOperations: ["procedure_pseudo_code"],
+    });
+    const provider: AnalysisProvider = {
+      ...original,
+      capabilities: () =>
+        original.capabilities().map((descriptor) => ({
+          ...descriptor,
+          independentDecompile: true as const,
+        })),
+    };
+    const args = {
+      procedure: "fixture",
+      analysis: "independent_fresh",
+      ...(withDocument ? { document: fixture.path } : {}),
+    };
+    const first = await fixture.query(
+      fixture.dependencies(provider),
+      "procedure_pseudo_code",
+      args,
+    );
+    const second = await fixture.query(
+      fixture.dependencies(provider),
+      "procedure_pseudo_code",
+      args,
+    );
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(
+      fixture.calls.filter(
+        (operation) => operation === "procedure_pseudo_code",
+      ),
+    ).toHaveLength(2);
+    const saved = await fixture.saved();
+    expect(
+      saved.entries.some(
+        (entry) => entry.operation === "procedure_pseudo_code",
+      ),
+    ).toBe(false);
+  },
+);
+
+it.concurrent.for([true, false])(
+  "does not replay an imported fresh decompile (provider declares support: %s)",
+  async (declared, { onTestFinished }) => {
+    const fixture = await createSnapshotReplayFixture(
+      "rea-fresh-imported-snapshot-",
+      onTestFinished,
+    );
+    const original = fixture.createProvider({
+      supportedOperations: ["procedure_pseudo_code"],
+    });
+    const provider: AnalysisProvider = {
+      ...original,
+      capabilities: () =>
+        original.capabilities().map((descriptor) => ({
+          ...descriptor,
+          ...(declared ? { independentDecompile: true as const } : {}),
+        })),
+    };
+    const parameters = { procedure: "fixture", document: fixture.path };
+    const dependencies = fixture.dependencies(provider);
+    const first = await fixture.query(
+      dependencies,
+      "procedure_pseudo_code",
+      parameters,
+    );
+    if (!first.ok) throw first.error;
+    const saved = await fixture.saved();
+    const entry = saved.entries.find(
+      (item) => item.operation === "procedure_pseudo_code",
+    );
+    const evidence = saved.evidence_bundle.records.find(
+      (item) => item.operation === "procedure_pseudo_code",
+    );
+    if (
+      entry === undefined ||
+      evidence === undefined ||
+      evidence.analysis_profile === null
+    )
+      throw new Error("Missing saved decompile");
+    const freshParameters = { ...parameters, analysis: "independent_fresh" };
+    const historical = createEvidence(
+      {
+        path: fixture.path,
+        sha256: saved.target.identity.sha256,
+        format: saved.target.identity.format,
+      },
+      evidence.provider,
+      {
+        operation: evidence.operation,
+        parameters: freshParameters,
+        result: evidence.normalized_result,
+        rawResult: evidence.raw_result,
+        analysisProfile: evidence.analysis_profile,
+        confidence: evidence.confidence,
+        limitations: evidence.limitations,
+        locations: evidence.locations,
+      },
+    );
+    await fixture.save({
+      ...saved,
+      entries: [
+        {
+          ...entry,
+          parameters: freshParameters,
+          query_id: analysisQueryId(
+            saved.target,
+            saved.binding,
+            entry.operation,
+            freshParameters,
+          ),
+        },
+      ],
+      evidence_bundle: createEvidenceBundle([historical]),
+    });
+    const fresh = await fixture.query(
+      dependencies,
+      "procedure_pseudo_code",
+      freshParameters,
+    );
+    expect(fresh.ok).toBe(declared);
+    if (!fresh.ok)
+      expect(projectAnalysisError(fresh.error)).toMatchObject({
+        code: "capability_unavailable",
+      });
+    expect(
+      fixture.calls.filter(
+        (operation) => operation === "procedure_pseudo_code",
+      ),
+    ).toHaveLength(declared ? 2 : 1);
+  },
+);
 
 it("replays source-bearing direct analysis only while snapshot source Evidence is present", async () => {
   const fixture = await createSnapshotReplayFixture(
@@ -1880,7 +2160,10 @@ it("replays source-bearing direct analysis only while snapshot source Evidence i
   });
   const dependencies = fixture.dependencies(provider);
   const parameters = { procedure: "0x1000", document: "fixture" };
-  const options = { snapshotPath: fixture.snapshotPath };
+  const options = {
+    snapshotPath: fixture.snapshotPath,
+    includeEvidenceSources: true,
+  };
   const run = () =>
     runDirectAnalysis(
       dependencies,
@@ -1888,46 +2171,213 @@ it("replays source-bearing direct analysis only while snapshot source Evidence i
       "procedure_pseudo_code",
       parameters,
       options,
-    ).then(projectCliAnalysisResult);
-  const first = parseEvidence(await run());
+    );
+  const firstResult = await run();
+  const first = parseEvidence(projectCliAnalysisResult(firstResult));
+  expect(
+    firstResult.sourceEvidence?.map((record) => record.evidence_id),
+  ).toEqual(first.evidence_links);
   expect(first.evidence_links).toHaveLength(1);
-  const saved = await readAnalysisSnapshot(fixture.snapshotPath);
-  if (!saved.ok) throw saved.error;
-  expect(saved.value.entries).toHaveLength(1);
+  const saved = await fixture.saved();
+  expect(saved.entries).toHaveLength(1);
   const sourceId = first.evidence_links[0];
   expect(
-    saved.value.evidence_bundle.records.some(
+    saved.evidence_bundle.records.some(
       (record) => record.evidence_id === sourceId,
     ),
   ).toBe(true);
   const initialStarts = fixture.starts.length;
-  expect(parseEvidence(await run()).evidence_links).toEqual(
+  const replayed = await run();
+  expect(
+    parseEvidence(projectCliAnalysisResult(replayed)).evidence_links,
+  ).toEqual(first.evidence_links);
+  expect(replayed.sourceEvidence?.map((record) => record.evidence_id)).toEqual(
     first.evidence_links,
+  );
+  const outputPath = join(
+    dirname(fixture.snapshotPath),
+    "replayed-evidence.json",
+  );
+  await publishCliAnalysisEvidence(replayed, {
+    operation: "procedure_pseudo_code",
+    signal: new AbortController().signal,
+    detail: "complete",
+    evidenceOutput: outputPath,
+  });
+  const published = JSON.parse(await readFile(outputPath, "utf8")) as {
+    records: Evidence[];
+  };
+  expect(published.records.map((record) => record.evidence_id).sort()).toEqual(
+    [first.evidence_id, ...first.evidence_links].sort(),
   );
   expect(fixture.starts).toHaveLength(initialStarts);
 
   const withoutSource = {
-    ...saved.value,
+    ...saved,
     evidence_bundle: createEvidenceBundle(
-      saved.value.evidence_bundle.records.filter(
+      saved.evidence_bundle.records.filter(
         (record) => record.evidence_id !== sourceId,
       ),
     ),
   };
-  const written = await withArtifactResourceScope((resources) =>
-    writeAnalysisSnapshot(withoutSource, fixture.snapshotPath, true, resources),
-  );
-  if (!written.ok) throw written.error;
-  const refreshed = parseEvidence(await run());
+  await fixture.save(withoutSource);
+  const refreshedResult = await run();
+  const refreshed = parseEvidence(projectCliAnalysisResult(refreshedResult));
+  expect(
+    refreshedResult.sourceEvidence?.map((record) => record.evidence_id),
+  ).toEqual(first.evidence_links);
   expect(fixture.starts).toHaveLength(initialStarts + 1);
   expect(refreshed.evidence_links).toEqual(first.evidence_links);
-  const repaired = await readAnalysisSnapshot(fixture.snapshotPath);
-  if (!repaired.ok) throw repaired.error;
+  const repaired = await fixture.saved();
   expect(
-    repaired.value.evidence_bundle.records.some(
+    repaired.evidence_bundle.records.some(
       (record) => record.evidence_id === sourceId,
     ),
   ).toBe(true);
+});
+
+it("preserves captured sources when a transitive source is missing", async () => {
+  const fixture = await createSnapshotReplayFixture(
+    "rea-direct-partial-source-",
+  );
+  const provider = fixture.createProvider({
+    supportedOperations: ["procedure_pseudo_code"],
+    sourceEvidence: true,
+    sourceMissingLink: true,
+  });
+  const result = await runDirectAnalysis(
+    fixture.dependencies(provider),
+    fixture.path,
+    "procedure_pseudo_code",
+    { procedure: "0x1000", document: "fixture" },
+    { includeEvidenceSources: true },
+  );
+  expect(result.ok).toBe(false);
+  expect(result.sourceEvidence).toHaveLength(1);
+  const outputPath = join(dirname(fixture.snapshotPath), "missing-source.json");
+  const { value: output } = await publishCliAnalysisEvidence(result, {
+    operation: "procedure_pseudo_code",
+    signal: new AbortController().signal,
+    detail: "complete",
+    evidenceOutput: outputPath,
+  });
+  const failure = output as {
+    details: {
+      source_closure: {
+        records: Evidence[];
+        omitted: { evidence_id: string }[];
+        complete: boolean;
+      };
+    };
+  };
+  expect(failure.details.source_closure.complete).toBe(false);
+  expect(
+    failure.details.source_closure.records.map((record) => record.evidence_id),
+  ).toEqual(result.sourceEvidence?.map((record) => record.evidence_id));
+  expect(failure.details.source_closure.omitted).toEqual([
+    { evidence_id: `ev_${"0".repeat(64)}`, reason: "not_captured" },
+  ]);
+  await expect(readFile(outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("retains completed function sources when cancellation arrives as execution returns", async () => {
+  const fixture = await createSnapshotReplayFixture(
+    "rea-direct-cancel-source-",
+  );
+  const provider = fixture.createProvider({
+    supportedOperations: ["analyze_function"],
+    sourceEvidence: true,
+  });
+  const session = createTestBinarySession(provider);
+  const execute = session.execute.bind(session);
+  const controller = new AbortController();
+  session.execute = async (...args) => {
+    const result = await execute(...args);
+    if (args[0] === "analyze_function") controller.abort();
+    return result;
+  };
+  const dependencies = {
+    ...fixture.dependencies(provider),
+    createBinarySession: () => session,
+  };
+  const result = await runDirectAnalysis(
+    dependencies,
+    fixture.path,
+    "analyze_function",
+    { procedure: "0x1000" },
+    { signal: controller.signal, includeEvidenceSources: true },
+  );
+  expect(result.ok).toBe(false);
+  const outputPath = join(dirname(fixture.snapshotPath), "cancelled.json");
+  const { value: output } = await publishCliAnalysisEvidence(result, {
+    operation: "analyze_function",
+    signal: controller.signal,
+    detail: "complete",
+    evidenceOutput: outputPath,
+  });
+  const failure = output as {
+    code: string;
+    details: {
+      partial_observation: Evidence;
+      source_closure: { records: Evidence[]; complete: boolean };
+    };
+  };
+  expect(failure.code).toBe("cancelled");
+  expect(failure.details.source_closure.complete).toBe(true);
+  expect(
+    failure.details.source_closure.records.map((record) => record.evidence_id),
+  ).toEqual(failure.details.partial_observation.evidence_links);
+  await expect(readFile(outputPath)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("publishes captured function sources when completed parent admission fails", async () => {
+  const fixture = await createSnapshotReplayFixture(
+    "rea-direct-parent-admission-",
+  );
+  const provider = fixture.createProvider({
+    supportedOperations: ["analyze_function"],
+    sourceEvidence: true,
+  });
+  const session = createTestBinarySession(provider);
+  session.importEvidenceBundle = () =>
+    err(new EvidenceIntegrityError("controlled parent admission failure"));
+  const dependencies = {
+    ...fixture.dependencies(provider),
+    createBinarySession: () => session,
+  };
+  const result = await runDirectAnalysis(
+    dependencies,
+    fixture.path,
+    "analyze_function",
+    { procedure: "0x1000" },
+    { includeEvidenceSources: true },
+  );
+  expect(result.ok).toBe(false);
+  const sourceIds = [...fixture.sources.keys()];
+  expect(sourceIds).toHaveLength(1);
+  const outputPath = join(dirname(fixture.snapshotPath), "refused.json");
+  const { value: output } = await publishCliAnalysisEvidence(result, {
+    operation: "analyze_function",
+    signal: new AbortController().signal,
+    detail: "complete",
+    evidenceOutput: outputPath,
+  });
+  expect(output).toMatchObject({
+    code: "evidence_integrity_mismatch",
+    details: { diagnostics: { evidence_bundle: { path: outputPath } } },
+  });
+  expect(output).not.toHaveProperty("details.source_closure");
+  const bundle = parseEvidenceBundle(
+    JSON.parse(await readFile(outputPath, "utf8")),
+  );
+  const parent = bundle.records.find(
+    (record) => record.operation === "analyze_function",
+  );
+  expect(parent).toBeDefined();
+  expect(parent?.evidence_links).toEqual(sourceIds);
+  expect(bundle.records.map((record) => record.evidence_id).sort()).toEqual(
+    [parent!.evidence_id, ...sourceIds].sort(),
+  );
 });
 
 it("runs decompile export against the provider after loading a pseudocode snapshot", async () => {
@@ -1956,29 +2406,23 @@ it("runs decompile export against the provider after loading a pseudocode snapsh
     },
   };
   const dependencies = fixture.dependencies(provider);
-  const first = await runDirectAnalysis(
-    dependencies,
-    fixture.path,
-    "procedure_pseudo_code",
-    { procedure: "0x1000", document: fixture.path },
-    { snapshotPath: fixture.snapshotPath },
-  );
+  const first = await fixture.query(dependencies, "procedure_pseudo_code", {
+    procedure: "0x1000",
+    document: fixture.path,
+  });
   expect(first.ok).toBe(true);
-  const snapshot = await readAnalysisSnapshot(fixture.snapshotPath);
-  if (!snapshot.ok) throw snapshot.error;
+  const snapshot = await fixture.saved();
   expect(
-    snapshot.value.entries.some(
+    snapshot.entries.some(
       (entry) => entry.operation === "procedure_pseudo_code",
     ),
   ).toBe(true);
   const directory = join(dirname(fixture.snapshotPath), "export");
-  const exported = await runDirectAnalysis(
-    dependencies,
-    fixture.path,
-    "decompile_all",
-    { output_directory: directory, layout: "address", resume: false },
-    { snapshotPath: fixture.snapshotPath },
-  );
+  const exported = await fixture.query(dependencies, "decompile_all", {
+    output_directory: directory,
+    layout: "address",
+    resume: false,
+  });
   expect(exported.ok, JSON.stringify(exported)).toBe(true);
   expect(
     fixture.calls.filter((name) => name === "procedure_pseudo_code"),

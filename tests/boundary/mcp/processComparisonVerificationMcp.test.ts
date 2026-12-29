@@ -1,3 +1,4 @@
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -19,7 +20,7 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 it("rejects an inconsistent imported process comparison while retaining its Evidence", async () => {
   const dimension = "terminal" as const;
   const source = (side: string) =>
-    createEvidence(undefined, PROCESS_PROVIDER, {
+    createEvidence(unknownTarget("not-observed"), PROCESS_PROVIDER, {
       predicateType: "rea.process-capture",
       operation: "capture_process_scenario",
       parameters: { side },
@@ -40,33 +41,69 @@ it("rejects an inconsistent imported process comparison while retaining its Evid
     parseProcessCapture(right.normalized_result),
   );
   expect(nativeResult.status).toBe("unchanged");
-  const comparison = (status: "unchanged" | "contradiction") =>
-    createEvidence(undefined, PROCESS_PROVIDER, {
-      predicateType: "rea.process-comparison",
-      operation: "compare_process_captures",
-      parameters: {
-        left_evidence_id: left.evidence_id,
-        right_evidence_id: right.evidence_id,
+  const comparison = (result: typeof nativeResult) =>
+    createEvidence(
+      unknownTarget("derived-from-linked-evidence"),
+      PROCESS_PROVIDER,
+      {
+        predicateType: "rea.process-comparison",
+        operation: "compare_process_captures",
+        parameters: {
+          left_evidence_id: left.evidence_id,
+          right_evidence_id: right.evidence_id,
+        },
+        result,
+        confidence: "derived",
+        authority: "analyst-inference",
+        evidenceLinks: [left.evidence_id, right.evidence_id],
       },
-      result: {
-        ...nativeResult,
-        [dimension]: "contradiction",
-        status,
+    );
+  const terminalContradiction = {
+    ...nativeResult,
+    [dimension]: "contradiction" as const,
+  };
+  const inconsistent = comparison(terminalContradiction);
+  const consistent = comparison({
+    ...terminalContradiction,
+    status: "contradiction",
+  });
+  const unsupportedEventDivergence = {
+    ...nativeResult,
+    first_divergence: {
+      status: "found",
+      dimension: "process_events",
+      index: 0,
+      left_at_ms: null,
+      right_at_ms: 10,
+      left: null,
+      right: {
+        kind: "spawn",
+        sequence: 0,
+        at_ms: 10,
+        process: 2,
+        creator: 1,
+        basis: "reported",
       },
-      confidence: "derived",
-      authority: "analyst-inference",
-      evidenceLinks: [left.evidence_id, right.evidence_id],
-    });
-  const inconsistent = comparison("unchanged");
-  const consistent = comparison("contradiction");
+    },
+  } satisfies typeof nativeResult;
+  const unsupportedComparisons = [
+    comparison(unsupportedEventDivergence),
+    comparison({
+      ...unsupportedEventDivergence,
+      status: "unknown",
+      process_events: "unknown",
+    }),
+  ];
+  const records = [
+    left,
+    right,
+    inconsistent,
+    consistent,
+    ...unsupportedComparisons,
+  ];
   const root = await createTestTempDirectory("rea-process-verification-");
   const path = join(root, "bundle.json");
-  await writeFile(
-    path,
-    JSON.stringify(
-      createEvidenceBundle([left, right, inconsistent, consistent]),
-    ),
-  );
+  await writeFile(path, JSON.stringify(createEvidenceBundle(records)));
   let providerLaunches = 0;
   const session = createTestBinarySession(() => {
     providerLaunches += 1;
@@ -101,11 +138,7 @@ it("rejects an inconsistent imported process comparison while retaining its Evid
     const rejected = await verify(inconsistent.evidence_id, selected);
     expect(parseMcpToolError(rejected).error).toMatchObject({
       code: "evidence_integrity_mismatch",
-      details: {
-        reason: expect.stringContaining(
-          "Process comparison status contradicts its dimensions",
-        ),
-      },
+      details: { constraint: "status-matches-dimensions" },
     });
     const failed = await verify(consistent.evidence_id, selected);
     expect(failed.isError).not.toBe(true);
@@ -118,7 +151,21 @@ it("rejects an inconsistent imported process comparison while retaining its Evid
       claims: { items: [{ observed_status: "contradiction" }] },
     });
   }
-  for (const record of [left, right, inconsistent, consistent])
+  const refused = await Promise.all(
+    unsupportedComparisons.map(({ evidence_id }) =>
+      verify(evidence_id, "overall"),
+    ),
+  );
+  expect(refused.map((result) => result.isError)).toEqual([true, true]);
+  for (const result of refused)
+    expect(parseMcpToolError(result).error).toMatchObject({
+      code: "evidence_integrity_mismatch",
+      details: {
+        constraint: "process-event-divergence-requires-coverage",
+        issue_path: ["normalized_result", "first_divergence", "dimension"],
+      },
+    });
+  for (const record of records)
     expect(session.evidenceById(record.evidence_id)).toEqual(record);
   const recomputed = await harness.client.callTool({
     name: "compare_process_captures",
@@ -170,7 +217,7 @@ it("keeps omitted rendered observations unknown through trace comparison and imp
     ],
   });
   const source = (side: string) =>
-    createEvidence(undefined, PROCESS_PROVIDER, {
+    createEvidence(unknownTarget("not-observed"), PROCESS_PROVIDER, {
       predicateType: "rea.process-capture",
       operation: "capture_process_scenario",
       parameters: { side },

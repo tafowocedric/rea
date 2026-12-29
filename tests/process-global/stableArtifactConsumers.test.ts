@@ -1,11 +1,24 @@
+import { SolidityMetadataBindingProvider } from "../../src/evm/SolidityMetadataBindingProvider.js";
+import { verifySolidityMetadataInputSchema } from "../../src/domain/evm/solidityMetadataBinding.js";
+import { MavenGradleMetadataProvider } from "../../src/java/MavenGradleMetadataProvider.js";
+import { MavenGradleMetadataService } from "../../src/application/java/MavenGradleMetadataService.js";
+import { inspectMavenGradleMetadataInputSchema } from "../../src/domain/java/mavenGradleMetadata.js";
+import { mavenPomFixture } from "../../src/java/MavenGradleMetadata.fixture.js";
+import { unknownTarget } from "../../src/domain/targetIdentity.js";
 import { PeLoadConfigProvider } from "../../src/native/pe/PeLoadConfigProvider.js";
+import { PeOverlayProvider } from "../../src/native/pe/PeOverlayProvider.js";
+import { createArtifactAnalysisResources } from "../../src/providers/artifactResourceFailure.js";
+import { ReleaseExposureReader } from "../../src/artifacts/ReleaseExposureReader.js";
 import { BinaryHardeningProvider } from "../../src/native/hardening/BinaryHardeningProvider.js";
 import { inspectPeLoadConfigInputSchema } from "../../src/domain/native/peLoadConfig.js";
+import { inspectPeOverlayInputSchema } from "../../src/domain/native/peOverlay.js";
 import { inspectBinaryHardeningInputSchema } from "../../src/domain/native/binaryHardening.js";
-import { open, writeFile, type FileHandle } from "node:fs/promises";
+import { open, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ZipReader } from "@zip.js/zip.js";
+import { z } from "zod";
 
 const fault = vi.hoisted(() => ({
   path: "",
@@ -71,7 +84,9 @@ import {
   resolvedAnalysisError,
 } from "../../src/domain/analysisErrorBase.js";
 import { createEvidence, parseEvidence } from "../../src/domain/evidence.js";
+import { retainedEvidenceReferenceSchema } from "../../src/domain/evidenceReference.js";
 import { projectAnalysisError } from "../../src/domain/analysisErrorProjection.js";
+import { ParseFailureError } from "../../src/domain/parseFailure.js";
 import {
   AnalysisCancelledError,
   AnalysisInputError,
@@ -84,9 +99,9 @@ import {
   mapArtifactFileFailure,
   artifactFilePrimaryFacts,
   withArtifactRegularFile,
-} from "../../src/artifacts/ArtifactFileOperation.js";
-import { AnalysisCleanupLease } from "../../src/artifacts/AnalysisCleanupLease.js";
-import { translateArtifactFailure } from "../../src/artifacts/ArtifactOperationFailure.js";
+} from "../../src/resources/ArtifactFileOperation.js";
+import { AnalysisCleanupLease } from "../../src/resources/AnalysisCleanupLease.js";
+import { translateArtifactFailure } from "../../src/resources/index.js";
 import { OwnedFileHandle } from "../../src/filesystem/OwnedFileHandle.js";
 import {
   OwnedRegularFileOperationFailure,
@@ -94,47 +109,80 @@ import {
   regularFileCancellation,
 } from "../../src/filesystem/OwnedRegularFile.js";
 import { RegularFileOperationCancelled } from "../../src/filesystem/RegularFile.js";
-import { ArtifactResourceScope } from "../../src/artifacts/ArtifactResourceScope.js";
-import { readStableArtifact } from "../../src/artifacts/readStableArtifact.js";
-import { ArtifactAnalysisResources } from "../../src/process/ArtifactAnalysisResources.js";
+import { ArtifactResourceScope } from "../../src/resources/ArtifactResourceScope.js";
+import { readStableArtifact } from "../../src/resources/readStableArtifact.js";
 import { readLinuxResourceLimits } from "../../src/process/LinuxResourceLimits.js";
 import { LocalWebSourceLocationArtifacts } from "../../src/browser/assets/WebSourceLocationArtifacts.js";
-import { ok } from "../../src/domain/result.js";
+import { ok, type Result } from "../../src/domain/result.js";
+import type { ExecutionOptions } from "../../src/ports/AnalysisProvider.js";
 import {
   webSourceLocationArgs,
   webSourceLocationFixture,
 } from "../fixtures/webSourceLocation.js";
-import { ArtifactReaderFailure } from "../../src/artifacts/ArtifactReader.js";
+import { ArtifactReaderFailure } from "../../src/resources/ArtifactReader.js";
 import { GoBinaryProvider } from "../../src/go/GoBinaryProvider.js";
 import { PythonPycProvider } from "../../src/python/PythonPycProvider.js";
 import { inspectPythonPycInputSchema } from "../../src/domain/python/pythonPyc.js";
+import { NugetNupkgProvider } from "../../src/nuget/NugetNupkgProvider.js";
+import { NugetNupkgService } from "../../src/application/nuget/NugetNupkgService.js";
+import { nugetNupkgFixture } from "../../src/nuget/NugetNupkg.fixture.js";
+import { inspectNugetNupkgInputSchema } from "../../src/domain/nuget/nupkg.js";
+import { PythonWheelProvider } from "../../src/python/PythonWheelProvider.js";
+import { inspectPythonWheelInputSchema } from "../../src/domain/python/wheel.js";
+import { VsixPackageProvider } from "../../src/vsix/VsixPackageProvider.js";
+import { VsixPackageService } from "../../src/application/vsix/VsixPackageService.js";
+import { vsixPackageFixture } from "../../src/vsix/VsixPackage.fixture.js";
+import { inspectVsixPackageInputSchema } from "../../src/domain/vsix/vsixPackage.js";
 import { PeResourcesProvider } from "../../src/native/pe/PeResourcesProvider.js";
 import { Il2cppMetadataProvider } from "../../src/il2cpp/Il2cppMetadataProvider.js";
 import { ElfNotesProvider } from "../../src/native/elf/ElfNotesProvider.js";
+import { DwarfUnitsProvider } from "../../src/native/dwarf/DwarfUnitsProvider.js";
+import { NativeToolchainProvider } from "../../src/native/toolchain/NativeToolchainProvider.js";
+import { NativeInitializersProvider } from "../../src/native/initializers/NativeInitializersProvider.js";
+import { ElfUnwindRangesProvider } from "../../src/native/elf/ElfUnwindRangesProvider.js";
 import { AppleIpsProvider } from "../../src/native/apple/AppleIpsProvider.js";
 import { KernelModuleProvider } from "../../src/native/elf/KernelModuleProvider.js";
+import { ElfDebugLinkProvider } from "../../src/native/elf/ElfDebugLinkProvider.js";
+import { ElfDependenciesProvider } from "../../src/native/elf/ElfDependenciesProvider.js";
+import { KernelBuildConfigProvider } from "../../src/native/elf/KernelBuildConfigProvider.js";
 import { PeCertificatesProvider } from "../../src/native/pe/PeCertificatesProvider.js";
 import { PeImportsProvider } from "../../src/native/pe/PeImportsProvider.js";
+import { WindowsShortcutProvider } from "../../src/native/windows/WindowsShortcutProvider.js";
 import { NativeExportsProvider } from "../../src/native/exports/NativeExportsProvider.js";
 import { BeamProvider } from "../../src/erlang/BeamProvider.js";
 import { inspectElfNotesInputSchema } from "../../src/domain/native/elfNotes.js";
+import { inspectDwarfUnitsInputSchema } from "../../src/domain/native/dwarfUnits.js";
+import { identifyNativeToolchainInputSchema } from "../../src/domain/native/nativeToolchain.js";
+import { inspectNativeInitializersInputSchema } from "../../src/domain/native/nativeInitializers.js";
+import { inspectElfUnwindRangesInputSchema } from "../../src/domain/native/elfUnwindRanges.js";
+import { inspectProvisioningProfileInputSchema } from "../../src/domain/apple/provisioningProfile.js";
+import { ProvisioningProfileProvider } from "../../src/native/apple/ProvisioningProfileProvider.js";
 import { inspectAppleIpsInputSchema } from "../../src/domain/native/appleIps.js";
 import { inspectKernelModuleInputSchema } from "../../src/domain/native/kernelModule.js";
+import { inspectElfDebugLinkInputSchema } from "../../src/domain/native/elfDebugLink.js";
+import { inspectElfDependenciesInputSchema } from "../../src/domain/native/elfDependencies.js";
+import { inspectKernelBuildConfigInputSchema } from "../../src/domain/native/kernelBuildConfig.js";
 import { inspectPeCertificatesInputSchema } from "../../src/domain/native/peCertificates.js";
 import { inspectPeImportsInputSchema } from "../../src/domain/native/peImports.js";
+import { inspectWindowsShortcutInputSchema } from "../../src/domain/native/windowsShortcut.js";
 import { inspectNativeExportsInputSchema } from "../../src/domain/native/nativeExports.js";
 import { inspectErlangBeamInputSchema } from "../../src/domain/erlang/beam.js";
 import { ModelArtifactProvider } from "../../src/model/ModelArtifactProvider.js";
-import { ggufFixture } from "../fixtures/model/model.js";
+import { ggufFixture, safetensorsFixture } from "../fixtures/model/model.js";
 import { inspectPeResourcesInputSchema } from "../../src/domain/native/peResources.js";
-import { peResourceFixture } from "../../src/native/pe/PeResources.fixture.js";
+import { peResourceFixture } from "../../src/domain/pe/peResources.fixture.js";
 import { createServer } from "../../src/server/createServer.js";
 import { createTestBinarySession } from "../fixtures/binarySession.js";
-import { createRustImage } from "../fixtures/rust/image.js";
+import {
+  createRustImage,
+  RUSTC_HASH,
+  rustDependencyPayload,
+} from "../fixtures/rust/image.js";
 import { createIl2cppMetadataFixture } from "../fixtures/il2cpp/metadata.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { parseMcpToolError } from "../fixtures/mcpToolError.js";
 import { mcpTest } from "../support/mcp/mcpFixture.js";
+import { producerLimitControl } from "../../src/domain/producerResourceLimits.js";
 
 beforeEach(() => {
   fault.path = "";
@@ -146,6 +194,55 @@ beforeEach(() => {
   fault.laterReadFailure = undefined;
 });
 
+it("retains both file identities when metadata descriptor cleanup fails", async () => {
+  const root = await createTestTempDirectory("rea-metadata-close-");
+  const path = join(root, "runtime.bin");
+  const metadataPath = join(root, "metadata.json");
+  const carrier = Buffer.from([0]);
+  const metadata = "{}";
+  await writeFile(path, carrier);
+  await writeFile(metadataPath, metadata);
+  fault.path = metadataPath;
+  const provider = new SolidityMetadataBindingProvider();
+  try {
+    const result = await provider.inspect(
+      verifySolidityMetadataInputSchema.parse({
+        path,
+        encoding: "raw",
+        metadata_path: metadataPath,
+      }),
+    );
+    if (result.ok) throw new Error("Expected metadata cleanup failure");
+    expect(result.error.cleanupIncomplete).toBe(true);
+    expect(projectAnalysisError(result.error).details).toMatchObject({
+      partial_observation: {
+        kind: "file-snapshot-hash",
+        path: metadataPath,
+        sha256: createHash("sha256").update(metadata).digest("hex"),
+      },
+      argument_observations: [
+        {
+          argument: "path",
+          observation: {
+            kind: "file-snapshot-hash",
+            path,
+            sha256: createHash("sha256").update(carrier).digest("hex"),
+          },
+        },
+      ],
+    });
+    await expect(provider.close()).rejects.toBeDefined();
+    fault.blocked.clear();
+    await provider.close();
+    expect(result.error.cleanupIncomplete).toBe(false);
+    expect(fault.handles).toHaveLength(1);
+    expect(fault.handles[0]?.fd).toBe(-1);
+  } finally {
+    fault.blocked.clear();
+    await provider.close();
+  }
+});
+
 const staticProviders = [
   ["Rust", () => new RustBinaryProvider()],
   ["Go", () => new GoBinaryProvider()],
@@ -153,12 +250,166 @@ const staticProviders = [
   ["IL2CPP metadata", () => new Il2cppMetadataProvider()],
 ] as const;
 
+it.each([
+  {
+    format: "VS Code vsix",
+    fixture: vsixPackageFixture,
+    inspect: (path: string) => {
+      const provider = new VsixPackageProvider();
+      return {
+        provider,
+        result: provider.inspect(inspectVsixPackageInputSchema.parse({ path })),
+      };
+    },
+  },
+  {
+    format: "NuGet",
+    fixture: nugetNupkgFixture,
+    inspect: (path: string) => {
+      const provider = new NugetNupkgProvider();
+      return {
+        provider,
+        result: provider.inspect(inspectNugetNupkgInputSchema.parse({ path })),
+      };
+    },
+  },
+])(
+  "preserves opaque $format decoder failures and the completed file identity",
+  async ({ fixture, inspect }) => {
+    const path = await selectedImage();
+    const bytes = await fixture();
+    await writeFile(path, bytes);
+    fault.blockNew = false;
+    const cause = new Error("controlled decoder runtime failure");
+    const enumeration = vi
+      .spyOn(ZipReader.prototype, "getEntriesGenerator")
+      .mockImplementation(async function* () {
+        throw cause;
+      });
+    const { provider, result: inspected } = inspect(path);
+    try {
+      const result = await inspected;
+      if (result.ok) throw new Error("Expected opaque decoder failure");
+      expect(result.error._tag).toBe("ArtifactOperationError");
+      expect(result.error.cause).toBe(cause);
+      expect(result.error.cleanupIncomplete).toBe(false);
+      expect(result.error.partialObservation).toEqual({
+        kind: "file-snapshot-hash",
+        path,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        bytes: bytes.length,
+      });
+      expect(fault.handles).toHaveLength(1);
+      expect(fault.handles[0]?.fd).toBe(-1);
+    } finally {
+      enumeration.mockRestore();
+      await provider.close();
+    }
+  },
+);
+
+it("reports a NuGet package changed after hashing when its ZIP decode fails", async () => {
+  const path = await selectedImage();
+  const bytes = await nugetNupkgFixture();
+  await writeFile(path, bytes);
+  const beforeRewrite = new Date("2000-01-01T00:00:00Z");
+  await utimes(path, beforeRewrite, beforeRewrite);
+  fault.blockNew = false;
+  const enumerate = ZipReader.prototype.getEntriesGenerator;
+  const enumeration = vi
+    .spyOn(ZipReader.prototype, "getEntriesGenerator")
+    .mockImplementation(async function* (this: ZipReader<unknown>, options) {
+      await writeFile(path, Buffer.alloc(bytes.length));
+      return yield* enumerate.call(this, options);
+    });
+  const provider = new NugetNupkgProvider();
+  try {
+    const result = await provider.inspect(
+      inspectNugetNupkgInputSchema.parse({ path }),
+    );
+    if (result.ok) throw new Error("Expected source change");
+    expect(result.error).toBeInstanceOf(AnalysisArtifactChangedError);
+    expect(result.error).toMatchObject({
+      integrityCheck: "container-identity",
+    });
+    expect(fault.handles).toHaveLength(1);
+    expect(fault.handles[0]?.fd).toBe(-1);
+  } finally {
+    enumeration.mockRestore();
+    await provider.close();
+  }
+});
+
 it.each(
-  ["Rust service", "selected producer input", "source map"].flatMap(
-    (consumer) =>
-      ["close failure", "close cancellation", "physical failure"].map(
-        (outcome) => ({ consumer, outcome }),
-      ),
+  ["close failure", "close cancellation"].flatMap((outcome) =>
+    ["NuGet", "Maven/Gradle", "VS Code vsix"].map((kind) => ({
+      outcome,
+      kind,
+    })),
+  ),
+)(
+  "retains only the completed $kind file snapshot through $outcome and cleanup retry",
+  async ({ outcome, kind }) => {
+    const path = await selectedImage();
+    const bytes =
+      kind === "NuGet"
+        ? await nugetNupkgFixture()
+        : kind === "VS Code vsix"
+          ? await vsixPackageFixture()
+          : Buffer.from(mavenPomFixture);
+    await writeFile(path, bytes);
+    const controller = new AbortController();
+    const reason = { source: `${kind} file finalization` };
+    if (outcome === "close cancellation")
+      fault.onClose = () => controller.abort(reason);
+    const service =
+      kind === "NuGet"
+        ? new NugetNupkgService(new NugetNupkgProvider())
+        : kind === "VS Code vsix"
+          ? new VsixPackageService(new VsixPackageProvider())
+          : new MavenGradleMetadataService(new MavenGradleMetadataProvider());
+    try {
+      const result = await service.inspect(
+        { path },
+        { signal: controller.signal },
+      );
+      if (result.ok)
+        throw new Error("Expected descriptor finalization failure");
+      expect(result.error.cleanupIncomplete).toBe(true);
+      expect(result.error.partialObservation).toEqual({
+        kind: "file-snapshot-hash",
+        path,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        bytes: bytes.length,
+      });
+      const beforeCleanup = projectAnalysisError(result.error).details
+        ?.partial_observation;
+      if (outcome === "close cancellation")
+        expect(result.error.cleanupPrimary?.cause).toBe(reason);
+      await expect(service.close()).rejects.toBeDefined();
+      expect(result.error.cleanupIncomplete).toBe(true);
+      fault.blocked.clear();
+      await service.close();
+      expect(result.error.cleanupIncomplete).toBe(false);
+      expect(
+        projectAnalysisError(resolvedAnalysisError(result.error)).details
+          ?.partial_observation,
+      ).toEqual(beforeCleanup);
+      expect(fault.handles).toHaveLength(1);
+      expect(fault.handles[0]?.fd).toBe(-1);
+    } finally {
+      fault.onClose = undefined;
+      fault.blocked.clear();
+      await service.close();
+    }
+  },
+);
+
+it.each(
+  ["selected producer input", "source map"].flatMap((consumer) =>
+    ["close failure", "close cancellation", "physical failure"].map(
+      (outcome) => ({ consumer, outcome }),
+    ),
   ),
 )(
   "retains completed caller input for $consumer through $outcome",
@@ -175,11 +426,10 @@ it.each(
       fault.onClose = () => controller.abort(reason);
     if (outcome === "physical failure") fault.readFailure = { cause: physical };
     const { sourceMap: _sourceMap, ...script } = webSourceLocationFixture();
-    const rust = new RustBinaryService(new RustBinaryProvider());
     const web = new LocalWebSourceLocationArtifacts({
       load: () => Promise.resolve(ok(script)),
     });
-    const resources = new ArtifactAnalysisResources(
+    const resources = createArtifactAnalysisResources(
       "selected-test",
       "inspect_signal_recording",
       readStableArtifact,
@@ -187,34 +437,27 @@ it.each(
       { message: "busy", details: {} },
     );
     const close = () =>
-      consumer === "Rust service"
-        ? rust.close()
-        : consumer === "source map"
-          ? web.close()
-          : resources.close();
+      consumer === "source map" ? web.close() : resources.close();
     try {
       const result =
-        consumer === "Rust service"
-          ? await rust.inspect({ path }, { signal: controller.signal })
-          : consumer === "source map"
-            ? await web.load(
-                {
-                  ...webSourceLocationArgs,
-                  source_map: { ...webSourceLocationArgs.source_map, path },
-                },
-                { signal: controller.signal },
-              )
-            : await resources.run(async () =>
-                ok(
-                  await resources.readSelectedArtifact({
-                    path,
-                    maximumBytes: 1024,
-                    allowanceName: "fixture input",
-                    observedOutput: undefined,
-                    signal: controller.signal,
-                  }),
-                ),
-              );
+        consumer === "source map"
+          ? await web.load(
+              {
+                ...webSourceLocationArgs,
+                source_map: { ...webSourceLocationArgs.source_map, path },
+              },
+              { signal: controller.signal },
+            )
+          : await resources.run(async () =>
+              ok(
+                await resources.readSelectedArtifact({
+                  path,
+                  budget: producerLimitControl("input_bytes", 1024, 1024),
+                  observedOutput: undefined,
+                  signal: controller.signal,
+                }),
+              ),
+            );
       if (result.ok)
         throw new Error("Expected descriptor finalization failure");
       expect(result.error.cleanupIncomplete).toBe(true);
@@ -286,51 +529,13 @@ const expectIl2cppSource = (
   expect(source.operation).toBe("observe_il2cpp_metadata_source");
   expect(source.subject).toMatchObject({
     local_path: path,
-    digest: { sha256 },
+    identity: { sha256 },
   });
   expect(source.normalized_result).toEqual({
     artifact: { path, sha256, bytes: bytes.length },
     inventory_status: "not-returned-as-complete",
   });
 };
-
-it.each(staticProviders)(
-  "preserves the exact late-close cancellation cause through %s inspection",
-  async (_name, makeProvider) => {
-    const path = await selectedImage();
-    const provider = makeProvider();
-    if (provider instanceof PeResourcesProvider)
-      await writeFile(path, peResourceFixture().bytes);
-    if (provider instanceof Il2cppMetadataProvider)
-      await writeFile(path, createIl2cppMetadataFixture().bytes);
-    const controller = new AbortController();
-    const reason = new Error("cancel during confirmed descriptor close");
-    fault.blockNew = false;
-    fault.onClose = () => controller.abort(reason);
-    try {
-      const result =
-        provider instanceof PeResourcesProvider
-          ? await provider.inspect(
-              inspectPeResourcesInputSchema.parse({ path }),
-              { signal: controller.signal },
-            )
-          : await provider.inspect({ path }, { signal: controller.signal });
-      if (result.ok) throw new Error("Expected late cancellation");
-      expect(result.error).toBeInstanceOf(AnalysisCancelledError);
-      expect(result.error.cause).toBe(reason);
-      if (provider instanceof Il2cppMetadataProvider)
-        expectIl2cppSource(
-          result.error,
-          path,
-          createIl2cppMetadataFixture().bytes,
-        );
-      expect(fault.handles.every((handle) => handle.fd === -1)).toBe(true);
-    } finally {
-      fault.blocked.clear();
-      await provider.close();
-    }
-  },
-);
 
 it.each([false, true])(
   "retains completed IL2CPP source facts through failed close (cancel: %s)",
@@ -372,68 +577,62 @@ it.each([false, true])(
   },
 );
 
-it.each(
-  staticProviders.flatMap(([name, makeProvider]) => [
-    [
-      name,
-      makeProvider,
-      new ArtifactReaderFailure("integrity", "source replacement"),
-      AnalysisArtifactChangedError,
-    ] as const,
-    [
-      name,
-      makeProvider,
-      Object.assign(new Error("read denied"), { code: "EACCES" }),
-      AnalysisAccessDeniedError,
-    ] as const,
-    [
-      name,
-      makeProvider,
-      new ArtifactReaderFailure("limit", "read limit"),
-      AnalysisResourceConstraintError,
-    ] as const,
-  ]),
-)(
-  "preserves %s read failure after successful close observes cancellation",
-  async (_name, makeProvider, primary, expected) => {
-    const path = await selectedImage();
-    const provider = makeProvider();
-    fault.blockNew = false;
-    fault.readFailure = { cause: primary };
-    const controller = new AbortController();
-    fault.onClose = () => controller.abort(new Error("later cancellation"));
-    try {
-      const result =
-        provider instanceof PeResourcesProvider
-          ? await provider.inspect(
-              inspectPeResourcesInputSchema.parse({ path }),
-              { signal: controller.signal },
-            )
-          : await provider.inspect({ path }, { signal: controller.signal });
-      if (result.ok) throw new Error("Expected primary read failure");
-      expect(result.error).toBeInstanceOf(expected);
-      expect(result.error.cause).toBe(primary);
-      if (provider instanceof Il2cppMetadataProvider)
-        expect(result.error.partialObservation).toBeUndefined();
-      expect(fault.handles.every((handle) => handle.fd === -1)).toBe(true);
-    } finally {
-      await provider.close();
-    }
-  },
-);
+const identityFailure = () =>
+  new ArtifactReaderFailure("integrity", "source replacement", {
+    integrityCheck: "container-identity",
+  });
 
-it.each(staticProviders)(
-  "keeps the primary %s read failure when cancellation arrives during failed close",
-  async (_name, makeProvider) => {
+const descriptorOutcomes = [
+  ["completed read", false, undefined, AnalysisCancelledError],
+  ["identity failure", false, identityFailure, AnalysisArtifactChangedError],
+  [
+    "permission failure",
+    false,
+    () => Object.assign(new Error("read denied"), { code: "EACCES" }),
+    AnalysisAccessDeniedError,
+  ],
+  [
+    "budget failure",
+    false,
+    () => new ArtifactReaderFailure("limit", "read limit"),
+    AnalysisResourceConstraintError,
+  ],
+  ["identity failure", true, identityFailure, AnalysisArtifactChangedError],
+] as const;
+
+it.each(
+  staticProviders.flatMap(([name, makeProvider]) =>
+    descriptorOutcomes
+      .filter(([outcome]) => name !== "Rust" || outcome !== "completed read")
+      .map(([outcome, blocked, failure, expected]) => ({
+        name,
+        makeProvider,
+        outcome,
+        blocked,
+        failure,
+        expected,
+      })),
+  ),
+)(
+  "preserves the $name $outcome through close cancellation (blocked: $blocked)",
+  async ({ makeProvider, blocked, failure, expected }) => {
     const path = await selectedImage();
     const provider = makeProvider();
-    const primary = new ArtifactReaderFailure(
-      "integrity",
-      "controlled source replacement",
-    );
-    fault.readFailure = { cause: primary };
+    const primary = failure?.();
+    const bytes =
+      primary !== undefined
+        ? undefined
+        : provider instanceof PeResourcesProvider
+          ? peResourceFixture().bytes
+          : provider instanceof Il2cppMetadataProvider
+            ? createIl2cppMetadataFixture().bytes
+            : undefined;
+    if (bytes !== undefined) await writeFile(path, bytes);
     const controller = new AbortController();
-    fault.onClose = () => controller.abort(new Error("later cancellation"));
+    const reason = new Error("cancel during descriptor close");
+    fault.blockNew = blocked;
+    fault.onClose = () => controller.abort(reason);
+    if (primary !== undefined) fault.readFailure = { cause: primary };
     try {
       const result =
         provider instanceof PeResourcesProvider
@@ -443,20 +642,36 @@ it.each(staticProviders)(
             )
           : await provider.inspect({ path }, { signal: controller.signal });
       if (result.ok)
-        throw new Error("Expected primary failure and retained descriptor");
-      expect(result.error.cleanupIncomplete).toBe(true);
-      const aggregate = result.error.cause;
-      if (!(aggregate instanceof AggregateError))
-        throw new Error("Missing primary/cleanup aggregate");
-      const [original] = aggregate.errors;
-      expect(original).toBeInstanceOf(AnalysisArtifactChangedError);
-      expect((original as AnalysisArtifactChangedError).cause).toBe(primary);
-      if (provider instanceof Il2cppMetadataProvider)
-        expect(result.error.partialObservation).toBeUndefined();
-      fault.blocked.clear();
-      await provider.close();
-      expect(result.error.cleanupIncomplete).toBe(false);
+        throw new Error(
+          "Expected close cancellation or a primary read failure",
+        );
+      expect(controller.signal.reason).toBe(reason);
+      expect(result.error.cleanupIncomplete).toBe(blocked);
+      let carried: unknown = result.error;
+      if (blocked) {
+        const aggregate = result.error.cause;
+        if (!(aggregate instanceof AggregateError))
+          throw new Error("Missing primary/cleanup aggregate");
+        [carried] = aggregate.errors;
+      }
+      expect(carried).toBeInstanceOf(expected);
+      expect((carried as Error).cause).toBe(primary ?? reason);
+
+      if (provider instanceof Il2cppMetadataProvider) {
+        if (bytes === undefined)
+          expect(result.error.partialObservation).toBeUndefined();
+        else expectIl2cppSource(result.error, path, bytes);
+      }
+      expect(fault.handles).toHaveLength(1);
+      if (blocked) {
+        expect(fault.handles[0]?.fd).toBeGreaterThanOrEqual(0);
+        fault.blocked.clear();
+        await provider.close();
+        expect(result.error.cleanupIncomplete).toBe(false);
+      }
+      expect(fault.handles[0]?.fd).toBe(-1);
     } finally {
+      fault.onClose = undefined;
       fault.blocked.clear();
       await provider.close();
     }
@@ -468,6 +683,7 @@ it("clears the Python pyc cleanup flag once a retained descriptor closes", async
   const primary = new ArtifactReaderFailure(
     "integrity",
     "controlled source replacement",
+    { integrityCheck: "container-identity" },
   );
   fault.readFailure = { cause: primary };
   try {
@@ -493,10 +709,10 @@ afterEach(async () => {
   for (const handle of fault.handles) if (handle.fd >= 0) await handle.close();
 });
 
-const selectedImage = async () => {
+const selectedImage = async (bytes = createRustImage({ format: "elf" })) => {
   const root = await createTestTempDirectory("rea-rust-artifact-owner-");
   const path = join(root, "image.elf");
-  await writeFile(path, createRustImage({ format: "elf" }));
+  await writeFile(path, bytes);
   fault.path = path;
   return path;
 };
@@ -523,7 +739,7 @@ it.each([
       if (result.ok) throw new Error("Expected finalization failure");
       const evidence = parseEvidence(result.error.partialObservation);
       expect(evidence.operation).toBe("inspect_model_artifact");
-      expect(evidence.subject).toBeNull();
+      expect(evidence.subject.identity.kind).toBe("unknown");
       expect(evidence.normalized_result).toMatchObject({
         artifact: { path, sha256: null, read_scope: "header" },
         tensors: [{ name: "weight" }, { name: "quant" }],
@@ -574,6 +790,92 @@ it("preserves a model permission failure when cancellation arrives during close"
     await provider.close();
   }
 });
+
+it("keeps the model parser cause through failed close and retry", async () => {
+  const path = await selectedImage();
+  const fixture = (depth: number) => {
+    const nested = "[".repeat(depth) + "0" + "]".repeat(depth);
+    return safetensorsFixture(
+      `{"weight":{"dtype":"F32","shape":[1],"data_offsets":[0,4],"note":${nested}}}`,
+      Buffer.alloc(4),
+    ).bytes;
+  };
+  const provider = new ModelArtifactProvider();
+  try {
+    fault.blockNew = false;
+    await writeFile(path, fixture(1));
+    const valid = await provider.inspect({ path, hash: "header" });
+    expect(valid).toMatchObject({
+      ok: true,
+      value: { tensors: [{ name: "weight" }] },
+    });
+
+    fault.blockNew = true;
+    await writeFile(path, fixture(33));
+    const result = await provider.inspect({ path, hash: "header" });
+    if (result.ok) throw new Error("Expected a model depth refusal");
+    const { error } = result;
+    const maximum = { maximum_json_depth: 32 };
+    expect(projectAnalysisError(error)).toMatchObject({
+      code: "cleanup_incomplete",
+      details: { reported_limits: maximum },
+    });
+    expect(error.cleanupPrimary?.cause).toBeInstanceOf(ParseFailureError);
+    expect(error.cleanupPrimary?.cause).toMatchObject({
+      failure: {
+        format: "model",
+        kind: "limit",
+        limit: { name: "json-nesting", maximum: 32 },
+      },
+    });
+    const retained = fault.handles.at(-1);
+    expect(retained?.fd).toBeGreaterThanOrEqual(0);
+    fault.blocked.clear();
+    await provider.close();
+    expect(retained?.fd).toBe(-1);
+    expect(projectAnalysisError(error)).toMatchObject({
+      code: "resource_constraint",
+      details: { reported_limits: maximum },
+    });
+    expect(resolvedAnalysisError(error).cause).toBe(
+      error.cleanupPrimary?.cause,
+    );
+  } finally {
+    fault.blocked.clear();
+    await provider.close();
+  }
+});
+
+it.each(["model", "foreign-fixture"])(
+  "projects only a model-owned parser limit with its enforced maximum (%s)",
+  async (format) => {
+    const path = await selectedImage();
+    const injected = new ParseFailureError({
+      format,
+      kind: "limit",
+      detail: "fixture-owned parser limit",
+      limit: { name: "json-nesting", maximum: 17 },
+    });
+    fault.blockNew = false;
+    fault.laterReadFailure = { position: 0, cause: injected };
+    const provider = new ModelArtifactProvider();
+    try {
+      const result = await provider.inspect({ path, hash: "header" });
+      if (result.ok) throw new Error("Expected a read refusal");
+      expect(result.error.cause).toBe(injected);
+      const projected = projectAnalysisError(result.error);
+      if (format === "model")
+        expect(projected).toMatchObject({
+          code: "resource_constraint",
+          details: { reported_limits: { maximum_json_depth: 17 } },
+          remediation: { action: expect.stringContaining("17 levels") },
+        });
+      else expect(projected.code).toBe("execution_failure");
+    } finally {
+      await provider.close();
+    }
+  },
+);
 
 it("retains earlier GGUF rows and physical failure while retrying failed descriptor cleanup", async () => {
   const path = await selectedImage();
@@ -646,7 +948,8 @@ it("retains earlier GGUF rows and physical failure while retrying failed descrip
 mcpTest(
   "retains Rust descriptor cleanup and recovers in the same MCP connection",
   async ({ mcp }) => {
-    const path = await selectedImage();
+    const bytes = createRustImage({ format: "elf" });
+    const path = await selectedImage(bytes);
     const service = new RustBinaryService(new RustBinaryProvider());
     const failures: AnalysisError[] = [];
     const inspect = service.inspect.bind(service);
@@ -670,10 +973,35 @@ mcpTest(
           arguments: { path },
         });
         expect(response.isError).toBe(true);
-        expect(parseMcpToolError(response).error).toMatchObject({
+        const { error } = parseMcpToolError(response);
+        expect(error).toMatchObject({
           code: "cleanup_incomplete",
           details: { resources: [path] },
         });
+        if (attempt === 0) {
+          const reference = retainedEvidenceReferenceSchema.parse(
+            error.details?.partial_observation,
+          );
+          const view = await client.callTool({
+            name: "inspect_analysis_view",
+            arguments: {
+              source: reference,
+              view: { kind: "rust", collection: "packages", fields: ["name"] },
+            },
+          });
+          expect(view.isError, JSON.stringify(view.content)).not.toBe(true);
+          expect(
+            parseEvidence(view.structuredContent).normalized_result,
+          ).toMatchObject({
+            parent_evidence_id: reference.evidence_id,
+            page: {
+              rows: [
+                { index: 0, name: "itoa" },
+                { index: 1, name: "sample" },
+              ],
+            },
+          });
+        }
       }
       expect(fault.handles).toHaveLength(1);
       expect(fault.handles[0]?.fd).toBeGreaterThanOrEqual(0);
@@ -791,37 +1119,125 @@ mcpTest(
   },
 );
 
-it("preserves the caller's cancellation cause when descriptor close also fails", async () => {
-  const path = await selectedImage();
-  const provider = new RustBinaryProvider();
-  const controller = new AbortController();
-  const reason = new Error("cancel during Rust descriptor close");
-  fault.onClose = () => controller.abort(reason);
-  try {
-    const result = await provider.inspect(
-      { path },
-      { signal: controller.signal },
-    );
-    if (result.ok)
-      throw new Error("Expected cancellation with retained cleanup");
-    expect(result.error.cleanupIncomplete).toBe(true);
-    const aggregate = result.error.cause;
-    if (!(aggregate instanceof AggregateError))
-      throw new Error("Missing primary/cleanup aggregate");
-    const [primary] = aggregate.errors;
-    expect(primary).toBeInstanceOf(AnalysisCancelledError);
-    expect((primary as AnalysisCancelledError).cause).toBe(reason);
-    fault.blockNew = false;
-    fault.blocked.clear();
-    await provider.close();
-    expect(result.error.cleanupIncomplete).toBe(false);
-  } finally {
-    fault.blockNew = false;
-    fault.blocked.clear();
-    await provider.close();
-    fault.onClose = undefined;
-  }
-});
+it.each([
+  "close denial",
+  "late cancellation",
+  "both",
+  "physical failure",
+  "output refusal",
+] as const)(
+  "preserves Rust acquisition through %s and releases the same descriptor",
+  async (outcome) => {
+    const bytes = createRustImage({ format: "elf" });
+    const path = await selectedImage(bytes);
+    const service = new RustBinaryService(new RustBinaryProvider());
+    const controller = new AbortController();
+    const reason = { request: "cancel during Rust close" };
+    const physical = Object.assign(new Error("Rust input stat denied"), {
+      code: "EACCES",
+    });
+    const pending = outcome !== "late cancellation";
+    fault.blockNew = pending;
+    if (outcome !== "close denial")
+      fault.onClose = () => controller.abort(reason);
+    if (outcome === "physical failure") fault.readFailure = { cause: physical };
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const parameters = {
+      path,
+      max_rustc_hashes: 10,
+      producer_limits: {
+        input_bytes: bytes.length + 64,
+        ...(outcome === "output refusal" ? { output_bytes: 16 } : {}),
+      },
+    };
+    try {
+      const result = await service.inspect(parameters, {
+        signal: controller.signal,
+      });
+      if (result.ok) throw new Error("Expected Rust finalization failure");
+      const { error } = result;
+      const primary = error.cleanupPrimary ?? error;
+      expect(error.cleanupIncomplete).toBe(pending);
+      if (outcome !== "close denial")
+        expect(controller.signal.reason).toBe(reason);
+      expect(fault.handles).toHaveLength(1);
+      const handle = fault.handles[0]!;
+      if (pending) expect(handle.fd).toBeGreaterThanOrEqual(0);
+      else expect(handle.fd).toBe(-1);
+      if (outcome === "physical failure") {
+        expect(primary).toBeInstanceOf(AnalysisAccessDeniedError);
+        expect(primary.cause).toBe(physical);
+        expect(error.partialObservation).toBeUndefined();
+      } else if (outcome === "output refusal") {
+        expect(primary).toBeInstanceOf(AnalysisResourceConstraintError);
+        expect(primary).toMatchObject({ resource: "transport" });
+        expect(error.partialObservation).toEqual({
+          kind: "file-snapshot-hash",
+          path,
+          sha256,
+          bytes: bytes.length,
+        });
+      } else {
+        const evidence = parseEvidence(error.partialObservation);
+        const dependencyStart = 1024;
+        const dependencyBytes = rustDependencyPayload().length;
+        expect(evidence).toMatchObject({
+          operation: "inspect_rust_binary",
+          subject: { identity: { format: "elf", sha256 }, local_path: path },
+          locations: [
+            { kind: "artifact-path", path },
+            {
+              kind: "file-offset-range",
+              start: dependencyStart,
+              end: dependencyStart + dependencyBytes,
+            },
+          ],
+          normalized_result: {
+            artifact: { path, sha256, bytes: bytes.length },
+            auditable_metadata: {
+              file_offset: dependencyStart,
+              section_bytes: dependencyBytes,
+              root_package_index: 1,
+            },
+            rustc_commit: {
+              evidence_kind: "inferred",
+              hashes: [{ hash: RUSTC_HASH, file_offset: 2048 }],
+            },
+          },
+        });
+        expect(evidence.parameters).toEqual(parameters);
+        expect(primary.partialObservation).toBe(error.partialObservation);
+        if (outcome !== "close denial") {
+          expect(primary).toBeInstanceOf(AnalysisCancelledError);
+          expect(primary.cause).toBe(reason);
+        }
+        if (outcome === "both") {
+          expect(error.cause).toBeInstanceOf(AggregateError);
+          expect((error.cause as AggregateError).errors[0]).toBe(primary);
+        }
+      }
+      const observed = projectAnalysisError(error).details?.partial_observation;
+      expect(observed).toEqual(error.partialObservation);
+      if (pending) {
+        await expect(service.close()).rejects.toBeInstanceOf(AnalysisError);
+        expect(error.cleanupIncomplete).toBe(true);
+      }
+      fault.blocked.clear();
+      await service.close();
+      expect(error.cleanupIncomplete).toBe(false);
+      expect(handle.fd).toBe(-1);
+      expect(fault.handles).toEqual([handle]);
+      expect(
+        projectAnalysisError(resolvedAnalysisError(error)).details
+          ?.partial_observation,
+      ).toEqual(observed);
+    } finally {
+      fault.onClose = undefined;
+      fault.blocked.clear();
+      await service.close();
+    }
+  },
+);
 
 it("preserves upstream resource-bound facts through an unconfirmed descriptor close", async () => {
   const path = await selectedImage();
@@ -869,7 +1285,7 @@ it.each([
       foreignPath,
     );
     const foreignPartial = createEvidence(
-      undefined,
+      unknownTarget("not-observed"),
       { id: "foreign", name: "foreign owner", version: null },
       {
         operation: "inspect_artifact",
@@ -968,14 +1384,21 @@ it.each([
       expect(marker.operationCause).toBe(raw);
       expect(projected.cleanupLease).toBe(failure.cleanupLease);
       expect(projected.cleanupLeases).toEqual([failure.cleanupLease]);
-      const error = translateArtifactFailure("inspect_artifact", projected);
+      const error = translateArtifactFailure(
+        "inspect_artifact",
+        "/selected/artifact",
+        projected,
+      );
       expect(error.cleanupResources).toEqual([path]);
       expect(error.cleanupIncomplete).toBe(true);
       expect(error.partialObservation).toBeUndefined();
       expect(controller.signal.reason).toBe(lateReason);
       expect(fault.handles).toHaveLength(1);
       expect(fault.handles[0]!.fd).toBeGreaterThanOrEqual(0);
-      await expect(scope.close()).rejects.toThrow();
+      await expect(scope.close()).rejects.toMatchObject({
+        reason: "unavailable",
+        cleanup: { reason: "controlled Rust descriptor close failure" },
+      });
       expect(foreign.handle.fd).toBeGreaterThanOrEqual(0);
       fault.blocked.clear();
       await scope.close();
@@ -995,90 +1418,109 @@ it.each([
   },
 );
 
+const fileProvider = <Input>(
+  Provider: new () => {
+    readonly inspect: (
+      input: Input,
+      options?: ExecutionOptions,
+    ) => Promise<Result<unknown, AnalysisError>>;
+    readonly close: () => Promise<void>;
+  },
+  input: { readonly parse: (value: unknown) => Input },
+) => ({
+  name: Provider.name,
+  open: () => {
+    const provider = new Provider();
+    return {
+      inspect: (path: string, options?: ExecutionOptions) =>
+        provider.inspect(input.parse({ path }), options),
+      close: () => provider.close(),
+    };
+  },
+});
+
+const pathInput = z.strictObject({ path: z.string() });
+
 const stableArtifactProviders = [
-  ...staticProviders,
-  ["ELF notes", () => new ElfNotesProvider()],
-  ["Apple IPS", () => new AppleIpsProvider()],
-  ["kernel module", () => new KernelModuleProvider()],
-  ["PE certificates", () => new PeCertificatesProvider()],
-  ["PE load configuration", () => new PeLoadConfigProvider()],
-  ["binary hardening", () => new BinaryHardeningProvider()],
-  ["PE imports", () => new PeImportsProvider()],
-  ["native exports", () => new NativeExportsProvider()],
-  ["Python pyc", () => new PythonPycProvider()],
-] as const;
+  ...[
+    fileProvider(PeResourcesProvider, inspectPeResourcesInputSchema),
+    fileProvider(ElfNotesProvider, inspectElfNotesInputSchema),
+    fileProvider(DwarfUnitsProvider, inspectDwarfUnitsInputSchema),
+    fileProvider(NativeToolchainProvider, identifyNativeToolchainInputSchema),
+    fileProvider(ElfUnwindRangesProvider, inspectElfUnwindRangesInputSchema),
+    fileProvider(KernelModuleProvider, inspectKernelModuleInputSchema),
+    fileProvider(ElfDebugLinkProvider, inspectElfDebugLinkInputSchema),
+    fileProvider(ElfDependenciesProvider, inspectElfDependenciesInputSchema),
+    fileProvider(
+      KernelBuildConfigProvider,
+      inspectKernelBuildConfigInputSchema,
+    ),
+    fileProvider(PeCertificatesProvider, inspectPeCertificatesInputSchema),
+    fileProvider(NugetNupkgProvider, inspectNugetNupkgInputSchema),
+    fileProvider(PythonWheelProvider, inspectPythonWheelInputSchema),
+    fileProvider(
+      MavenGradleMetadataProvider,
+      inspectMavenGradleMetadataInputSchema,
+    ),
+  ].map((provider) => ({
+    ...provider,
+    readFailureTag: "ArtifactOperationError",
+  })),
+  ...[
+    fileProvider(RustBinaryProvider, pathInput),
+    fileProvider(GoBinaryProvider, pathInput),
+    fileProvider(Il2cppMetadataProvider, pathInput),
+    fileProvider(
+      NativeInitializersProvider,
+      inspectNativeInitializersInputSchema,
+    ),
+    fileProvider(AppleIpsProvider, inspectAppleIpsInputSchema),
+    {
+      name: "ProvisioningProfileProvider",
+      open: () => {
+        const provider = new ProvisioningProfileProvider();
+        return {
+          inspect: (path: string, options?: ExecutionOptions) =>
+            provider.inspect(
+              inspectProvisioningProfileInputSchema.parse({ path }),
+              undefined,
+              options,
+            ),
+          close: () => provider.close(),
+        };
+      },
+    },
+    fileProvider(PeLoadConfigProvider, inspectPeLoadConfigInputSchema),
+    fileProvider(PeOverlayProvider, inspectPeOverlayInputSchema),
+    {
+      name: "ReleaseExposureReader",
+      open: () => {
+        const provider = new ReleaseExposureReader();
+        return {
+          inspect: (path: string, options?: ExecutionOptions) =>
+            provider.inspect({ path }, options, () => undefined),
+          close: () => provider.close(),
+        };
+      },
+    },
+    fileProvider(BinaryHardeningProvider, inspectBinaryHardeningInputSchema),
+    fileProvider(PeImportsProvider, inspectPeImportsInputSchema),
+    fileProvider(WindowsShortcutProvider, inspectWindowsShortcutInputSchema),
+    fileProvider(NativeExportsProvider, inspectNativeExportsInputSchema),
+    fileProvider(PythonPycProvider, inspectPythonPycInputSchema),
+  ].map((provider) => ({
+    ...provider,
+    readFailureTag: "ProviderAdapterError",
+  })),
+];
 
 const fileFailureProviders = [
   ...stableArtifactProviders,
-  ["BEAM", () => new BeamProvider()],
-] as const;
-
-const inspectFileFailure = (
-  provider: ReturnType<(typeof fileFailureProviders)[number][1]>,
-  path: string,
-  signal?: AbortSignal,
-) => {
-  const options = signal === undefined ? undefined : { signal };
-  if (provider instanceof PythonPycProvider)
-    return provider.inspect(
-      inspectPythonPycInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof ElfNotesProvider)
-    return provider.inspect(
-      inspectElfNotesInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof AppleIpsProvider)
-    return provider.inspect(
-      inspectAppleIpsInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof KernelModuleProvider)
-    return provider.inspect(
-      inspectKernelModuleInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof PeCertificatesProvider)
-    return provider.inspect(
-      inspectPeCertificatesInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof PeLoadConfigProvider)
-    return provider.inspect(
-      inspectPeLoadConfigInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof BinaryHardeningProvider)
-    return provider.inspect(
-      inspectBinaryHardeningInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof PeImportsProvider)
-    return provider.inspect(
-      inspectPeImportsInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof NativeExportsProvider)
-    return provider.inspect(
-      inspectNativeExportsInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof BeamProvider)
-    return provider.inspect(
-      inspectErlangBeamInputSchema.parse({ path }),
-      options,
-    );
-  if (provider instanceof PeResourcesProvider)
-    return provider.inspect(
-      inspectPeResourcesInputSchema.parse({ path }),
-      options,
-    );
-  return provider.inspect({ path }, options);
-};
+  fileProvider(BeamProvider, inspectErlangBeamInputSchema),
+];
 
 it.each(
-  stableArtifactProviders.flatMap(([name, makeProvider]) =>
+  stableArtifactProviders.flatMap((provider) =>
     [
       ["ESTALE", "AnalysisInputError"],
       ["ENOTFILE", "AnalysisInputError"],
@@ -1086,31 +1528,23 @@ it.each(
       ["ELOOP", "AnalysisInputError"],
       ["EACCES", "AnalysisAccessDeniedError"],
       ["EIO", undefined],
-    ].map(([code, expectedTag]) => ({ name, makeProvider, code, expectedTag })),
+    ].map(([code, expectedTag]) => ({ ...provider, code, expectedTag })),
   ),
 )(
   "preserves $name descriptor failure classification for $code",
-  async ({ makeProvider, code, expectedTag }) => {
+  async ({ open: openProvider, readFailureTag, code, expectedTag }) => {
     const path = await selectedImage();
-    const provider = makeProvider();
+    const provider = openProvider();
     const physical = Object.assign(new Error("descriptor metadata failed"), {
       code,
     });
     fault.blockNew = false;
     fault.readFailure = { cause: physical };
     try {
-      const result = await inspectFileFailure(provider, path);
+      const result = await provider.inspect(path);
       if (result.ok) throw new Error("Expected physical read failure");
       expect(result.error.cause).toBe(physical);
-      expect(result.error._tag).toBe(
-        expectedTag ??
-          (provider instanceof ElfNotesProvider ||
-          provider instanceof KernelModuleProvider ||
-          provider instanceof PeCertificatesProvider ||
-          provider instanceof PeResourcesProvider
-            ? "ArtifactOperationError"
-            : "ProviderAdapterError"),
-      );
+      expect(result.error._tag).toBe(expectedTag ?? readFailureTag);
       if (result.error instanceof AnalysisInputError)
         expect(result.error.issues).toEqual([
           {
@@ -1128,14 +1562,15 @@ it.each(
 );
 
 it.each(fileFailureProviders)(
-  "uses the original %s physical failure across nested descriptor owners",
-  async (_name, makeProvider) => {
+  "uses the original $name physical failure across nested descriptor owners",
+  async ({ open: openProvider }) => {
     const path = await selectedImage();
     const scope = new ArtifactResourceScope();
-    const provider = makeProvider();
+    const provider = openProvider();
     const primary = new ArtifactReaderFailure(
       "integrity",
       "original source replacement",
+      { integrityCheck: "container-identity" },
     );
     try {
       const nested = await scope
@@ -1147,7 +1582,7 @@ it.each(fileFailureProviders)(
         .catch((cause: unknown) => cause);
       expect(nested).toBeInstanceOf(ArtifactFileCleanupFailure);
       fault.readFailure = { cause: nested };
-      const result = await inspectFileFailure(provider, path);
+      const result = await provider.inspect(path);
       if (result.ok) throw new Error("Expected nested physical failure");
       expect(result.error.cleanupPrimary).toBeInstanceOf(
         AnalysisArtifactChangedError,
@@ -1172,15 +1607,15 @@ it.each(fileFailureProviders)(
 );
 
 it.each(
-  fileFailureProviders.flatMap(([name, makeProvider]) =>
-    ["recorded", "later"].map((timing) => ({ name, makeProvider, timing })),
+  fileFailureProviders.flatMap((provider) =>
+    ["recorded", "later"].map((timing) => ({ ...provider, timing })),
   ),
 )(
   "classifies $name finalization using the owner with $timing cancellation",
-  async ({ makeProvider, timing }) => {
+  async ({ open: openProvider, timing }) => {
     const path = await selectedImage();
     const scope = new ArtifactResourceScope();
-    const provider = makeProvider();
+    const provider = openProvider();
     const controller = new AbortController();
     const reason = new Error("file owner cancellation");
     if (timing === "recorded") fault.onClose = () => controller.abort(reason);
@@ -1198,18 +1633,15 @@ it.each(
         )
         .catch((cause: unknown) => cause);
       expect(failure).toBeInstanceOf(ArtifactFileCleanupFailure);
-      // Inject a real completed-close failure at the provider's acquisition
-      // boundary, after the owner has recorded its outcome and cancellation.
       run = vi
         .spyOn(ArtifactResourceScope.prototype, "run")
         .mockImplementationOnce(async () => {
           if (timing === "later") controller.abort(reason);
           throw failure;
         });
-      const result = await inspectFileFailure(
-        provider,
+      const result = await provider.inspect(
         path,
-        timing === "later" ? controller.signal : undefined,
+        timing === "later" ? { signal: controller.signal } : undefined,
       );
       run.mockRestore();
       run = undefined;

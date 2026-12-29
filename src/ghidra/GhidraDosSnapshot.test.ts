@@ -1,7 +1,9 @@
-import { createHash } from "node:crypto";
+import { sha256 as hash } from "../../tests/support/sha256.js";
 import { open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+
+import { closedAfterTest } from "../../tests/support/closedAfterTest.js";
 import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
 import {
   fixtureDosLoadImage,
@@ -9,43 +11,42 @@ import {
 } from "./GhidraLoadImage.fixture.js";
 import { attestGhidraDosSnapshot } from "./GhidraDosSnapshot.js";
 
-const hash = (bytes: Buffer) =>
-  createHash("sha256").update(bytes).digest("hex");
-
-it.each([false, true])(
-  "compares final overlapping relocation windows (intermediate=%s)",
-  async (intermediate) => {
-    const fixture = fixtureDosOverlapLoadImage();
-    expect(fixture.bytes.subarray(56, 59).toString("hex")).toBe("000400");
-    const first = fixture.observation.relocations[0];
-    if (first === undefined) throw new Error("Missing authored overlap record");
-    if (intermediate) first.memory_bytes_hex = "0410";
+it.each([
+  { reverseTable: false, observedWindow: "001410" },
+  { reverseTable: true, observedWindow: "000410" },
+] as const)(
+  "retains measured MZ overlap with table reversal $reverseTable",
+  async (variant) => {
+    const fixture = fixtureDosOverlapLoadImage(variant);
     const directory = await createTestTempDirectory("rea-mz-overlap-");
     const path = join(directory, "inert.exe");
     await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r");
-    try {
-      const result = await attestGhidraDosSnapshot(
-        handle,
-        fixture.bytes.length,
-        path,
-        fixture.sha256,
-        fixture.observation,
-      );
-      if (!result.ok || result.value.status === "unsupported")
-        throw new Error("Expected completed MZ comparison");
-      expect(result.value.status).toBe(intermediate ? "mismatch" : "verified");
-      expect(
-        result.value.checks
-          .filter((check) => !check.matched)
-          .map((check) => check.name),
-      ).toEqual(intermediate ? ["relocation_records"] : []);
-      expect(result.value.observations.relocations).toEqual(
-        fixture.observation.relocations,
-      );
-    } finally {
-      await handle.close();
-    }
+    const attest = async (digest: string) => {
+      const handle = await open(path, "r");
+      try {
+        return await attestGhidraDosSnapshot(
+          handle,
+          fixture.bytes.length,
+          path,
+          digest,
+          fixture.observation,
+        );
+      } finally {
+        await handle.close();
+      }
+    };
+    expect(await attest(fixture.sha256)).toMatchObject({
+      ok: true,
+      value: {
+        status: "unsupported",
+        reason: expect.stringContaining("no established application order"),
+        observations: fixture.observation,
+      },
+    });
+    expect(await attest("f".repeat(64))).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("digest"),
+    });
   },
 );
 
@@ -100,20 +101,16 @@ it.each([41, 170])(
     const directory = await createTestTempDirectory("rea-mz-identity-");
     const path = join(directory, "inert.exe");
     await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r");
-    try {
-      expect(
-        await attestGhidraDosSnapshot(
-          handle,
-          fixture.bytes.length,
-          path,
-          fixture.sha256,
-          fixture.observation,
-        ),
-      ).toMatchObject({ ok: false, error: expect.stringContaining("digest") });
-    } finally {
-      await handle.close();
-    }
+    const handle = closedAfterTest(await open(path, "r"));
+    expect(
+      await attestGhidraDosSnapshot(
+        handle,
+        fixture.bytes.length,
+        path,
+        fixture.sha256,
+        fixture.observation,
+      ),
+    ).toMatchObject({ ok: false, error: expect.stringContaining("digest") });
   },
 );
 
@@ -136,23 +133,19 @@ it.each(["ZZZZ", "NE00"])(
     const directory = await createTestTempDirectory("rea-mz-signature-");
     const path = join(directory, "inert.exe");
     await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r");
-    try {
-      const result = await attestGhidraDosSnapshot(
-        handle,
-        fixture.bytes.length,
-        path,
-        fixture.sha256,
-        fixture.observation,
-      );
-      expect(result).toMatchObject(
-        signature === "ZZZZ"
-          ? { ok: true, value: { status: "verified" } }
-          : { ok: false, error: expect.stringContaining("Windows new header") },
-      );
-    } finally {
-      await handle.close();
-    }
+    const handle = closedAfterTest(await open(path, "r"));
+    const result = await attestGhidraDosSnapshot(
+      handle,
+      fixture.bytes.length,
+      path,
+      fixture.sha256,
+      fixture.observation,
+    );
+    expect(result).toMatchObject(
+      signature === "ZZZZ"
+        ? { ok: true, value: { status: "verified" } }
+        : { ok: false, error: expect.stringContaining("Windows new header") },
+    );
   },
 );
 
@@ -192,7 +185,10 @@ it("preserves exact cancellation after an overlay descriptor read", async () => 
 
 it.each([
   [0, "invalid DOS MZ page count or final-page size"],
-  [4, "truncated DOS MZ load module"],
+  [
+    4,
+    "truncated DOS MZ load module: the image ends at byte 1696 but the file has 1184 bytes",
+  ],
 ] as const)(
   "preserves early extent failure before Windows inspection (pages=%s)",
   async (pages, error) => {
@@ -203,19 +199,15 @@ it.each([
     const directory = await createTestTempDirectory("rea-mz-extent-");
     const path = join(directory, "inert.exe");
     await writeFile(path, fixture.bytes);
-    const handle = await open(path, "r");
-    try {
-      await expect(
-        attestGhidraDosSnapshot(
-          handle,
-          fixture.bytes.length,
-          path,
-          fixture.sha256,
-          fixture.observation,
-        ),
-      ).resolves.toEqual({ ok: false, error });
-    } finally {
-      await handle.close();
-    }
+    const handle = closedAfterTest(await open(path, "r"));
+    await expect(
+      attestGhidraDosSnapshot(
+        handle,
+        fixture.bytes.length,
+        path,
+        fixture.sha256,
+        fixture.observation,
+      ),
+    ).resolves.toEqual({ ok: false, error });
   },
 );

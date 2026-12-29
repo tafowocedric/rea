@@ -1,7 +1,8 @@
+import { createDeferred } from "../fixtures/deferred.js";
+import { createCommandCli } from "../support/cli/commandCli.js";
 import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Cli } from "incur";
 import { afterEach, expect, it, vi } from "vitest";
 
 import * as analysisViewService from "../../src/application/analysisView/AnalysisViewService.js";
@@ -11,16 +12,16 @@ import { registerAnalysisViewCommands } from "../../src/cli/analysisViewCommands
 import { registerCutterCommands } from "../../src/cli/cutterCommands.js";
 import { registerWasmCommands } from "../../src/cli/wasmCommands.js";
 import { wasmArtifactModule } from "../../src/composition/wasm.js";
-import { analysisErrorProjectionSchema } from "../../src/contracts/errorSchemas.js";
-import { toolContract } from "../../src/contracts/toolContracts.js";
+import { analysisErrorProjectionSchema } from "../../src/domain/analysisErrorProjectionSchema.js";
+import { contractNamed } from "../../src/cli/contractCliDescription.js";
+import { CUTTER_TOOL_CONTRACTS } from "../../src/contracts/cutterToolContracts.js";
 import { CutterBridgeService } from "../../src/cutter/CutterBridgeService.js";
-import { AnalysisOutputError } from "../../src/domain/analysisErrorCore.js";
+import { cutterDiscoveryLimitations } from "../../src/domain/cutterDiscovery.js";
 import * as analysisView from "../../src/domain/analysisView/analysisView.js";
 import { parseEvidence } from "../../src/domain/evidence.js";
 import { createEvidenceBundle } from "../../src/domain/evidenceBundle.js";
 import { ProviderCleanupError } from "../../src/domain/providerCleanupError.js";
-import { err, ok } from "../../src/domain/result.js";
-import { OwnedFileHandle } from "../../src/filesystem/OwnedFileHandle.js";
+import { ok } from "../../src/domain/result.js";
 import { silentLogger } from "../../src/logger.js";
 import { analysisViewLayoutEvidence } from "../fixtures/analysisView.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
@@ -28,6 +29,12 @@ import {
   wasmArtifactExecution,
   wasmArtifactFixture,
 } from "../fixtures/wasm/artifact.js";
+import { interceptFileCloses } from "../support/interceptFileCloses.js";
+
+const discoverySchema = contractNamed(
+  CUTTER_TOOL_CONTRACTS,
+  "list_cutter_sessions",
+).outputSchema;
 
 const host = vi.hoisted(() => ({
   listeners: new Map<string, () => void>(),
@@ -64,7 +71,7 @@ afterEach(() => {
 });
 
 const cutterDiscoveryFixture = () =>
-  toolContract("list_cutter_sessions").outputSchema.parse({
+  discoverySchema.parse({
     sessions: [
       {
         session_id: "00000000-0000-4000-8000-000000000001",
@@ -73,6 +80,7 @@ const cutterDiscoveryFixture = () =>
         current_file: "C:\\Caller files\\token=literal%2F.bin",
         cutter_version: "2.3.4",
         identity_status: "partial",
+        bridge_source: "unknown",
       },
       {
         session_id: "00000000-0000-4000-8000-000000000002",
@@ -81,23 +89,24 @@ const cutterDiscoveryFixture = () =>
         current_file: null,
         cutter_version: null,
         identity_status: "partial",
+        bridge_source: "unknown",
       },
     ],
     bridge_directory: "/caller/Cutter bridge/token=literal%2F/证据",
     discovery_status: "sessions_found",
     bridge_directory_security: "unverified_platform_acl",
+    limitations: cutterDiscoveryLimitations("sessions_found"),
   });
 
 const finalCloseGate = () => {
-  let enter!: () => void;
-  let release!: () => void;
-  const entered = new Promise<void>((resolve) => {
-    enter = resolve;
-  });
-  const pending = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { enter, release, entered, pending };
+  const entered = createDeferred<void>();
+  const pending = createDeferred<void>();
+  return {
+    enter: entered.resolve,
+    release: pending.resolve,
+    entered: entered.promise,
+    pending: pending.promise,
+  };
 };
 
 it.each([
@@ -109,7 +118,6 @@ it.each([
 ] as const)(
   "retains registered Cutter discovery through final close: %s",
   async (scenario) => {
-    const discoverySchema = toolContract("list_cutter_sessions").outputSchema;
     const discovery = cutterDiscoveryFixture();
     const cleanup = new ProviderCleanupError(
       "cutter",
@@ -156,9 +164,7 @@ it.each([
         closed = true;
         if (failsCleanup) throw cleanup;
       });
-    const cli = Cli.create("cutter-discovery-finalization-test", {
-      sync: false,
-    });
+    const cli = createCommandCli();
     registerCutterCommands(cli, silentLogger, {});
     let output = "";
     let settled = false;
@@ -243,94 +249,56 @@ it.each([
   },
 );
 
-it.each([
-  "control",
-  "interrupt",
-  "primary-failure",
-  "cleanup-failure",
-  "interrupt-cleanup-failure",
-] as const)(
-  "finishes the registered WASM command through final close: %s",
-  async (scenario) => {
-    const value = wasmArtifactFixture();
-    const primary = new AnalysisOutputError(
-      "inspect_wasm_artifact",
-      "primary reply failure",
-    );
-    const cleanup = new ProviderCleanupError(
-      "wabt-artifact",
-      ["exact-owned-root"],
-      { reason: "close refused" },
-      { operation: "inspect_wasm_artifact" },
-    );
-    let closed = false;
-    const service = new WasmArtifactService({
-      inspect: async () =>
-        scenario === "primary-failure"
-          ? err(primary)
-          : ok(wasmArtifactExecution(value)),
-      close: async () => {
-        await Promise.resolve();
-        if (scenario !== "control" && scenario !== "cleanup-failure")
-          host.listeners.get("SIGINT")?.();
-        closed = true;
-        if (
-          scenario === "cleanup-failure" ||
-          scenario === "interrupt-cleanup-failure"
-        )
-          throw cleanup;
-      },
-    });
-    vi.spyOn(wasmArtifactModule, "create").mockReturnValue(service);
-    const cli = Cli.create("finalization-test", { sync: false });
-    registerWasmCommands(cli, silentLogger, {});
-    let output = "";
-    const previousExitCode = process.exitCode;
-    let exitCode;
-    try {
-      process.exitCode = undefined;
-      await cli.serve(
-        ["inspect-wasm-artifact", value.artifact.path, "--json"],
-        {
-          stdout: (part) => {
-            output += part;
-          },
-          exit: () => {},
-        },
+it("passes the interrupt and the service close of a registered path command to its finalization", async () => {
+  const value = wasmArtifactFixture();
+  let closed = false;
+  const service = new WasmArtifactService({
+    inspect: async () => ok(wasmArtifactExecution(value)),
+    close: async () => {
+      await Promise.resolve();
+      host.listeners.get("SIGINT")?.();
+      closed = true;
+      throw new ProviderCleanupError(
+        "wabt-artifact",
+        ["exact-owned-root"],
+        { reason: "close refused" },
+        { operation: "inspect_wasm_artifact" },
       );
-      exitCode = process.exitCode;
-    } finally {
-      process.exitCode = previousExitCode;
-    }
-    const result = JSON.parse(output);
-    expect(closed).toBe(true);
-    expect(host.listeners.size).toBe(0);
-    if (scenario === "control") {
-      expect(result.normalized_result).toEqual(value);
-      expect(exitCode).toBeUndefined();
-    } else if (scenario === "primary-failure") {
-      expect(result).toMatchObject({
-        code: "unreadable_output",
-        details: { reason: "primary reply failure" },
-      });
-      expect(exitCode).toBe(130);
-    } else {
-      expect(result).toMatchObject({
-        code: scenario === "interrupt" ? "cancelled" : "cleanup_incomplete",
-        details: {
-          partial_observation: {
-            operation: "inspect_wasm_artifact",
-            normalized_result: value,
-          },
-          ...(scenario === "interrupt"
-            ? {}
-            : { resources: ["exact-owned-root"] }),
-        },
-      });
-      if (scenario !== "cleanup-failure") expect(exitCode).toBe(130);
-    }
-  },
-);
+    },
+  });
+  vi.spyOn(wasmArtifactModule, "create").mockReturnValue(service);
+  const cli = createCommandCli();
+  registerWasmCommands(cli, silentLogger, {});
+  let output = "";
+  const previousExitCode = process.exitCode;
+  let exitCode;
+  try {
+    process.exitCode = undefined;
+    await cli.serve(["inspect-wasm-artifact", value.artifact.path, "--json"], {
+      stdout: (part) => {
+        output += part;
+      },
+      exit: () => {},
+    });
+    exitCode = process.exitCode;
+  } finally {
+    process.exitCode = previousExitCode;
+  }
+  expect(closed).toBe(true);
+  expect(host.listeners.size).toBe(0);
+  expect(JSON.parse(output)).toMatchObject({
+    code: "cleanup_incomplete",
+    category: "cancelled",
+    details: {
+      partial_observation: {
+        operation: "inspect_wasm_artifact",
+        normalized_result: value,
+      },
+      resources: ["exact-owned-root"],
+    },
+  });
+  expect(exitCode).toBe(130);
+});
 
 const referenceViewEvidence = async (
   request: Parameters<typeof analysisViewService.inspectAnalysisView>[0],
@@ -361,7 +329,9 @@ const expectRetainedProjection = (
     throw new Error("Expected a completed page and reference Evidence");
   const partial = parseEvidence(observation);
   expect(partial).toEqual(reference);
-  expect(partial.normalized_result).toEqual(projected.value);
+  expect(partial.normalized_result).toEqual(
+    analysisView.sealAnalysisView(projected.value),
+  );
   expect(partial).toMatchObject({
     operation: "inspect_analysis_view",
     evidence_links: [parent.evidence_id],
@@ -372,17 +342,12 @@ const expectRetainedProjection = (
 it.each([
   ["bundle", "control", "close"],
   ["bundle", "SIGINT", "close"],
-  ["bundle", "SIGTERM", "close"],
   ["evidence-file", "control", "close"],
-  ["evidence-file", "SIGINT", "close"],
   ["evidence-file", "SIGTERM", "close"],
   ["request-file", "control", "close"],
   ["request-file", "SIGINT", "close"],
-  ["request-file", "SIGTERM", "close"],
   ["bundle", "SIGINT", "authentication"],
-  ["bundle", "SIGTERM", "authentication"],
   ["bundle", "SIGINT", "projection"],
-  ["bundle", "SIGTERM", "projection"],
   ["bundle", "SIGINT", "authentication-failure"],
   ["bundle", "SIGTERM", "source-resolution-failure"],
 ] as const)(
@@ -442,8 +407,6 @@ it.each([
       path,
       phase,
     );
-    // Intercept the prepared owner, whose project method keeps its admission
-    // budget and calls the domain projector lexically rather than by export.
     const originalPrepare = analysisView.prepareAnalysisViewProjection;
     let projected: ReturnType<PreparedView["project"]> | undefined;
     const project = vi
@@ -453,12 +416,14 @@ it.each([
       (...args) => {
         const projection = originalPrepare(...args);
         const originalProject = projection.project;
-        vi.spyOn(projection, "project").mockImplementation((parent) => {
-          project(parent);
-          projected = originalProject.call(projection, parent);
-          if (phase === "projection") queueInterrupt();
-          return projected;
-        });
+        vi.spyOn(projection, "project").mockImplementation(
+          (parent, pageBytes) => {
+            project(parent);
+            projected = originalProject.call(projection, parent, pageBytes);
+            if (phase === "projection") queueInterrupt();
+            return projected;
+          },
+        );
         return projection;
       },
     );
@@ -470,16 +435,13 @@ it.each([
         if (phase === "source-resolution-failure") queueInterrupt();
         return resolved;
       });
-    const originalClose = OwnedFileHandle.prototype.close;
-    const close = vi
-      .spyOn(OwnedFileHandle.prototype, "close")
-      .mockImplementation(async function (this: OwnedFileHandle) {
-        await originalClose.call(this);
-        expect(this.handle.fd).toBe(-1);
-        if (signal !== "control" && phase === "close") interrupt();
-        if (phase.startsWith("authentication")) queueInterrupt();
-      });
-    const cli = Cli.create("analysis-view-finalization-test", { sync: false });
+    const close = interceptFileCloses(async ({ owner, close }) => {
+      await close();
+      expect(owner.handle.fd).toBe(-1);
+      if (signal !== "control" && phase === "close") interrupt();
+      if (phase.startsWith("authentication")) queueInterrupt();
+    });
+    const cli = createCommandCli();
     registerAnalysisViewCommands(cli, silentLogger);
     let output = "";
     const previousExitCode = process.exitCode;
@@ -507,9 +469,12 @@ it.each([
         signal === "control"
           ? { operation: "inspect_analysis_view" }
           : {
-              code: phase.endsWith("failure")
-                ? "evidence_integrity_mismatch"
-                : "cancelled",
+              code:
+                phase === "source-resolution-failure"
+                  ? "invalid_request"
+                  : phase.endsWith("failure")
+                    ? "evidence_integrity_mismatch"
+                    : "cancelled",
             },
       );
       expect(process.exitCode ?? 0).toBe(

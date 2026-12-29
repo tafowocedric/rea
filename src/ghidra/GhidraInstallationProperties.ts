@@ -1,31 +1,25 @@
-import { createHash } from "node:crypto";
-import type { RetainedResourceScope } from "../application/AnalysisProvider.js";
+import { classifyProviderFailure } from "../providers/classifyProviderFailure.js";
+import type { RetainedResourceScope } from "../ports/AnalysisProvider.js";
 import {
   artifactFileCompletion,
-  mapArtifactFileFailure,
   ArtifactFileCleanupFailure,
   artifactFilePrimaryFacts,
   withArtifactRegularFile,
-} from "../artifacts/ArtifactFileOperation.js";
+} from "../resources/index.js";
 import { jsonValueSchema } from "../domain/jsonValue.js";
-import {
-  RegularFileCapacityError,
-  readStableFileBytes,
-} from "../filesystem/readStableFileBytes.js";
-import { AnalysisResourceConstraintError } from "../domain/analysisErrorCore.js";
+import { readStableFileBytes } from "../filesystem/readStableFileBytes.js";
 import { fixedProducerInputAllowance } from "../domain/fixedAllowanceRemediation.js";
 import { NonRegularFileReadError } from "../filesystem/RegularFile.js";
 import { ghidraApplicationProperties } from "./GhidraInstallationPolicy.js";
-import { ghidraFileFailure } from "./GhidraFileArtifacts.js";
+import { ghidraFileDialect } from "./GhidraFileArtifacts.js";
+import { sha256Hex } from "../kernel/sha256Hex.js";
 
-/** Metadata admission budget, not a Java Properties format limit. */
-export const MAX_GHIDRA_INSTALLATION_PROPERTIES_BYTES = 1024 * 1024;
+const MAX_GHIDRA_INSTALLATION_PROPERTIES_BYTES = 1024 * 1024;
 export interface GhidraInstallationFileOptions {
   readonly resourceOwner: RetainedResourceScope;
   readonly signal?: AbortSignal;
 }
 
-/** Preserve Java's Latin-1 byte mapping and follow the caller's selected symlinks. */
 export const readGhidraInstallationProperties = async (
   path: string,
   options: GhidraInstallationFileOptions,
@@ -82,36 +76,21 @@ export const readGhidraInstallationProperties = async (
         : {
             completed_properties: {
               bytes: Buffer.byteLength(completed, "latin1"),
-              sha256: createHash("sha256")
-                .update(completed, "latin1")
-                .digest("hex"),
+              sha256: sha256Hex(completed, "latin1"),
               properties: jsonValueSchema.parse(
                 ghidraApplicationProperties(completed),
               ),
             },
           }),
     };
-    const qualified = mapArtifactFileFailure(cause, (primary) =>
-      primary instanceof RegularFileCapacityError
-        ? new AnalysisResourceConstraintError(
-            "ghidra:installation",
-            "file-size",
-            primary.message,
-            {
-              maximum_bytes: primary.maximumBytes,
-              observed_bytes: primary.observedBytes.toString(),
-            },
-            {
-              cause: primary,
-              diagnostics,
-              ...fixedProducerInputAllowance(
-                MAX_GHIDRA_INSTALLATION_PROPERTIES_BYTES,
-                "The Ghidra installation-properties read allowance",
-              ),
-            },
-          )
-        : primary,
+    throw classifyProviderFailure(
+      cause,
+      ghidraFileDialect("ghidra:installation", diagnostics, (maximumBytes) =>
+        fixedProducerInputAllowance(
+          maximumBytes,
+          "The Ghidra installation-properties read allowance",
+        ),
+      ),
     );
-    throw ghidraFileFailure(qualified, "ghidra:installation", diagnostics);
   }
 };

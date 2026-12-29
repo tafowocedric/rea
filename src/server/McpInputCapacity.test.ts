@@ -1,5 +1,8 @@
+import { parseMcpToolError as refusal } from "../../tests/fixtures/mcpToolError.js";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { expect, it, onTestFinished } from "vitest";
+import { isJSONRPCResultResponse } from "@modelcontextprotocol/server";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { ErrorEvidenceTransport } from "./ErrorEvidenceTransport.js";
 import { z } from "zod";
 import { EvidenceMcpServerCore } from "./EvidenceMcpServerCore.js";
 import { createToolResultDelivery } from "./toolResult.js";
@@ -8,7 +11,11 @@ import { evidenceSchema } from "../domain/evidence.js";
 
 const defaultElements = DEFAULT_MCP_MAX_INPUT_ELEMENTS;
 
-const fixture = async (maximum?: number, element: z.ZodType = z.unknown()) => {
+const fixture = async (
+  maximum?: number,
+  element: z.ZodType = z.unknown(),
+  responseBytes = 16_384,
+) => {
   let validations = 0;
   let calls = 0;
   const canonical = z.strictObject({ values: z.array(element) });
@@ -16,7 +23,7 @@ const fixture = async (maximum?: number, element: z.ZodType = z.unknown()) => {
     { name: "input-capacity-fixture", version: "1" },
     maximum === undefined ? {} : { maxToolInputElements: maximum },
     undefined,
-    createToolResultDelivery(16_384),
+    createToolResultDelivery(responseBytes),
   );
   server.registerTool(
     "capacity_probe",
@@ -34,7 +41,7 @@ const fixture = async (maximum?: number, element: z.ZodType = z.unknown()) => {
     async (input) => {
       calls++;
       return {
-        content: [{ type: "text", text: String(input.values.length) }],
+        content: [{ type: "text", text: JSON.stringify(input.values) }],
       };
     },
   );
@@ -53,17 +60,55 @@ const fixture = async (maximum?: number, element: z.ZodType = z.unknown()) => {
   return { client, validations: () => validations, calls: () => calls };
 };
 
-const refusal = (result: Awaited<ReturnType<Client["callTool"]>>): unknown => {
-  expect(result.isError).toBe(true);
-  const text = result.content.find((part) => part.type === "text")?.text;
-  return JSON.parse(text ?? "null");
-};
-
-it("bounds default MCP arguments before invoking their canonical validator", async () => {
-  const f = await fixture();
+const diagnostic = async (message: string, bytes?: number) => {
+  const f = await fixture(
+    undefined,
+    z.string().refine(() => false, { message }),
+    bytes,
+  );
   const result = await f.client.callTool({
     name: "capacity_probe",
-    arguments: { values: Array.from({ length: 1_024 }, () => 0) },
+    arguments: { values: ["example"] },
+  });
+  expect(f.calls()).toBe(0);
+  const { error } = refusal(result);
+  expect(error.code).toBe("resource_constraint");
+  const limits = z
+    .object({
+      diagnostic_preview: z.string(),
+      diagnostic_truncated: z.literal(true),
+      result_budget_bytes: z.number(),
+    })
+    .parse(error.details?.["reported_limits"]);
+  return { limits, used: Buffer.byteLength(JSON.stringify(result)) };
+};
+
+it.each([244, 245])(
+  "keeps whole characters at the diagnostic preview boundary after %i letters",
+  async (letters) => {
+    const prefix = "a".repeat(letters);
+    const { limits } = await diagnostic(prefix + "🌐" + "b".repeat(20_000));
+    expect(limits.diagnostic_preview).toBe(
+      "values.0: " + prefix + (letters === 244 ? "🌐" : ""),
+    );
+  },
+);
+
+it("fits the longest whole-character diagnostic prefix in a smaller reply", async () => {
+  const { limits, used } = await diagnostic("🌐".repeat(4_096), 4096);
+  expect(limits.diagnostic_preview).toMatch(/^values\.0: 🌐+$/u);
+  expect(limits.diagnostic_preview.length).toBeLessThan(256);
+  expect(used).toBeLessThanOrEqual(limits.result_budget_bytes);
+  expect(used + Buffer.byteLength("🌐")).toBeGreaterThan(
+    limits.result_budget_bytes,
+  );
+});
+
+it("refuses oversized Evidence arrays before canonical validation can expand diagnostics", async () => {
+  const f = await fixture(undefined, evidenceSchema);
+  const result = await f.client.callTool({
+    name: "capacity_probe",
+    arguments: { values: Array.from({ length: 1_024 }, () => ({})) },
   });
   expect(f.validations()).toBe(0);
   expect(f.calls()).toBe(0);
@@ -75,6 +120,16 @@ it("bounds default MCP arguments before invoking their canonical validator", asy
         operation: "capacity_probe",
         resource: "transport",
         reported_limits: { max_input_elements: defaultElements },
+        limit: {
+          control_kind: "environment",
+          environment: "REA_MCP_MAX_INPUT_ELEMENTS",
+          effective_value: defaultElements,
+          unit: "count",
+          minimum: 1,
+          maximum: Number.MAX_SAFE_INTEGER,
+          default_value: defaultElements,
+          applies_at: "next_startup",
+        },
       },
     },
   });
@@ -82,8 +137,32 @@ it("bounds default MCP arguments before invoking their canonical validator", asy
   await f.client.ping();
 });
 
-it("counts nested object members as well as array elements before validation", async () => {
+it("recognizes a nested input limit before validation regardless of SDK wording", async () => {
   const f = await fixture(8);
+  const send = ErrorEvidenceTransport.prototype.send;
+  const reply = vi.spyOn(ErrorEvidenceTransport.prototype, "send");
+  onTestFinished(() => {
+    reply.mockRestore();
+  });
+  reply.mockImplementationOnce(function (
+    this: ErrorEvidenceTransport,
+    message,
+    options,
+  ) {
+    if (!isJSONRPCResultResponse(message) || message.result["isError"] !== true)
+      throw new Error("Expected an SDK refusal");
+    return send.call(
+      this,
+      {
+        ...message,
+        result: {
+          ...message.result,
+          content: [{ type: "text", text: "Too many input values." }],
+        },
+      },
+      options,
+    );
+  });
   const result = await f.client.callTool({
     name: "capacity_probe",
     arguments: {
@@ -100,22 +179,6 @@ it("counts nested object members as well as array elements before validation", a
   });
 });
 
-it("refuses missing-field Evidence arrays before their per-field issues are allocated", async () => {
-  const f = await fixture(undefined, evidenceSchema);
-  const result = await f.client.callTool({
-    name: "capacity_probe",
-    arguments: { values: Array.from({ length: 1_024 }, () => ({})) },
-  });
-  expect(f.validations()).toBe(0);
-  expect(f.calls()).toBe(0);
-  expect(refusal(result)).toMatchObject({
-    error: {
-      code: "resource_constraint",
-      details: { reported_limits: { max_input_elements: 1_024 } },
-    },
-  });
-});
-
 it("admits the exact selected allowance without altering the values or schema", async () => {
   const f = await fixture(4);
   const result = await f.client.callTool({
@@ -123,7 +186,9 @@ it("admits the exact selected allowance without altering the values or schema", 
     arguments: { values: ["one", "two", "three"] },
   });
   expect(result.isError).not.toBe(true);
-  expect(result.content).toEqual([{ type: "text", text: "3" }]);
+  expect(result.content).toEqual([
+    { type: "text", text: '["one","two","three"]' },
+  ]);
   expect(f.validations()).toBe(1);
   expect(f.calls()).toBe(1);
   const { tools } = await f.client.listTools();

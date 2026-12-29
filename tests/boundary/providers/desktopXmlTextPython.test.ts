@@ -6,6 +6,8 @@ import { describe, expect, it } from "vitest";
 
 import type { DesktopTaskCheck } from "../../../src/domain/desktop/appTask.js";
 import { xmlView } from "../../../src/domain/desktop/stateFormats.js";
+import { elementText } from "../../../src/domain/desktop/viewPointer.js";
+import type { JsonValue } from "../../../src/domain/jsonValue.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import {
   expectSameCheckResults,
@@ -16,10 +18,8 @@ import {
   typescriptFileView,
 } from "../../support/desktopExportPython.js";
 
-/** The meeting note as AbiWord saves it, before and after its time was changed. */
 const notes = () => savedEnds("abiword", "meeting.abw");
 
-/** Writer's flyer before and after an edit split its body paragraph into runs, zipped with its mimetype. */
 const flyers = () =>
   savedEnds("libreoffice-runs", "content.xml", "flyer.odt", odtOf);
 
@@ -27,7 +27,6 @@ const NOTE = "Documents/meeting.abw";
 const PARAGRAPH = "/root/children/[name=section]/children/[name=p][@xid=3]";
 const MEETING = "The team meeting starts at 3:30 in room 4.";
 
-/** The paragraph's whole text, a time within it, and its first text node, which the edit split. */
 const NOTE_CHECKS: DesktopTaskCheck[] = [
   {
     id: "time",
@@ -87,6 +86,44 @@ const FLYER_CHECKS: DesktopTaskCheck[] = [
 const passes = (outcomes: readonly { passed: boolean }[] | undefined) =>
   outcomes?.map(({ passed }) => passed);
 
+it("keeps XML structure after prolog comments and processing instructions in both readers", async () => {
+  const files = [
+    [
+      "plan.drawio",
+      '<!-- drawing --><mxfile><diagram name="Plan"/></mxfile>',
+      "xml",
+    ],
+    ["tasks.mm", '<?layout compact?><map><node TEXT="Book"/></map>', "xml"],
+    ["plot.fkt", "<!DOCTYPE kmpdoc><!-- plot --><kmpdoc/>", "xml"],
+    ["declared.mm", '<?xml version="1.0"?><!-- title --><map/>', "xml"],
+    ["note.txt", "<?layout compact?> no document", "text"],
+    ["broken.mm", "<!-- note --><map></node>", "text"],
+    ["comment.txt", "<!-- just a comment -->", "text"],
+    [
+      "subset.mm",
+      "<!-- map --><?layout compact?><!DOCTYPE map []><map/>",
+      "text",
+    ],
+    ["range.txt", "< 5 and > 1", "text"],
+  ] as const;
+  const views = await expectSameFileViews(
+    files.map(([name, text]) => ({
+      name,
+      bytes: new TextEncoder().encode(text),
+    })),
+  );
+  expect(views.map(({ format }) => format)).toEqual(
+    files.map(([, , expected]) => expected),
+  );
+  expect(views[0]?.view).toMatchObject({
+    root: {
+      name: "mxfile",
+      children: [{ name: "diagram", attributes: { name: "Plan" } }],
+    },
+  });
+  expect(views[2]?.view).toMatchObject({ doctype: { name: "kmpdoc" } });
+});
+
 describe("XML with a DOCTYPE in the exported module", () => {
   it("reads an AbiWord document, which names its DTD, as REA does: the element tree and the declaration", async () => {
     const files = await notes();
@@ -144,6 +181,48 @@ describe("XML with a DOCTYPE in the exported module", () => {
     });
   });
 
+  it("reads text that opens with an element as XML when it is well formed, whatever the file is called, alike in both", async () => {
+    const saved = (name: string, text: string) => ({
+      name,
+      bytes: new TextEncoder().encode(text),
+    });
+    const files = [
+      saved(
+        "weekend-trip.mm",
+        '<map version="freeplane 1.7.0">\n<node TEXT="Weekend Trip" ID="ID_1"><node TEXT="Packing" ID="ID_2"/></node>\n</map>\n',
+      ),
+      saved("notes.txt", "<b>bold</b> and <i>italic</b>\n"),
+      saved("plain.txt", "  <todo><item>milk</item></todo>\n"),
+    ];
+    await expectSameFileViews(files);
+
+    const formats = await Promise.all(
+      files.map(async (file) => (await typescriptFileView(file)).format),
+    );
+    expect(formats).toEqual(["xml", "text", "xml"]);
+  });
+
+  it("reads text that opens with a DOCTYPE naming no internal subset and then an element as XML, as KmPlot's plots, alike in both", async () => {
+    const saved = (name: string, text: string) => ({
+      name,
+      bytes: new TextEncoder().encode(text),
+    });
+    const files = [
+      saved(
+        "lesson_plots.fkt",
+        '<!DOCTYPE kmpdoc>\n<kmpdoc version="4">\n    <function type="cartesian"><equation-0 step="0.05">h(x) = 2x + 1</equation-0></function>\n</kmpdoc>\n',
+      ),
+      saved("entities.fkt", '<!DOCTYPE a [<!ENTITY e "boom">]>\n<a>&e;</a>\n'),
+      saved("broken.fkt", "<!DOCTYPE a>\n<a><b></a>\n"),
+    ];
+    await expectSameFileViews(files);
+
+    const formats = await Promise.all(
+      files.map(async (file) => (await typescriptFileView(file)).format),
+    );
+    expect(formats).toEqual(["xml", "text", "text"]);
+  });
+
   it("never reads the DTD a DOCTYPE names: neither its entities nor its default attributes apply", async () => {
     const folder = await createTestTempDirectory("desktop-xml-dtd-");
     const dtd = join(folder, "a.dtd");
@@ -188,7 +267,6 @@ describe("whole-text checks in both evaluators", () => {
     ])
       expect(before?.[0]?.description).toContain(fact);
     expect(passes(after)).toEqual([true, true, false]);
-    // The first text node holds only the text before the first run.
     expect(after?.[2]?.description).toContain(
       JSON.stringify("The team meeting starts at "),
     );
@@ -206,7 +284,69 @@ describe("whole-text checks in both evaluators", () => {
 
     expect(passes(before)).toEqual([false, false, false, false]);
     expect(passes(after)).toEqual([true, true, true, false]);
-    // The value searched for is the collapsed one, " 9:30\n" read as "9:30".
     expect(after?.[1]?.description).toContain(JSON.stringify("9:30"));
+  });
+
+  it("leaves an element's text undecided where the readers dropped text from between its runs, and its attribute decided", async () => {
+    const deep = "Documents/deep.xml";
+    const paragraph = (before: string, dropped: string, after: string) => ({
+      name: "deep.xml",
+      bytes: new TextEncoder().encode(
+        `<p id="t">${before}${"<b>".repeat(65)}${dropped}${"</b>".repeat(65)}${after}</p>`,
+      ),
+    });
+    const files = [
+      paragraph("at 3", "WRONG", ":30 PM"),
+      paragraph("alpha", "zzz", "beta"),
+    ];
+    await expectSameFileViews(files);
+    const kept = await Promise.all(
+      files.map(async (file) => {
+        const { view } = await typescriptFileView(file);
+        return elementText((view as { root: JsonValue }).root);
+      }),
+    );
+    expect(kept).toEqual(["at 3:30 PM", "alphabeta"]);
+
+    const results = await expectSameCheckResults(
+      deep,
+      [
+        {
+          id: "time",
+          kind: "text_contains",
+          file: deep,
+          pointer: "/root",
+          value: "at 3:30 PM",
+        },
+        {
+          id: "word",
+          kind: "text_contains",
+          file: deep,
+          pointer: "/root",
+          value: "alphabeta",
+        },
+        {
+          id: "id",
+          kind: "text_equals",
+          file: deep,
+          pointer: "/root/attributes/id",
+          value: "t",
+        },
+      ],
+      files,
+    );
+
+    expect(results).toHaveLength(files.length);
+    for (const outcomes of results) {
+      expect(
+        outcomes.map(({ id, passed, undecided }) => [id, passed, undecided]),
+      ).toEqual([
+        ["time", false, true],
+        ["word", false, true],
+        ["id", true, undefined],
+      ]);
+      for (const { description } of outcomes)
+        expect(description).toContain(deep);
+    }
   });
 });

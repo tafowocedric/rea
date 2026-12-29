@@ -1,3 +1,10 @@
+import { createDeferred } from "../../../fixtures/deferred.js";
+import {
+  transportReplyContracts,
+  type TransportHopperClient,
+  HopperFixtureLauncher,
+  trackHopperClient,
+} from "./hopperClient.fixture.js";
 import { access } from "node:fs/promises";
 
 import { expect, it, vi } from "vitest";
@@ -5,25 +12,24 @@ import { expect, it, vi } from "vitest";
 import {
   HopperCancelledError,
   HopperProcessError,
-} from "../../../../src/domain/hopperErrors.js";
+} from "../../../../src/hopper/HopperErrors.js";
 import { HopperClient } from "../../../../src/hopper/HopperClient.js";
 import { ok } from "../../../../src/domain/result.js";
 import { ProviderRunLineage } from "../../../../src/process/ProviderRunLineage.js";
 import { waitForExit } from "../../../support/process/processFixture.js";
-import {
-  HopperFixtureLauncher,
-  trackHopperClient,
-} from "./hopperClient.fixture.js";
+import { waitFor } from "../../../support/testWait.js";
+import { expectRemoved } from "../../../support/expectRemoved.js";
 
 it("preserves a warm provider when an already cancelled caller joins", async () => {
   const launcher = new HopperFixtureLauncher();
-  const client = trackHopperClient(new HopperClient({ launcher }));
+  const client = trackHopperClient(
+    new HopperClient({ replyContracts: transportReplyContracts, launcher }),
+  );
   await expect(client.start()).resolves.toMatchObject({ ok: true });
   const controller = new AbortController();
   const reason = { source: "caller", opaque: 7 };
   controller.abort(reason);
   const joined = await client.start(controller.signal);
-  expect(joined.ok).toBe(false);
   if (joined.ok) throw new Error("Expected cancellation");
   expect(joined.error).toBeInstanceOf(HopperCancelledError);
   expect(joined.error.cause).toBe(reason);
@@ -41,7 +47,11 @@ it("preserves a warm provider when an already cancelled caller joins", async () 
 it("reports provider closure to live startup callers without cancelling their signals", async () => {
   const launcher = new HopperFixtureLauncher(undefined, "quiet", "gated");
   const client = trackHopperClient(
-    new HopperClient({ launcher, startupTimeoutMs: 10_000 }),
+    new HopperClient({
+      replyContracts: transportReplyContracts,
+      launcher,
+      startupTimeoutMs: 10_000,
+    }),
   );
   const first = new AbortController();
   const second = new AbortController();
@@ -67,6 +77,7 @@ it("retains the final caller's cleanup failure and blocks replacement until clos
   let allowCleanup = false;
   const client = trackHopperClient(
     new HopperClient({
+      replyContracts: transportReplyContracts,
       startupTimeoutMs: 10_000,
       launcher: {
         async launch(session) {
@@ -98,9 +109,7 @@ it("retains the final caller's cleanup failure and blocks replacement until clos
     await expect(access(fixture.directories[0] ?? "")).resolves.toBeUndefined();
     allowCleanup = true;
     await expect(client.close()).resolves.toEqual({ ok: true, value: null });
-    await expect(access(fixture.directories[0] ?? "")).rejects.toMatchObject({
-      code: "ENOENT",
-    });
+    await expectRemoved(fixture.directories[0]);
     await expect(client.start()).resolves.toMatchObject({ ok: true });
     expect(fixture.processes).toHaveLength(2);
   } finally {
@@ -112,22 +121,17 @@ it("retains the final caller's cleanup failure and blocks replacement until clos
 it.each([0, 1])(
   "cancels Hopper startup caller %s independently of its peer",
   async (cancelledIndex) => {
-    let entered: (() => void) | undefined;
-    let release: (() => void) | undefined;
-    const launchPending = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const launchGate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const launchPending = createDeferred<void>();
+    const launchGate = createDeferred<void>();
     const launcher = new HopperFixtureLauncher();
     const client = trackHopperClient(
       new HopperClient({
+        replyContracts: transportReplyContracts,
         startupTimeoutMs: 10_000,
         launcher: {
           async launch(session) {
-            entered?.();
-            await launchGate;
+            launchPending.resolve();
+            await launchGate.promise;
             return launcher.launch(session);
           },
         },
@@ -138,14 +142,16 @@ it.each([0, 1])(
       client.callTool("echo", { value: "live peer" }, { signal }),
     );
     try {
-      await launchPending;
-      let cancelled: Awaited<ReturnType<HopperClient["callTool"]>> | undefined;
+      await launchPending.promise;
+      let cancelled:
+        | Awaited<ReturnType<TransportHopperClient["callTool"]>>
+        | undefined;
       void waits[cancelledIndex]?.then((result) => {
         cancelled = result;
       });
       const reason = { source: "caller", opaque: cancelledIndex };
       controllers[cancelledIndex]?.abort(reason);
-      await vi.waitFor(() =>
+      await waitFor(() =>
         expect(cancelled).toMatchObject({
           ok: false,
           error: { _tag: "HopperCancelledError" },
@@ -156,7 +162,7 @@ it.each([0, 1])(
       expect(cancelled.error).toBeInstanceOf(HopperCancelledError);
       expect(cancelled.error.cause).toBe(reason);
       expect(launcher.processes).toHaveLength(0);
-      release?.();
+      launchGate.resolve();
       await expect(waits[1 - cancelledIndex]).resolves.toMatchObject({
         ok: true,
         value: { value: "live peer" },
@@ -164,7 +170,7 @@ it.each([0, 1])(
       expect(launcher.processes).toHaveLength(1);
       expect(client.isReady()).toBe(true);
     } finally {
-      release?.();
+      launchGate.resolve();
       await Promise.all(waits);
     }
   },
@@ -173,14 +179,8 @@ it.each([0, 1])(
 it.each(["cancelled", "rejected"] as const)(
   "owns Hopper final startup cleanup when lineage is %s",
   async (stage) => {
-    let entered: (() => void) | undefined;
-    let release: (() => void) | undefined;
-    const pending = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const pending = createDeferred<void>();
+    const gate = createDeferred<void>();
     const cause = new TypeError("Lineage reader rejected");
     const original = ProviderRunLineage.prototype.observe;
     const observe = vi.spyOn(ProviderRunLineage.prototype, "observe");
@@ -188,21 +188,25 @@ it.each(["cancelled", "rejected"] as const)(
       this: ProviderRunLineage,
       launch,
     ) {
-      entered?.();
-      await gate;
+      pending.resolve();
+      await gate.promise;
       if (stage === "rejected") throw cause;
       await original.call(this, launch);
     });
     const launcher = new HopperFixtureLauncher();
     const client = trackHopperClient(
-      new HopperClient({ launcher, startupTimeoutMs: 10_000 }),
+      new HopperClient({
+        replyContracts: transportReplyContracts,
+        launcher,
+        startupTimeoutMs: 10_000,
+      }),
     );
     const controller = new AbortController();
     const starting = client.start(controller.signal);
     try {
-      await pending;
+      await pending.promise;
       if (stage === "cancelled") controller.abort();
-      release?.();
+      gate.resolve();
       const result = await starting;
       expect(result).toMatchObject({
         ok: false,
@@ -216,14 +220,12 @@ it.each(["cancelled", "rejected"] as const)(
       const child = launcher.processes[0];
       if (child === undefined) throw new Error("Missing fixture process");
       expect(await waitForExit(child, 5_000)).toBe(true);
-      await expect(access(launcher.directories[0] ?? "")).rejects.toMatchObject(
-        { code: "ENOENT" },
-      );
+      await expectRemoved(launcher.directories[0]);
       expect(client.isReady()).toBe(false);
       await expect(client.start()).resolves.toMatchObject({ ok: true });
       expect(launcher.processes).toHaveLength(2);
     } finally {
-      release?.();
+      gate.resolve();
       observe.mockRestore();
       await starting.catch(() => undefined);
     }
@@ -231,36 +233,32 @@ it.each(["cancelled", "rejected"] as const)(
 );
 
 it("keeps a post-connect launcher exit ahead of cancellation during lineage finalization", async () => {
-  let entered: (() => void) | undefined;
-  let release: (() => void) | undefined;
-  const pending = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const pending = createDeferred<void>();
+  const gate = createDeferred<void>();
   const original = ProviderRunLineage.prototype.observe;
   const observe = vi.spyOn(ProviderRunLineage.prototype, "observe");
   observe.mockImplementationOnce(async function (
     this: ProviderRunLineage,
     launch,
   ) {
-    entered?.();
-    await gate;
+    pending.resolve();
+    await gate.promise;
     await original.call(this, launch);
   });
   const launcher = new HopperFixtureLauncher();
-  const client = trackHopperClient(new HopperClient({ launcher }));
+  const client = trackHopperClient(
+    new HopperClient({ replyContracts: transportReplyContracts, launcher }),
+  );
   const controller = new AbortController();
   const starting = client.start(controller.signal);
   try {
-    await pending;
+    await pending.promise;
     const child = launcher.processes[0];
     if (child === undefined) throw new Error("Missing fixture process");
     child.kill("SIGKILL");
     expect(await waitForExit(child, 5_000)).toBe(true);
     controller.abort({ source: "after launcher exit" });
-    release?.();
+    gate.resolve();
 
     const result = await starting;
     expect(result).toMatchObject({
@@ -274,7 +272,7 @@ it("keeps a post-connect launcher exit ahead of cancellation during lineage fina
       signal: "SIGKILL",
     });
   } finally {
-    release?.();
+    gate.resolve();
     await starting;
   }
 });
@@ -282,7 +280,11 @@ it("keeps a post-connect launcher exit ahead of cancellation during lineage fina
 it("keeps an unstarted client reusable after an already cancelled startup wait", async () => {
   const launcher = new HopperFixtureLauncher();
   const client = trackHopperClient(
-    new HopperClient({ launcher, startupTimeoutMs: 30_000 }),
+    new HopperClient({
+      replyContracts: transportReplyContracts,
+      launcher,
+      startupTimeoutMs: 30_000,
+    }),
   );
   const controller = new AbortController();
   controller.abort();

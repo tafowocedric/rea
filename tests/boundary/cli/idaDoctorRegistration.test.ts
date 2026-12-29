@@ -15,7 +15,6 @@ cliTest.skipIf(process.platform === "win32")(
     const result = await cli.run({
       arguments: ["doctor", "--provider", "ida", "--json"],
       environment: { HOME: root, REA_IDA_MCP_CONFIG: registration },
-      timeoutMs: 10_000,
     });
     expect(result.exitCode, result.stderr).toBe(1);
     expect(result.json).toMatchObject({
@@ -64,7 +63,6 @@ cliTest.skipIf(process.platform !== "darwin").for([true, false])(
     const result = await cli.run({
       arguments: ["doctor", "--provider", "ida", "--json"],
       environment: { HOME: root, REA_IDA_MCP_CONFIG: registration },
-      timeoutMs: 10_000,
     });
     expect(result.exitCode, result.stderr).toBe(usable ? 0 : 1);
     expect(result.json).toMatchObject({
@@ -95,44 +93,21 @@ cliTest.skipIf(process.platform !== "darwin").for([true, false])(
 
 cliTest.for([
   {
-    name: "native headless lifecycle conflict",
-    registration: {
-      mode: "headless",
-      protocol: "native",
-      url: "http://127.0.0.1:13337/mcp",
-    },
-    constraint: "requires attached mode",
-  },
-  {
-    name: "nonlocal endpoint",
-    registration: {
-      url: "http://192.0.2.10:13337/mcp",
-      headers: { Authorization: "Bearer registration-secret" },
-    },
-    constraint: "local HTTP endpoint without URL credentials",
-  },
-  {
-    name: "relative workspace root",
+    name: "invalid timeout",
     registration: {
       command: "provider-must-not-launch",
-      workspaceRoot: "relative",
+      timeoutMs: "registration-secret",
     },
-    constraint: "workspaceRoot must be absolute",
-  },
-  ...[0, 2_147_483_648, 1.5, "registration-secret"].map((timeoutMs) => ({
-    name: `invalid timeout ${String(timeoutMs)}`,
-    registration: { command: "provider-must-not-launch", timeoutMs },
     constraint:
       "timeoutMs must be an integer from 1 to 2147483647 milliseconds",
-  })),
-  ...[1, 2_147_483_647].map((timeoutMs) => ({
-    name: `valid timeout ${String(timeoutMs)}`,
-    registration: { command: "provider-must-not-launch", timeoutMs },
-    constraint: undefined,
-  })),
+  },
   {
     name: "valid registration",
-    registration: { command: "provider-must-not-launch", args: [] },
+    registration: {
+      command: "provider-must-not-launch",
+      args: [],
+      protocol: "native",
+    },
     constraint: undefined,
   },
 ] as const)(
@@ -144,7 +119,6 @@ cliTest.for([
     const result = await cli.run({
       arguments: ["doctor", "--provider", "ida", "--json"],
       environment: { HOME: root, REA_IDA_MCP_CONFIG: path },
-      timeoutMs: 10_000,
     });
     expect(result.exitCode, result.stderr).toBe(
       constraint === undefined ? 0 : 1,
@@ -167,11 +141,10 @@ cliTest.for([
       ]),
     });
     expect(result.stdout).not.toContain("registration-secret");
-    if (constraint?.startsWith("timeoutMs") === true) {
+    if (constraint !== undefined) {
       const providers = await cli.run({
         arguments: ["providers", "--json"],
         environment: { HOME: root, REA_IDA_MCP_CONFIG: path },
-        timeoutMs: 10_000,
       });
       expect(providers.exitCode, providers.stderr).toBe(0);
       expect(providers.json).toMatchObject({

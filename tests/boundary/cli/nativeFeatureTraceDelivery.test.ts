@@ -1,12 +1,15 @@
+import { serveInProcessCli } from "../../support/cli/serveInProcessCli.js";
+import { noProviderEffects } from "../../fixtures/analysisExecution.js";
+import { createCommandCli } from "../../support/cli/commandCli.js";
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Cli } from "incur";
 import pino from "pino";
 import { expect, it } from "vitest";
 import {
   createAnalysisExecution,
   type AnalysisProvider,
-} from "../../../src/application/AnalysisProvider.js";
+} from "../../../src/ports/AnalysisProvider.js";
 import { runDirectAnalysis } from "../../../src/application/DirectAnalysis.js";
 import type { DirectAnalysisDependencies } from "../../../src/application/DirectAnalysisDependencies.js";
 import { registerCoreBinaryCommands } from "../../../src/cli/coreBinaryCommands.js";
@@ -19,18 +22,10 @@ import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 
 const identity = { id: "fixture", name: "Fixture", version: "1" } as const;
-const effects = {
-  mutatesArtifact: false,
-  launchesProcess: false,
-  mayShowUi: false,
-  mayAccessNetwork: false,
-  mayWriteFilesystem: false,
-  changesPermissions: false,
-  requiresRoot: false,
-};
+const effects = noProviderEffects();
 
 const verifyReplay = async (
-  cli: ReturnType<typeof Cli.create>,
+  cli: ReturnType<typeof createCommandCli>,
   path: string,
   snapshot: string,
   root: string,
@@ -38,30 +33,20 @@ const verifyReplay = async (
   traceId: string | undefined,
 ) => {
   const output = join(root, "replay-evidence.json");
-  let stdout = "";
-  await cli.serve(
-    [
-      "trace",
-      path,
-      "goal",
-      "--provider",
-      "fixture",
-      "--snapshot",
-      snapshot,
-      "--detail",
-      "summary",
-      "--evidence_output",
-      output,
-      "--json",
-    ],
-    {
-      env: {},
-      stdout: (text) => {
-        stdout += text;
-      },
-      exit: () => undefined,
-    },
-  );
+  const { stdout } = await serveInProcessCli(cli, [
+    "trace",
+    path,
+    "goal",
+    "--provider",
+    "fixture",
+    "--snapshot",
+    snapshot,
+    "--detail",
+    "summary",
+    "--evidence_output",
+    output,
+    "--json",
+  ]);
   const response = JSON.parse(stdout);
   expect(response, JSON.stringify(response)).toHaveProperty("summary");
   const bundle = parseEvidenceBundle(
@@ -87,7 +72,7 @@ it.each([
     const snapshot = join(root, "snapshot.json");
     let allowProvider = true;
     await writeFile(path, "synthetic analysis database");
-    const history = createEvidence(undefined, identity, {
+    const history = createEvidence(unknownTarget("not-observed"), identity, {
       operation: "health",
       parameters: { facet: "historical-project-analysis-reports" },
       result: { origin: "caller-project" },
@@ -154,7 +139,7 @@ it.each([
       createNativeBinarySession: createSession,
       createManagedBinarySession: createSession,
     };
-    const cli = Cli.create("rea-native-trace-cli-source", { sync: false });
+    const cli = createCommandCli();
     registerCoreBinaryCommands(
       cli,
       pino({ enabled: false }),
@@ -162,33 +147,23 @@ it.each([
         runDirectAnalysis(dependencies, target, tool, args, options),
       {},
     );
-    let stdout = "";
-    await cli.serve(
-      [
-        "trace",
-        path,
-        "goal",
-        "--provider",
-        "fixture",
-        ...(replay ? ["--snapshot", snapshot] : []),
-        "--detail",
-        detail,
-        "--evidence_output",
-        output,
-        "--json",
-      ],
-      {
-        env: {},
-        stdout: (text) => {
-          stdout += text;
-        },
-        exit: () => undefined,
-      },
-    );
+    const { stdout } = await serveInProcessCli(cli, [
+      "trace",
+      path,
+      "goal",
+      "--provider",
+      "fixture",
+      ...(replay ? ["--snapshot", snapshot] : []),
+      "--detail",
+      detail,
+      "--evidence_output",
+      output,
+      "--json",
+    ]);
     const response = JSON.parse(stdout);
     if (missing) {
       expect(response).toMatchObject({
-        code: "evidence_integrity_mismatch",
+        code: "invalid_request",
         details: { reason: "missing", evidence_id: "ev_" + "a".repeat(64) },
       });
       await expect(stat(output)).rejects.toMatchObject({ code: "ENOENT" });

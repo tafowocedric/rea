@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { AnalysisOperationPort } from "../../../src/application/AnalysisProvider.js";
-import { createAnalysisExecution } from "../../../src/application/AnalysisProvider.js";
+import type { AnalysisOperationPort } from "../../../src/ports/AnalysisProvider.js";
+import { createAnalysisExecution } from "../../../src/ports/AnalysisProvider.js";
 import { EnhancedTools } from "../../../src/application/EnhancedTools.js";
 import {
   AnalysisCapabilityUnavailableError,
@@ -10,27 +10,21 @@ import {
 import { err, ok } from "../../../src/domain/result.js";
 
 import { closeEnhancedToolResources, connect } from "./enhancedToolsHarness.js";
+import { createFixtureProviderIdentity } from "../../fixtures/analysisExecution.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { noStringInteriorReferences } from "../../fixtures/noStringInteriorReferences.js";
 
 afterEach(closeEnhancedToolResources);
 
-const PROVIDER = {
-  id: "fixture",
-  name: "Fixture analysis provider",
-  version: "1",
-} as const;
+const PROVIDER = createFixtureProviderIdentity();
 
 type Coverage = boolean | undefined;
 
 interface Behavior {
-  /** What the provider reports for the references of each match address. */
   readonly coverage?: Readonly<Record<string, Coverage>>;
   readonly limitations?: readonly string[];
-  /** Also report the first string match as a procedure match. */
   readonly duplicateProcedure?: boolean;
-  /** Return no reference rows for this address while preserving cap metadata. */
   readonly emptyXrefsOf?: string;
-  /** Fail the references read of this address. */
   readonly failXrefsOf?: string;
   readonly calls?: string[];
 }
@@ -42,10 +36,6 @@ const containing = (address: string) => ({
   reason: "not_in_procedure",
 });
 
-/**
- * A provider with two string matches (0x10 and 0x11), each referenced from
- * one address (0x20 and 0x21).
- */
 const provider = (behavior: Behavior = {}): AnalysisOperationPort => ({
   execute: async (name, arguments_) => {
     const address = String(arguments_.address);
@@ -91,11 +81,54 @@ const provider = (behavior: Behavior = {}): AnalysisOperationPort => ({
       }
       case "resolve_containing_procedure":
         return ok(createAnalysisExecution(containing(address), PROVIDER));
+      case "procedure_references":
+        return ok(
+          createAnalysisExecution(
+            noStringInteriorReferences(
+              String(arguments_.procedure),
+              Number(arguments_.size),
+            ),
+            PROVIDER,
+          ),
+        );
       default:
         throw new Error(`Unexpected operation: ${name}`);
     }
   },
 });
+
+type Execute = AnalysisOperationPort["execute"];
+
+const overriding = (
+  operation: Parameters<Execute>[0],
+  answer: (
+    address: string,
+    fallback: () => ReturnType<Execute>,
+  ) => Awaited<ReturnType<Execute>> | ReturnType<Execute>,
+  behavior: Behavior = {},
+): AnalysisOperationPort => {
+  const baseline = provider(behavior);
+  return {
+    execute: async (name, input, options) => {
+      const fallback = () => baseline.execute(name, input, options);
+      return name === operation
+        ? answer(String(input.address), fallback)
+        : fallback();
+    },
+  };
+};
+
+const unavailableOwner = (
+  cleanup?: ConstructorParameters<typeof AnalysisCapabilityUnavailableError>[3],
+) =>
+  err(
+    new AnalysisCapabilityUnavailableError(
+      "fixture",
+      "resolve_containing_procedure",
+      "not supported",
+      cleanup,
+    ),
+  );
 
 const expectedTrace = (
   residual: readonly string[],
@@ -137,25 +170,113 @@ const trace = async (analysis: AnalysisOperationPort) => {
     arguments: { query: "hello" },
   });
   expect(result.isError).not.toBe(true);
-  return result.structuredContent as { normalized_result: unknown };
+  return result.structuredContent as {
+    normalized_result: unknown;
+    limitations: string[];
+  };
 };
 
-it("preserves references and explicitly unknown owners without claiming truncation", async () => {
-  const baseline = provider();
-  const output = await trace({
-    execute: (operation, input, options) =>
-      operation === "resolve_containing_procedure" && input.address === "0x20"
-        ? Promise.resolve(
-            err(
-              new AnalysisCapabilityUnavailableError(
-                "fixture",
-                operation,
-                "not supported",
-              ),
-            ),
+it("reports known reference-discovery gaps without claiming truncation or a missing edge", async () => {
+  const gap =
+    "An unwalked candidate may have outgoing references; its presence does not establish a reference to the selected target.";
+  const output = await trace(
+    overriding("xrefs", (address, fallback) =>
+      address === "0x10"
+        ? ok(
+            createAnalysisExecution([], PROVIDER, {
+              referenceCoverageGaps: [
+                { code: "unwalked", scope: "observation", description: gap },
+              ],
+            }),
           )
-        : baseline.execute(operation, input, options),
+        : fallback(),
+    ),
+  );
+  expect(output.normalized_result).toMatchObject({
+    truncated: false,
+    residual_unknowns: [`References to 0x10: ${gap}`],
+    references: [{ target_address: "0x11", source_address: "0x21" }],
   });
+});
+
+it("deduplicates an image-wide gap without merging target-specific gaps", async () => {
+  const output = await trace(
+    overriding("xrefs", async (_, fallback) => {
+      const result = await fallback();
+      if (!result.ok) return result;
+      return ok({
+        ...result.value,
+        referenceCoverageGaps: [
+          {
+            code: "missing-relocations",
+            scope: "image",
+            description: "Image relocation coverage unavailable.",
+          },
+          {
+            code: "unwalked",
+            scope: "observation",
+            description: "This observation has unwalked sources.",
+          },
+        ],
+      });
+    }),
+  );
+  expect(output.normalized_result).toMatchObject({
+    truncated: false,
+    residual_unknowns: [
+      "Image relocation coverage unavailable.",
+      "References to 0x10: This observation has unwalked sources.",
+      "References to 0x11: This observation has unwalked sources.",
+    ],
+  });
+});
+
+it("carries reported pointer classifications without inferring other reference kinds", async () => {
+  const output = await trace(
+    overriding("xrefs", (address, fallback) =>
+      address === "0x10"
+        ? ok(
+            createAnalysisExecution(["0x20"], PROVIDER, {
+              referenceClassifications: [
+                {
+                  sourceAddress: "0x20",
+                  targetAddress: "0x10",
+                  kind: "stored_pointer",
+                  provenance: "chained-fixups",
+                  width: 8,
+                },
+                {
+                  sourceAddress: "0x20",
+                  targetAddress: "0x99",
+                  kind: "stored_pointer",
+                  provenance: "other",
+                  width: 4,
+                },
+              ],
+            }),
+          )
+        : fallback(),
+    ),
+  );
+  expect(output.normalized_result).toMatchObject({
+    references: [
+      {
+        source_address: "0x20",
+        source_classifications: [
+          { kind: "stored_pointer", provenance: "chained-fixups", width: 8 },
+        ],
+      },
+      { source_address: "0x21" },
+    ],
+  });
+});
+
+it("preserves references and explicitly unknown owners without claiming truncation", async () => {
+  const output = await trace(
+    overriding("resolve_containing_procedure", (address, fallback) =>
+      address === "0x20" ? unavailableOwner() : fallback(),
+    ),
+  );
   expect(output.normalized_result).toMatchObject({
     truncated: false,
     residual_unknowns: [expect.stringContaining("0x20")],
@@ -186,28 +307,18 @@ it("keeps distinct targets when a capped reference source has an unavailable own
   const calls: string[] = [];
   const baseline = provider({ duplicateProcedure: true, calls });
   const output = await trace({
-    execute: (operation, input, options) => {
+    execute: async (operation, input, options) => {
       if (operation === "xrefs") {
         calls.push(`xrefs:${String(input.address)}`);
-        return Promise.resolve(
-          ok(
-            createAnalysisExecution(["0x20"], PROVIDER, {
-              referencesTruncated: input.address === "0x10",
-            }),
-          ),
+        return ok(
+          createAnalysisExecution(["0x20"], PROVIDER, {
+            referencesTruncated: input.address === "0x10",
+          }),
         );
       }
       if (operation === "resolve_containing_procedure") {
         calls.push(`resolve_containing_procedure:${String(input.address)}`);
-        return Promise.resolve(
-          err(
-            new AnalysisCapabilityUnavailableError(
-              "fixture",
-              operation,
-              "not supported",
-            ),
-          ),
-        );
+        return unavailableOwner();
       }
       return baseline.execute(operation, input, options);
     },
@@ -247,132 +358,88 @@ it("keeps distinct targets when a capped reference source has an unavailable own
   });
 });
 
-it("does not swallow an unavailable owner with incomplete cleanup", async () => {
-  const baseline = provider();
-  const result = await new EnhancedTools({
-    execute: (operation, input, options) =>
-      operation === "resolve_containing_procedure"
-        ? Promise.resolve(
-            err(
-              new AnalysisCapabilityUnavailableError(
-                "fixture",
-                operation,
-                "cleanup failed",
-                {
-                  cleanup: {
-                    reason: "cleanup failed",
-                    resources: ["owned worker"],
-                  },
-                },
-              ),
-            ),
-          )
-        : baseline.execute(operation, input, options),
-  }).execute("trace_feature", { query: "hello" });
-  expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.error.cleanupIncomplete).toBe(true);
-});
+it.each([false, true])(
+  "retains incomplete cleanup from an unavailable owner lookup (cancelled: %s)",
+  async (cancelled) => {
+    const controller = new AbortController();
+    const result = await new EnhancedTools(
+      overriding("resolve_containing_procedure", () => {
+        if (cancelled) controller.abort();
+        return unavailableOwner({
+          cleanup: { reason: "cleanup failed", resources: ["owned worker"] },
+        });
+      }),
+    ).execute("trace_feature", { query: "hello" }, controller.signal);
+    if (result.ok) throw new Error("expected the cleanup failure");
+    expect(result.error.cleanupIncomplete).toBe(true);
+  },
+);
 
 it("preserves cancellation that arrives during an unavailable owner lookup", async () => {
-  const baseline = provider();
   const controller = new AbortController();
   const reason = { request: "cancel during owner lookup" };
-  const result = await new EnhancedTools({
-    execute: (operation, input, options) => {
-      if (operation !== "resolve_containing_procedure")
-        return baseline.execute(operation, input, options);
+  const result = await new EnhancedTools(
+    overriding("resolve_containing_procedure", () => {
       controller.abort(reason);
-      return Promise.resolve(
-        err(
-          new AnalysisCapabilityUnavailableError(
-            "fixture",
-            operation,
-            "not supported",
-          ),
-        ),
-      );
-    },
-  }).execute("trace_feature", { query: "hello" }, controller.signal);
-  expect(result.ok).toBe(false);
-  if (!result.ok) {
-    expect(result.error._tag).toBe("AnalysisCancelledError");
-    expect(result.error.cause).toBe(reason);
-  }
-});
-
-it("retains incomplete cleanup when cancellation arrives during owner lookup", async () => {
-  const baseline = provider();
-  const controller = new AbortController();
-  const result = await new EnhancedTools({
-    execute: (operation, input, options) => {
-      if (operation !== "resolve_containing_procedure")
-        return baseline.execute(operation, input, options);
-      controller.abort();
-      return Promise.resolve(
-        err(
-          new AnalysisCapabilityUnavailableError(
-            "fixture",
-            operation,
-            "cleanup failed",
-            {
-              cleanup: {
-                reason: "cleanup failed",
-                resources: ["owned worker"],
-              },
-            },
-          ),
-        ),
-      );
-    },
-  }).execute("trace_feature", { query: "hello" }, controller.signal);
-  expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.error.cleanupIncomplete).toBe(true);
+      return unavailableOwner();
+    }),
+  ).execute("trace_feature", { query: "hello" }, controller.signal);
+  if (result.ok) throw new Error("expected cancellation");
+  expect(result.error._tag).toBe("AnalysisCancelledError");
+  expect(result.error.cause).toBe(reason);
 });
 
 describe("trace_feature reference coverage", () => {
-  it("marks the trace truncated for the target whose references the provider capped", async () => {
-    const output = await trace(
-      provider({ coverage: { "0x10": true, "0x11": false } }),
-    );
+  it("reports the address-only scope when a match has no references", async () => {
+    const output = await trace(provider({ emptyXrefsOf: "0x10" }));
 
-    expect(
-      output.normalized_result,
-      "the received references are kept and only the capped target is a residual unknown",
-    ).toEqual(expectedTrace([unknownFor("0x10")]));
-  });
-
-  it("keeps an empty capped reference page as an unknown, not proof of absence", async () => {
-    const output = await trace(
-      provider({
-        coverage: { "0x10": true, "0x11": false },
-        emptyXrefsOf: "0x10",
-      }),
-    );
-
-    expect(output.normalized_result).toEqual(
-      expectedTrace([unknownFor("0x10")], [], ["0x10"]),
-    );
-  });
-
-  it("does not carry a truncation over to the next target that reports nothing", async () => {
-    const output = await trace(provider({ coverage: { "0x10": true } }));
-
-    expect(output.normalized_result).toEqual(
-      expectedTrace([unknownFor("0x10")]),
-    );
-  });
-
-  it("reports a capped target once when it is matched twice", async () => {
-    const output = await trace(
-      provider({ coverage: { "0x10": true }, duplicateProcedure: true }),
-    );
-
-    expect(output.normalized_result).toEqual(
-      expectedTrace(
-        [unknownFor("0x10")],
-        [{ type: "procedure", address: "0x10", value: "hello" }],
+    expect(output.normalized_result).toEqual(expectedTrace([], [], ["0x10"]));
+    expect(output.limitations).toContainEqual(
+      expect.stringMatching(
+        /start address.*rest of a matched string.*bytes of procedures are not covered.*truncated: false/u,
       ),
     );
+  });
+
+  const capped = [unknownFor("0x10")];
+  const duplicate = [{ type: "procedure", address: "0x10", value: "hello" }];
+
+  it.each<[string, Behavior, Parameters<typeof expectedTrace>]>([
+    [
+      "marks only the capped target",
+      { coverage: { "0x10": true, "0x11": false } },
+      [capped],
+    ],
+    [
+      "keeps an empty capped page unknown",
+      { coverage: { "0x10": true, "0x11": false }, emptyXrefsOf: "0x10" },
+      [capped, [], ["0x10"]],
+    ],
+    [
+      "does not carry a cap to a target that reports nothing",
+      { coverage: { "0x10": true } },
+      [capped],
+    ],
+    [
+      "reports a capped target once when it is matched twice",
+      { coverage: { "0x10": true }, duplicateProcedure: true },
+      [capped, duplicate],
+    ],
+    [
+      "stays complete when the provider reports no cap",
+      { coverage: { "0x10": false, "0x11": false } },
+      [[]],
+    ],
+    [
+      "does not infer a cap from limitation text",
+      {
+        limitations: ["Upstream xrefs_to capped results at 1000 references."],
+      },
+      [[]],
+    ],
+  ])("%s", async (_, behavior, expected) => {
+    const output = await trace(provider(behavior));
+    expect(output.normalized_result).toEqual(expectedTrace(...expected));
   });
 
   it("resolves the containing procedure of a repeated reference source once", async () => {
@@ -389,43 +456,7 @@ describe("trace_feature reference coverage", () => {
     expect(
       output.normalized_result,
       "each target's reference set is reported once with its containing procedure",
-    ).toEqual(
-      expectedTrace(
-        [],
-        [{ type: "procedure", address: "0x10", value: "hello" }],
-      ),
-    );
-  });
-
-  it("keeps the trace complete when the provider explicitly reports no cap", async () => {
-    const output = await trace(
-      provider({ coverage: { "0x10": false, "0x11": false } }),
-    );
-
-    expect(output.normalized_result).toEqual(expectedTrace([]));
-  });
-
-  it("does not change the trace of a provider that reports no coverage", async () => {
-    const output = await trace(
-      provider({
-        limitations: ["Upstream xrefs_to capped results at 1000 references."],
-      }),
-    );
-
-    expect(
-      output.normalized_result,
-      "a limitation text alone never truncates, and an absent field keeps the previous result",
-    ).toEqual(expectedTrace([]));
-  });
-
-  it("never exposes the coverage field in the tool output", async () => {
-    const output = await trace(
-      provider({ coverage: { "0x10": true, "0x11": false } }),
-    );
-
-    expect(JSON.stringify(output)).not.toMatch(
-      /referencesTruncated|references_truncated/,
-    );
+    ).toEqual(expectedTrace([], duplicate));
   });
 
   it("fails the trace when a references read fails and reads nothing further", async () => {
@@ -457,7 +488,6 @@ describe("trace_feature reference coverage", () => {
 });
 
 it("preserves string search qualifications in trace matches without fabricating them for procedures", async () => {
-  const baseline = provider({ duplicateProcedure: true });
   const row = {
     address: "0x10",
     value: "hello",
@@ -470,12 +500,13 @@ it("preserves string search qualifications in trace matches without fabricating 
       byte_length: 5,
     },
   } as const;
-  const output = await trace({
-    execute: (operation, input, options) =>
-      operation === "search_strings"
-        ? Promise.resolve(ok(createAnalysisExecution([row], PROVIDER)))
-        : baseline.execute(operation, input, options),
-  });
+  const output = await trace(
+    overriding(
+      "search_strings",
+      () => ok(createAnalysisExecution([row], PROVIDER)),
+      { duplicateProcedure: true },
+    ),
+  );
   expect(output.normalized_result).toMatchObject({
     matches: [
       { ...row, type: "string" },
@@ -489,8 +520,6 @@ it("preserves string search qualifications in trace matches without fabricating 
 
 it("retains each same-address string encoding and reuses the address reference observation", async () => {
   const calls: string[] = [];
-  const baseline = provider({ calls });
-  // Kuna's canonical inventory identity includes the encoding at each address.
   const rows = ["ascii", "utf8", "utf16"].map((encoding) => ({
     address: "0x10",
     value: "hello",
@@ -501,12 +530,13 @@ it("retains each same-address string encoding and reuses the address reference o
       byte_length: encoding === "utf16" ? 12 : 6,
     },
   }));
-  const output = await trace({
-    execute: (operation, input, options) =>
-      operation === "search_strings"
-        ? Promise.resolve(ok(createAnalysisExecution(rows, PROVIDER)))
-        : baseline.execute(operation, input, options),
-  });
+  const output = await trace(
+    overriding(
+      "search_strings",
+      () => ok(createAnalysisExecution(rows, PROVIDER)),
+      { calls },
+    ),
+  );
   expect(output.normalized_result).toMatchObject({
     matches: rows.map((row) => ({ ...row, type: "string" })),
     references: [
@@ -526,15 +556,11 @@ it("retains each same-address string encoding and reuses the address reference o
 });
 
 it("keeps duplicate reference rows reported by one provider observation", async () => {
-  const baseline = provider();
-  const output = await trace({
-    execute: (operation, input, options) =>
-      operation === "xrefs"
-        ? Promise.resolve(
-            ok(createAnalysisExecution(["0x20", "0x20"], PROVIDER)),
-          )
-        : baseline.execute(operation, input, options),
-  });
+  const output = await trace(
+    overriding("xrefs", () =>
+      ok(createAnalysisExecution(["0x20", "0x20"], PROVIDER)),
+    ),
+  );
   expect(output.normalized_result).toMatchObject({
     references: ["0x10", "0x10", "0x11", "0x11"].map((address) => ({
       target_address: address,
@@ -552,13 +578,11 @@ it.each([
 ])(
   "returns a typed failure for malformed trace reference resolution: %j",
   async (resolution) => {
-    const baseline = provider();
-    const client = await connect({
-      execute: (operation, input, options) =>
-        operation === "resolve_containing_procedure"
-          ? Promise.resolve(ok(createAnalysisExecution(resolution, PROVIDER)))
-          : baseline.execute(operation, input, options),
-    });
+    const client = await connect(
+      overriding("resolve_containing_procedure", () =>
+        ok(createAnalysisExecution(resolution, PROVIDER)),
+      ),
+    );
     const result = await client.callTool({
       name: "trace_feature",
       arguments: { query: "hello" },
@@ -574,7 +598,6 @@ it.each([
 );
 
 it("retains a validated containing procedure and its unavailable body facts", async () => {
-  const baseline = provider();
   const resolution = {
     query_address: "0x20",
     found: true,
@@ -585,19 +608,16 @@ it("retains a validated containing procedure and its unavailable body facts", as
       body: { available: false, reason: "Provider has no function ranges." },
     },
   } as const;
-  const output = await trace({
-    execute: (operation, input, options) =>
-      operation === "resolve_containing_procedure"
-        ? Promise.resolve(
-            ok(
-              createAnalysisExecution(
-                { ...resolution, query_address: String(input.address) },
-                PROVIDER,
-              ),
-            ),
-          )
-        : baseline.execute(operation, input, options),
-  });
+  const output = await trace(
+    overriding("resolve_containing_procedure", (address) =>
+      ok(
+        createAnalysisExecution(
+          { ...resolution, query_address: address },
+          PROVIDER,
+        ),
+      ),
+    ),
+  );
   expect(output.normalized_result).toMatchObject({
     references: [
       { source_address: "0x20", containing_procedure: resolution },

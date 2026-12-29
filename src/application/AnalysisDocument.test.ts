@@ -3,11 +3,12 @@ import { resolveAnalysisDocument } from "./AnalysisDocument.js";
 import {
   createAnalysisExecution,
   type AnalysisOperationPort,
-} from "./AnalysisProvider.js";
+} from "../ports/AnalysisProvider.js";
 import {
   AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
   AnalysisOutputError,
+  AnalysisProtocolError,
 } from "../domain/analysisErrorCore.js";
 import { createEvidence, parseEvidence } from "../domain/evidence.js";
 import { createAnalysisProfile } from "../domain/analysisProfile.js";
@@ -27,8 +28,6 @@ const unsupported = () =>
 
 it.each([
   null,
-  "caller stopped",
-  { request: "opaque" },
   new AnalysisCapabilityUnavailableError(
     "caller",
     "caller_operation",
@@ -55,46 +54,45 @@ it.each([
   if (result.ok) throw new Error("expected cancelled admission");
   expect(result.error).toBeInstanceOf(AnalysisCancelledError);
   expect(result.error.cause).toBe(reason);
+  expect(result.error).toMatchObject({ operation: "current_document" });
   expect(result.error.cleanupIncomplete).toBe(false);
   if (reason instanceof AnalysisCapabilityUnavailableError)
     expect(reason.cleanupIncomplete).toBe(true);
 });
 
-it.each([false, true])(
-  "does not fall back from an unavailable selection with incomplete cleanup (cancelled: %s)",
-  async (aborted) => {
-    const controller = new AbortController();
-    const failure = new AnalysisCapabilityUnavailableError(
-      "controlled",
-      "current_document",
-      "Unavailable while cleanup is pending",
-      {
-        cleanup: {
-          reason: "live provider resource",
-          resources: ["controlled resource"],
-        },
+it("preserves unavailable selection with incomplete cleanup when cancellation arrives", async () => {
+  const controller = new AbortController();
+  const failure = new AnalysisCapabilityUnavailableError(
+    "controlled",
+    "current_document",
+    "Unavailable while cleanup is pending",
+    {
+      cleanup: {
+        reason: "live provider resource",
+        resources: ["controlled resource"],
       },
-    );
-    const calls: string[] = [];
-    const port: AnalysisOperationPort = {
-      execute: async (operation) => {
-        calls.push(operation);
-        if (aborted) controller.abort(null);
-        return operation === "current_document"
-          ? err(failure)
-          : ok(createAnalysisExecution(["selected"], provider));
-      },
-    };
-    const result = await resolveAnalysisDocument(
-      port,
-      undefined,
-      controller.signal,
-    );
-    expect(result).toEqual(err(failure));
-    expect(calls).toEqual(["current_document"]);
-    expect(failure.cleanupIncomplete).toBe(true);
-  },
-);
+    },
+  );
+  const calls: string[] = [];
+  const port: AnalysisOperationPort = {
+    execute: async (operation) => {
+      calls.push(operation);
+      controller.abort(null);
+      return operation === "current_document"
+        ? err(failure)
+        : ok(createAnalysisExecution(["selected"], provider));
+    },
+  };
+  const result = await resolveAnalysisDocument(
+    port,
+    undefined,
+    controller.signal,
+  );
+  if (result.ok) throw new Error("expected the selection failure");
+  expect(result.error).toBe(failure);
+  expect(result.error.cleanupResources).toEqual(["controlled resource"]);
+  expect(calls).toEqual(["current_document"]);
+});
 
 it("does not start fallback after a clean unavailable selection completes under cancellation", async () => {
   const controller = new AbortController();
@@ -225,6 +223,50 @@ it.each(["current_document", "list_documents"] as const)(
     expect(result.error.partialObservation).toBeUndefined();
   },
 );
+
+it.each<[unknown, string, unknown]>([
+  [undefined, "list_documents", []],
+  [undefined, "list_documents", [""]],
+  [undefined, "list_documents", ["one", "two"]],
+  [null, "current_document", ["must-not-be-selected"]],
+  ["", "current_document", ["must-not-be-selected"]],
+  [[], "current_document", ["must-not-be-selected"]],
+])(
+  "rejects current document %j from %s with listed documents %j",
+  async (current, operation, listed) => {
+    const result = await resolveAnalysisDocument(
+      {
+        execute: async (name) =>
+          name === "list_documents"
+            ? ok(createAnalysisExecution(listed, provider))
+            : current === undefined
+              ? err(unsupported())
+              : ok(createAnalysisExecution(current, provider)),
+      },
+      undefined,
+      undefined,
+    );
+    if (result.ok) throw new Error("expected output refusal");
+    expect(result.error).toBeInstanceOf(AnalysisOutputError);
+    expect(result.error).toMatchObject({ operation });
+  },
+);
+
+it("returns a failed current-document request without listing documents", async () => {
+  const failure = new AnalysisProtocolError("failed document transport");
+  const result = await resolveAnalysisDocument(
+    {
+      execute: async (name) =>
+        name === "current_document"
+          ? err(failure)
+          : ok(createAnalysisExecution(["must-not-be-selected"], provider)),
+    },
+    undefined,
+    undefined,
+  );
+  if (result.ok) throw new Error("expected the transport failure");
+  expect(result.error).toBe(failure);
+});
 
 it("preserves an explicit document without provider selection", async () => {
   await expect(

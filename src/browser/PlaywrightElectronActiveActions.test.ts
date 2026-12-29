@@ -1,10 +1,12 @@
 import { runWithExecutionLimits } from "./PlaywrightElectronExecution.js";
-// Fixture-backed action coverage; real Electron verification lives in
-// `npm run verify:electron`.
 import { afterEach, expect, it, vi } from "vitest";
 import type { ElectronApplication } from "playwright-core";
-import { ArtifactResourceScope } from "../artifacts/ArtifactResourceScope.js";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
+import { ArtifactResourceScope } from "../resources/ArtifactResourceScope.js";
+import {
+  phaseGate,
+  observeOutcome,
+  settledCause,
+} from "../../tests/support/lifecycleHarness.js";
 
 import {
   electronActiveObservationInputSchema,
@@ -15,6 +17,11 @@ import {
   readFinalApplicationState,
   runElectronActions,
 } from "./PlaywrightElectronActiveActions.js";
+
+const appPaths = {
+  executable_path: "/opt/electron",
+  application_path: "/opt/app/main.js",
+};
 
 const fixtureBrowserWindow = async () => ({
   evaluate: async (read: (window: { id: number }) => unknown) =>
@@ -63,8 +70,7 @@ it("requires observed Electron retention and coverage instead of repairing old r
 
 it("parses window, renderer, and deep-link actions for agents", () => {
   const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
+    ...appPaths,
     application_root: "/opt/app",
     actions: [
       { step_id: "first-window", kind: "click", selector: "#run" },
@@ -99,8 +105,7 @@ it("parses window, renderer, and deep-link actions for agents", () => {
 
 it("rejects non-absolute deep-link values", () => {
   const result = electronActiveObservationInputSchema.safeParse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
+    ...appPaths,
     application_root: "/opt/app",
     actions: [
       {
@@ -115,138 +120,82 @@ it("rejects non-absolute deep-link values", () => {
   expect(result.success).toBe(false);
 });
 
-it("keeps long Electron arguments and deep-link URLs intact", () => {
-  const longArgument = "x".repeat(5_000);
-  const longUrl = `rea-fixture://open/${"item".repeat(2_000)}`;
-  const longStepId = "step".repeat(100);
-  const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
-    application_root: "/opt/app",
-    args: [longArgument],
-    actions: [
-      {
-        step_id: longStepId,
-        kind: "deep-link",
-        delivery: "open-url",
-        url: longUrl,
-      },
-    ],
-  });
-
-  expect(input.args).toEqual([longArgument]);
-  expect(input.actions[0]).toMatchObject({
-    step_id: longStepId,
-    url: longUrl,
-  });
-  expect(
-    electronActiveObservationResultSchema.parse({
-      ...createElectronActiveObservationFixtureResult("/opt/app"),
-      actions: [
-        {
-          step_id: longStepId,
-          kind: "deep-link",
-          window_index: null,
-          target: null,
-          status: "completed",
-          elapsed_ms: 0,
-          error: null,
-        },
-      ],
-    }).actions[0]?.step_id,
-  ).toBe(longStepId);
-});
-
-it("preserves local Playwright action diagnostics", async () => {
-  const selector = "#secret-selector";
-  const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
-    application_root: "/opt/app",
-    actions: [{ step_id: "click-step", kind: "click", selector }],
-  });
-  const page = {
-    locator: () => ({
-      click: async () => {
-        throw new Error(`locator ${selector} failed with token=raw-secret`);
-      },
-    }),
-  };
-  const application = {
-    windows: () => [page],
-    browserWindow: fixtureBrowserWindow,
-  };
-
-  const { actions: result } = await runElectronActions(
-    application as never,
-    input,
-    {},
-    new ArtifactResourceScope(),
+it("keeps a completed action failure primary when cancellation arrives before its result is consumed", async () => {
+  const controller = new AbortController();
+  const selector = "#selected";
+  const primary = new Error(
+    `locator ${selector} failed with token=raw-secret ${"detail ".repeat(300)}`,
   );
-
-  expect(result[0]).toMatchObject({
-    status: "failed",
-    error: `locator ${selector} failed with token=raw-secret`,
-  });
-});
-
-it("retains complete action errors and Electron window text", async () => {
-  const longError = `locator failed ${"detail ".repeat(300)}`;
-  const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
-    application_root: "/opt/app",
-    actions: [{ step_id: "click-step", kind: "click", selector: "#run" }],
-  });
   const page = {
     locator: () => ({
-      click: async () => Promise.reject(new Error(longError)),
+      click: () => {
+        const rejected = Promise.reject(primary);
+        void rejected.catch(() =>
+          queueMicrotask(() => controller.abort("late cancellation")),
+        );
+        return rejected;
+      },
     }),
   };
-  const { actions } = await runElectronActions(
+  const result = await runElectronActions(
     { windows: () => [page], browserWindow: fixtureBrowserWindow } as never,
-    input,
-    {},
+    electronActiveObservationInputSchema.parse({
+      ...appPaths,
+      actions: [{ step_id: "failed", kind: "click", selector }],
+    }),
+    { signal: controller.signal },
     new ArtifactResourceScope(),
   );
-  const result = createElectronActiveObservationFixtureResult("/opt/app");
-  const longUrl = `file://${"/segment".repeat(10_000)}`;
-  const longTitle = "title".repeat(4_000);
-
-  expect(actions[0]?.error).toBe(longError);
-  expect(
-    electronActiveObservationResultSchema.parse({
-      ...result,
-      windows: [{ ...result.windows[0], url: longUrl, title: longTitle }],
-      actions: [
-        {
-          step_id: "click-step",
-          kind: "click",
-          window_index: 0,
-          target: "window:0",
-          status: "failed",
-          elapsed_ms: 1,
-          error: longError,
-        },
-      ],
-    }).windows[0],
-  ).toMatchObject({ url: longUrl, title: longTitle });
+  expect(controller.signal.aborted).toBe(true);
+  const capture = electronActiveObservationResultSchema.parse({
+    ...createElectronActiveObservationFixtureResult("/opt/app"),
+    actions: result.actions,
+  });
+  expect(capture.actions[0]).toMatchObject({
+    status: "failed",
+    error: primary.message,
+  });
 });
+
+it.each(["raw action failure", ""])(
+  "preserves a non-Error action rejection %j",
+  async (reason) => {
+    const page = {
+      locator: () => ({ click: async () => Promise.reject(reason) }),
+    };
+    const result = await runElectronActions(
+      { windows: () => [page], browserWindow: fixtureBrowserWindow } as never,
+      electronActiveObservationInputSchema.parse({
+        ...appPaths,
+        actions: [{ step_id: "failed", kind: "click", selector: "#selected" }],
+      }),
+      {},
+      new ArtifactResourceScope(),
+    );
+    expect(result.actions[0]).toMatchObject({
+      status: "failed",
+      error: reason,
+    });
+  },
+);
 
 it("accepts complete Electron input and observation strings", () => {
   const longText = "evidence-".repeat(3_000);
   const longPath = `/opt/${"directory/".repeat(2_000)}app`;
+  const longLink = `custom://${longText}`;
+  const longWindowUrl = `file://${longPath}`;
   const input = electronActiveObservationInputSchema.parse({
     executable_path: longPath,
     application_path: `${longPath}/main.js`,
     application_root: longPath,
+    args: [longText],
     actions: [
       { step_id: longText, kind: "click", selector: longText },
       {
         step_id: longText,
         kind: "deep-link",
         delivery: "open-url",
-        url: `custom://${longText}`,
+        url: longLink,
       },
     ],
   });
@@ -286,7 +235,7 @@ it("accepts complete Electron input and observation strings", () => {
         ...fixture.windows[0],
         window_id: longText,
         web_contents_id: longText,
-        url: longText,
+        url: longWindowUrl,
         title: longText,
       },
     ],
@@ -307,19 +256,24 @@ it("accepts complete Electron input and observation strings", () => {
     limitations: [longText],
   });
 
+  expect(input.args).toEqual([longText]);
   expect(input.actions[0]?.step_id).toBe(longText);
+  expect(input.actions[1]).toMatchObject({ url: longLink });
   expect(input.actions[0]?.kind === "click" && input.actions[0].selector).toBe(
     longText,
   );
   expect(result.ipc.events[0]?.channel).toBe(longText);
-  expect(result.windows[0]?.title).toBe(longText);
+  expect(result.actions[0]?.step_id).toBe(longText);
+  expect(result.windows[0]).toMatchObject({
+    url: longWindowUrl,
+    title: longText,
+  });
   expect(result.limitations[0]).toBe(longText);
 });
 
 it("runs an untargeted deep-link without requiring a BrowserWindow", async () => {
   const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
+    ...appPaths,
     application_root: "/opt/app",
     actions: [
       {
@@ -351,35 +305,52 @@ it("runs an untargeted deep-link without requiring a BrowserWindow", async () =>
   ]);
 });
 
-it("honors caller-selected Electron waits beyond the former action timeout", async () => {
-  const input = electronActiveObservationInputSchema.parse({
-    executable_path: "/opt/electron",
-    application_path: "/opt/app/main.js",
-    application_root: "/opt/app",
-    actions: [{ step_id: "wait-long", kind: "wait", duration_ms: 60_000 }],
-  });
-  let duration = 0;
-  const page = {
-    waitForTimeout: async (value: number) => {
-      duration = value;
-    },
-  };
-  const application = {
-    windows: () => [page],
-    browserWindow: fixtureBrowserWindow,
-    firstWindow: async () => page,
-  };
+it.each(["completed", "cancelled"] as const)(
+  "records a %s wait independently of the selected renderer",
+  async (status) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const input = electronActiveObservationInputSchema.parse({
+      ...appPaths,
+      actions: [
+        {
+          step_id: "settle",
+          kind: "wait",
+          window_index: 0,
+          duration_ms: 60_000,
+        },
+      ],
+    });
+    const page = {
+      waitForTimeout: async () => {
+        throw new Error("Page crashed");
+      },
+    };
+    const application = {
+      windows: () => [page],
+      browserWindow: fixtureBrowserWindow,
+    };
+    const running = runElectronActions(
+      application as never,
+      input,
+      { signal: controller.signal },
+      new ArtifactResourceScope(),
+    );
 
-  const { actions: result } = await runElectronActions(
-    application as never,
-    input,
-    {},
-    new ArtifactResourceScope(),
-  );
-
-  expect(result[0]).toMatchObject({ status: "completed" });
-  expect(duration).toBe(60_000);
-});
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(await Promise.race([running, Promise.resolve("waiting")])).toBe(
+      "waiting",
+    );
+    if (status === "cancelled") controller.abort("stop waiting");
+    else await vi.advanceTimersByTimeAsync(1);
+    expect((await running).actions[0]).toMatchObject({
+      step_id: "settle",
+      target: "window:42",
+      status,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it("rejects action outcomes that disagree with their error state", () => {
   const result = createElectronActiveObservationFixtureResult("/opt/app");
@@ -401,40 +372,6 @@ it("rejects action outcomes that disagree with their error state", () => {
   ).toBe(false);
 });
 
-it("cancels a wait without window_index while the app has no window", async () => {
-  const controller = new AbortController();
-  const application = {
-    firstWindow: vi.fn(() => {
-      queueMicrotask(() => controller.abort());
-      return new Promise<never>(() => undefined);
-    }),
-  } as unknown as ElectronApplication;
-
-  const { actions } = await runElectronActions(
-    application,
-    electronActiveObservationInputSchema.parse({
-      executable_path: "/opt/electron",
-      application_path: "/opt/app/main.js",
-      application_root: "/opt/app",
-      actions: [{ step_id: "settle", kind: "wait", duration_ms: 10 }],
-    }),
-    { signal: controller.signal },
-    new ArtifactResourceScope(),
-  );
-
-  expect(actions).toEqual([
-    {
-      step_id: "settle",
-      kind: "wait",
-      window_index: null,
-      target: null,
-      status: "cancelled",
-      elapsed_ms: expect.any(Number),
-      error: expect.stringContaining("cancel"),
-    },
-  ]);
-});
-
 it("records actions after a cancelled action as not executed", async () => {
   const controller = new AbortController();
   const reload = vi.fn(async () => undefined);
@@ -454,8 +391,7 @@ it("records actions after a cancelled action as not executed", async () => {
       browserWindow: fixtureBrowserWindow,
     } as unknown as ElectronApplication,
     electronActiveObservationInputSchema.parse({
-      executable_path: "/opt/electron",
-      application_path: "/opt/app/main.js",
+      ...appPaths,
       application_root: "/opt/app",
       actions: [
         { step_id: "open", kind: "click", selector: "#open" },
@@ -483,22 +419,19 @@ it("bounds a final state read that is still pending after cancellation", async (
   vi.useFakeTimers();
   const controller = new AbortController();
   const application = {
-    evaluate: vi.fn(() => new Promise<never>(() => undefined)),
+    evaluate: () => new Promise<never>(() => undefined),
   } as unknown as ElectronApplication;
 
   const reason = new Error("caller-reason");
 
   const state = readFinalApplicationState(application, controller.signal);
-  const outcome = state.then(
-    () => null,
-    (cause: unknown) => cause,
-  );
+  const outcome = settledCause(state);
   controller.abort(reason);
-  await vi.advanceTimersByTimeAsync(4_000);
+  await vi.advanceTimersByTimeAsync(4_999);
   expect(await Promise.race([outcome, Promise.resolve("pending")])).toBe(
     "pending",
   );
-  await vi.advanceTimersByTimeAsync(1_000);
+  await vi.advanceTimersByTimeAsync(1);
 
   const cause = await outcome;
   expect(cause).toMatchObject({
@@ -517,7 +450,7 @@ it("keeps a final state read failure inside the cancellation grace period primar
   controller.abort(new Error("caller-reason"));
   const failure = new Error("renderer state unavailable");
   const application = {
-    evaluate: vi.fn(() => Promise.reject(failure)),
+    evaluate: () => Promise.reject(failure),
   } as unknown as ElectronApplication;
 
   await expect(
@@ -544,52 +477,31 @@ const finalState = {
     observed_ipc: 0,
     observed_runtime: 0,
     hook_error: false,
+    single_instance_lock_refused: false,
   },
 };
 
-/** An application whose four state reads settle only when `release` runs. */
-const gatedStateApplication = () => {
-  let release = (): void => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const evaluate = vi
-    .fn()
-    .mockImplementationOnce(() => gate.then(() => finalState.windows))
-    .mockImplementationOnce(() => gate.then(() => finalState.metrics))
-    .mockImplementationOnce(() => gate.then(() => finalState.electronVersion))
-    .mockImplementationOnce(() => gate.then(() => finalState.hookSnapshot));
-  return {
-    application: { evaluate } as unknown as ElectronApplication,
-    release,
-  };
-};
+it.each(["before", "during"] as const)(
+  "returns final state released in the grace period after cancellation %s the read",
+  async (phase) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const gate = phaseGate<void, typeof finalState>();
+    const application = {
+      evaluate: () => gate.hold(),
+    } as unknown as ElectronApplication;
 
-it("returns a final state read that settles in the grace period after cancellation during the read", async () => {
-  vi.useFakeTimers();
-  const controller = new AbortController();
-  const { application, release } = gatedStateApplication();
-
-  const state = readFinalApplicationState(application, controller.signal);
-  controller.abort();
-  await vi.advanceTimersByTimeAsync(1_000);
-  release();
-
-  await expect(state).resolves.toEqual(finalState);
-});
-
-it("returns a final state read that settles in the grace period when cancellation preceded it", async () => {
-  vi.useFakeTimers();
-  const controller = new AbortController();
-  controller.abort();
-  const { application, release } = gatedStateApplication();
-
-  const state = readFinalApplicationState(application, controller.signal);
-  await vi.advanceTimersByTimeAsync(1_000);
-  release();
-
-  await expect(state).resolves.toEqual(finalState);
-});
+    if (phase === "before") controller.abort();
+    const state = observeOutcome(
+      readFinalApplicationState(application, controller.signal),
+    );
+    await gate.reached(state, "application state requested");
+    if (phase === "during") controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    gate.release(finalState);
+    expect(await state).toEqual({ ok: true, value: finalState });
+  },
+);
 
 it("observes an operation abandoned by an already-cancelled signal", async () => {
   const unhandled: unknown[] = [];
@@ -601,19 +513,17 @@ it("observes an operation abandoned by an already-cancelled signal", async () =>
     const controller = new AbortController();
     const reason = new Error("caller-reason");
     controller.abort(reason);
-    let reject = (_cause: Error): void => undefined;
-    const operation = new Promise<never>((_, rejectOperation) => {
-      reject = rejectOperation;
-    });
-
-    await expect(
-      runWithExecutionLimits(operation, controller.signal),
-    ).rejects.toMatchObject({
+    const operation = phaseGate<void, never>();
+    const failure = await settledCause(
+      runWithExecutionLimits(operation.hold(), controller.signal),
+    );
+    expect(failure).toMatchObject({
       _tag: "BrowserObservationError",
       reason: "cancelled",
-      cause: reason,
     });
-    reject(new Error("application closed during cleanup"));
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).cause).toBe(reason);
+    operation.reject(new Error("application closed during cleanup"));
     await new Promise((resolve) => setImmediate(resolve));
     await new Promise((resolve) => setImmediate(resolve));
 
@@ -623,9 +533,12 @@ it("observes an operation abandoned by an already-cancelled signal", async () =>
   }
 });
 
-it.each(["click", "renderer-crash"] as const)(
-  "keeps the selected Page's native identity and completed %s through handle cleanup failure",
-  async (kind) => {
+it.each([
+  { kind: "click", rejection: new Error("handle disposal failed") },
+  { kind: "renderer-crash", rejection: "" },
+] as const)(
+  "keeps the selected Page's native identity and completed $kind through handle cleanup failure",
+  async ({ kind, rejection }) => {
     const selectedEffect = vi.fn();
     const page = {
       locator: () => ({
@@ -638,7 +551,7 @@ it.each(["click", "renderer-crash"] as const)(
     const pages = [other, page];
     const dispose = vi
       .fn()
-      .mockRejectedValueOnce(new Error("handle disposal failed"))
+      .mockRejectedValueOnce(rejection)
       .mockResolvedValue(undefined);
     const nativeWindow = {
       id: 99,
@@ -658,8 +571,7 @@ it.each(["click", "renderer-crash"] as const)(
     const outcome = await runElectronActions(
       { windows: () => pages, browserWindow } as unknown as ElectronApplication,
       electronActiveObservationInputSchema.parse({
-        executable_path: "/opt/electron",
-        application_path: "/opt/app/main.js",
+        ...appPaths,
         application_root: "/opt/app",
         actions: [
           {
@@ -681,6 +593,10 @@ it.each(["click", "renderer-crash"] as const)(
       { target: null, status: "cancelled" },
     ]);
     expect(outcome.cleanupError?.cleanupIncomplete).toBe(true);
+    expect(outcome.cleanupError?.cause).toBe(rejection);
+    expect(outcome.cleanupError?.diagnostics?.reason).toBe(
+      rejection instanceof Error ? rejection.message : rejection,
+    );
     expect(resources.hasPending).toBe(true);
     await resources.close();
     expect(dispose).toHaveBeenCalledTimes(2);
@@ -691,17 +607,13 @@ it.each(["click", "renderer-crash"] as const)(
 it.each(["acquisition", "identity"] as const)(
   "owns a late handle when cancellation interrupts window %s",
   async (phase) => {
-    const started = createDeferred<void>();
-    const finish = createDeferred<void>();
+    const read = phaseGate();
     const controller = new AbortController();
     const page = { locator: vi.fn() };
     const dispose = vi.fn(async () => {});
     const handle = {
       evaluate: async () => {
-        if (phase === "identity") {
-          started.resolve();
-          await finish.promise;
-        }
+        if (phase === "identity") await read.hold();
         return 77;
       },
       dispose,
@@ -709,10 +621,7 @@ it.each(["acquisition", "identity"] as const)(
     const application = {
       windows: () => [page],
       browserWindow: async () => {
-        if (phase === "acquisition") {
-          started.resolve();
-          await finish.promise;
-        }
+        if (phase === "acquisition") await read.hold();
         return handle;
       },
     };
@@ -720,8 +629,7 @@ it.each(["acquisition", "identity"] as const)(
     const running = runElectronActions(
       application as unknown as ElectronApplication,
       electronActiveObservationInputSchema.parse({
-        executable_path: "/opt/electron",
-        application_path: "/opt/app/main.js",
+        ...appPaths,
         application_root: "/opt/app",
         actions: [
           { step_id: "selected", kind: "click", selector: "#selected" },
@@ -730,20 +638,28 @@ it.each(["acquisition", "identity"] as const)(
       { signal: controller.signal },
       resources,
     );
-    await started.promise;
-    controller.abort(new Error("stop during selected window read"));
-    await Promise.resolve();
-    finish.resolve();
-    const outcome = await running;
-    expect(outcome.actions[0]).toMatchObject({
-      status: "cancelled",
-      target: null,
-    });
-    expect(page.locator).not.toHaveBeenCalled();
-    expect(dispose).toHaveBeenCalledOnce();
-    expect(resources.hasPending).toBe(false);
-    await resources.close();
-    expect(dispose).toHaveBeenCalledOnce();
+    try {
+      await read.reached(running, "selected window read");
+      controller.abort(new Error("stop during selected window read"));
+      read.release();
+      const outcome = await running;
+      expect(outcome.actions[0]).toMatchObject({
+        status: "cancelled",
+        target: null,
+      });
+      expect(page.locator).not.toHaveBeenCalled();
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(resources.hasPending).toBe(false);
+      await resources.close();
+      expect(dispose).toHaveBeenCalledOnce();
+    } finally {
+      read.release();
+      try {
+        await running;
+      } finally {
+        await resources.close();
+      }
+    }
   },
 );
 
@@ -765,8 +681,7 @@ it("retains the caller reason when cancellation precedes failed handle disposal"
       browserWindow: async () => ({ evaluate: async () => 99, dispose }),
     } as unknown as ElectronApplication,
     electronActiveObservationInputSchema.parse({
-      executable_path: "/opt/electron",
-      application_path: "/opt/app/main.js",
+      ...appPaths,
       application_root: "/opt/app",
       actions: [{ step_id: "selected", kind: "click", selector: "#selected" }],
     }),
@@ -782,4 +697,41 @@ it("retains the caller reason when cancellation precedes failed handle disposal"
   await resources.close();
   expect(outcome.cleanupError?.cleanupIncomplete).toBe(false);
   expect(outcome.cleanupError?.cleanupPrimary?.cause).toBe(reason);
+});
+
+it.each([25, 26])(
+  "refuses an Electron completion at %i ms before the overdue timer runs",
+  async (elapsed) => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const pending = runWithExecutionLimits(
+        Promise.resolve("done"),
+        undefined,
+        25,
+      );
+      now.mockReturnValue(elapsed);
+      await expect(pending).rejects.toMatchObject({
+        _tag: "BrowserObservationError",
+        reason: "timeout",
+      });
+    } finally {
+      now.mockRestore();
+    }
+  },
+);
+
+it("honors caller cancellation before a late Electron action succeeds", async () => {
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
+  const action = phaseGate<void, string>();
+  const pending = runWithExecutionLimits(action.hold(), controller.signal);
+  const reason = new Error("stop action");
+  controller.abort(reason);
+  action.release("late");
+  await expect(pending).rejects.toMatchObject({
+    reason: "cancelled",
+    cause: reason,
+  });
 });

@@ -1,4 +1,8 @@
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { providerlessMcp } from "../../support/mcp/providerlessMcp.js";
+import {
+  canonicalOutputSchema,
+  withCanonicalOutputSchema,
+} from "../../fixtures/canonicalOutputSchema.js";
 import { afterAll, expect, it, onTestFinished } from "vitest";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 import { WebRuntimeService } from "../../../src/application/WebRuntimeService.js";
@@ -6,10 +10,9 @@ import { recordingWebRuntimePort } from "../../../src/application/WebRuntimeServ
 import { CdpWebRuntimeProvider } from "../../../src/browser/execution/CdpWebRuntimeProvider.js";
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { parseEvidence } from "../../../src/domain/evidence.js";
-import { createServer } from "../../../src/server/createServer.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
-import { createTestBinarySession } from "../../fixtures/binarySession.js";
+import { waitFor } from "../../support/testWait.js";
 import {
   negativeColumnScript,
   runtimeSourceA,
@@ -21,29 +24,16 @@ import {
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
+const startRuntimeMcp = () => {
+  const provider = new CdpWebRuntimeProvider();
+  onTestFinished(() => provider.close());
+  return providerlessMcp({ webRuntime: new WebRuntimeService(provider) });
+};
+
 it("advertises actual SDK schemas, instrumentation effects and session-owned inline runtime evidence", async () => {
-  const session = createTestBinarySession(() => {
-    throw new Error("Binary provider must not start");
+  const { client, session } = await providerlessMcp({
+    webRuntime: new WebRuntimeService(recordingWebRuntimePort()),
   });
-  const server = createServer(
-    { kind: "session", session },
-    {
-      webRuntime: new WebRuntimeService(recordingWebRuntimePort()),
-    },
-  );
-  const client = new Client(
-    { name: "web-runtime-contract", version: "1" },
-    { jsonSchemaValidator: schemaValidation },
-  );
-  onTestFinished(async () => {
-    await client.close();
-    await server.close();
-    await session.close();
-  });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
   const tools = (await client.listTools()).tools;
   const ajv = schemaValidation.assertions;
   const input = {
@@ -56,10 +46,12 @@ it("advertises actual SDK schemas, instrumentation effects and session-owned inl
     "inspect_web_event_listeners",
   ] as const) {
     const advertised = tools.find((tool) => tool.name === name);
-    if (advertised?.outputSchema === undefined)
+    if (advertised === undefined)
       throw new Error(`Missing advertised runtime schemas: ${name}`);
     const inputSchema: Record<string, unknown> = advertised.inputSchema;
-    const outputSchema: Record<string, unknown> = advertised.outputSchema;
+    const outputSchema: Record<string, unknown> = canonicalOutputSchema(
+      advertised.name,
+    );
     expect(ajv.validateSchema(inputSchema)).toBe(true);
     expect(ajv.validateSchema(outputSchema)).toBe(true);
     const args =
@@ -71,12 +63,11 @@ it("advertises actual SDK schemas, instrumentation effects and session-owned inl
             selector: "#selected",
           };
     expect(ajv.validate(inputSchema, args)).toBe(true);
-    const response = await client.callTool({ name, arguments: args });
+    const response = await client.callTool(
+      { name, arguments: args },
+      { toolDefinition: withCanonicalOutputSchema(advertised) },
+    );
     expect(response.isError).not.toBe(true);
-    expect(
-      ajv.validate(outputSchema, response.structuredContent),
-      JSON.stringify(ajv.errors),
-    ).toBe(true);
     const parsed = toolContract(name).outputSchema.parse(
       response.structuredContent,
     );
@@ -98,6 +89,41 @@ it("advertises actual SDK schemas, instrumentation effects and session-owned inl
   });
 });
 
+it("reports provider progress for observe_web_execution to the MCP caller", async () => {
+  const recording = recordingWebRuntimePort();
+  const { client } = await providerlessMcp({
+    webRuntime: new WebRuntimeService({
+      ...recording,
+      observeExecution: async (input, options) => {
+        await options?.progress?.report({
+          phase: "observe",
+          completed: 1,
+          total: 2,
+          message: "observation window open",
+        });
+        return recording.observeExecution(input, options);
+      },
+    }),
+  });
+  const progress: unknown[] = [];
+  const response = await client.callTool(
+    {
+      name: "observe_web_execution",
+      arguments: {
+        cdp_endpoint: "http://127.0.0.1:9222",
+        target_id: "allowed-page",
+        observation_ms: 5,
+      },
+    },
+    { onprogress: (update) => progress.push(update) },
+  );
+  expect(response.isError).not.toBe(true);
+  expect(progress).toContainEqual({
+    progress: 1,
+    message: "observe: observation window open",
+  });
+});
+
 cliTest(
   "preserves the same reconstructed runtime identity through compiled CLI and MCP evidence",
   async ({ cli }) => {
@@ -116,29 +142,8 @@ cliTest(
             }
           : undefined,
     });
-    const provider = new CdpWebRuntimeProvider();
-    const session = createTestBinarySession(() => {
-      throw new Error("Binary provider must not start");
-    });
-    const server = createServer(
-      { kind: "session", session },
-      { webRuntime: new WebRuntimeService(provider) },
-    );
-    const client = new Client(
-      { name: "runtime-frame-identity", version: "1" },
-      { jsonSchemaValidator: schemaValidation },
-    );
-    onTestFinished(async () => {
-      await client.close();
-      await server.close();
-      await provider.close();
-      await session.close();
-      await browser.close();
-    });
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
+    onTestFinished(() => browser.close());
+    const { client, session } = await startRuntimeMcp();
     for (const name of [
       "observe_web_execution",
       "inspect_web_event_listeners",
@@ -163,6 +168,15 @@ cliTest(
           initial_url: `${browser.allowedOrigin}/app?caller=retained#details`,
         },
       });
+      expect(evidence.subject).toEqual({
+        identity: {
+          kind: "url",
+          url: `${browser.allowedOrigin}/app?caller=retained#details`,
+          origin: browser.allowedOrigin,
+        },
+        name: null,
+        local_path: null,
+      });
       expect(session.evidenceById(evidence.evidence_id)).toEqual(evidence);
       const cliResult = await cli.run({
         arguments: [
@@ -178,7 +192,7 @@ cliTest(
         ],
         environment: process.env,
       });
-      expect(cliResult.exitCode).toBe(0);
+      expect(cliResult.exitCode, cliResult.stderr).toBe(0);
       expect(cliResult.signal).toBeNull();
       expect(parseEvidence(cliResult.json).normalized_result).toMatchObject({
         target: {
@@ -187,57 +201,32 @@ cliTest(
       });
     }
   },
-  20_000,
 );
 
 cliTest(
   "delivers negative columns Chrome reports through MCP and the compiled CLI",
   async ({ cli }) => {
     const browser = await startNegativeColumnBrowser();
-    const provider = new CdpWebRuntimeProvider();
-    const session = createTestBinarySession(() => {
-      throw new Error("Binary provider must not start");
-    });
-    const server = createServer(
-      { kind: "session", session },
-      { webRuntime: new WebRuntimeService(provider) },
-    );
-    const client = new Client(
-      { name: "runtime-negative-columns", version: "1" },
-      { jsonSchemaValidator: schemaValidation },
-    );
-    onTestFinished(async () => {
-      await client.close();
-      await server.close();
-      await provider.close();
-      await session.close();
-      await browser.close();
-    });
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
+    onTestFinished(() => browser.close());
+    const { client } = await startRuntimeMcp();
     const advertised = (await client.listTools()).tools.find(
       ({ name }) => name === "inspect_web_event_listeners",
-    )?.outputSchema;
+    );
     if (advertised === undefined)
       throw new Error("Missing advertised listener output schema");
-    const outputSchema: Record<string, unknown> = advertised;
-    const response = await client.callTool({
-      name: "inspect_web_event_listeners",
-      arguments: {
-        cdp_endpoint: browser.endpoint,
-        target_id: "allowed-page",
-        allowed_origins: [browser.allowedOrigin],
-        selector: "#selected",
+    const response = await client.callTool(
+      {
+        name: "inspect_web_event_listeners",
+        arguments: {
+          cdp_endpoint: browser.endpoint,
+          target_id: "allowed-page",
+          allowed_origins: [browser.allowedOrigin],
+          selector: "#selected",
+        },
       },
-    });
+      { toolDefinition: withCanonicalOutputSchema(advertised) },
+    );
     expect(response.isError).not.toBe(true);
-    const ajv = schemaValidation.assertions;
-    expect(
-      ajv.validate(outputSchema, response.structuredContent),
-      JSON.stringify(ajv.errors),
-    ).toBe(true);
     const cliResult = await cli.run({
       arguments: [
         "inspect-web-event-listeners",
@@ -250,7 +239,7 @@ cliTest(
       ],
       environment: process.env,
     });
-    expect(cliResult.exitCode).toBe(0);
+    expect(cliResult.exitCode, cliResult.stderr).toBe(0);
     for (const evidence of [
       toolContract("inspect_web_event_listeners").outputSchema.parse(
         response.structuredContent,
@@ -275,7 +264,101 @@ cliTest(
         ],
       });
   },
-  20_000,
+);
+
+const runtimeToolArgs = {
+  observe_web_execution: { observation_ms: 1 },
+  inspect_web_event_listeners: { selector: "#selected" },
+} as const;
+
+it("observes a page through a browser socket and records the endpoint redacted", async () => {
+  const browser = await startRuntimeBrowser();
+  onTestFinished(() => browser.close());
+  const { client, session } = await startRuntimeMcp();
+  const redacted = browser.browserWebSocketUrl.replace(
+    /\/devtools\/browser\/[^/]+$/u,
+    "/devtools/browser/[REDACTED]",
+  );
+  for (const name of [
+    "observe_web_execution",
+    "inspect_web_event_listeners",
+  ] as const) {
+    const commandsBefore = browser.commands.length;
+    const response = await client.callTool({
+      name,
+      arguments: {
+        cdp_endpoint: browser.browserWebSocketUrl,
+        target_id: "allowed-page",
+        ...runtimeToolArgs[name],
+      },
+    });
+    expect(response.isError, JSON.stringify(response)).not.toBe(true);
+    const evidence = parseEvidence(
+      toolContract(name).outputSchema.parse(response.structuredContent),
+    );
+    expect(evidence.normalized_result).toMatchObject({
+      target: { target_id: "allowed-page", origin: browser.allowedOrigin },
+    });
+    expect(evidence.parameters).toMatchObject({ cdp_endpoint: redacted });
+    expect(
+      JSON.stringify(session.evidenceById(evidence.evidence_id)),
+    ).not.toContain(browser.browserWebSocketUrl);
+    expect(
+      browser.commands
+        .slice(commandsBefore, commandsBefore + 3)
+        .map(({ method, params }) => ({ method, params })),
+    ).toEqual([
+      { method: "Browser.getVersion", params: {} },
+      { method: "Target.getTargets", params: {} },
+      {
+        method: "Target.attachToTarget",
+        params: { targetId: "allowed-page", flatten: true },
+      },
+    ]);
+    await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
+  }
+  expect(browser.openedConnectionCount()).toBe(2);
+  expect(browser.httpRequests).toEqual([]);
+});
+
+it.each([
+  {
+    failure: "an unknown target",
+    targetId: "missing-page",
+    options: {},
+    reason: "target_not_found",
+  },
+  {
+    failure: "a rejected attach",
+    targetId: "allowed-page",
+    options: {
+      commandError: ({ method }: { readonly method: string }) =>
+        method === "Target.attachToTarget"
+          ? { code: -32000, message: "No target with given id found" }
+          : undefined,
+    },
+    reason: "protocol_error",
+  },
+])(
+  "closes the browser socket when runtime setup meets $failure",
+  async ({ targetId, options, reason }) => {
+    const browser = await startRuntimeBrowser(options);
+    onTestFinished(() => browser.close());
+    const { client } = await startRuntimeMcp();
+    const response = await client.callTool({
+      name: "observe_web_execution",
+      arguments: {
+        cdp_endpoint: browser.browserWebSocketUrl,
+        target_id: targetId,
+        observation_ms: 1,
+      },
+    });
+    expect(parseMcpToolError(response).error).toMatchObject({
+      details: { operation: "observe_web_execution", reason },
+    });
+    await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
+    expect(browser.openedConnectionCount()).toBe(1);
+  },
 );
 
 it.each([
@@ -295,27 +378,8 @@ it.each([
     const browser = await startRuntimeBrowser({
       unsupportedMethods: [cleanupMethod],
     });
-    const session = createTestBinarySession(() => {
-      throw new Error("Binary provider must not start");
-    });
-    const server = createServer(
-      { kind: "session", session },
-      { webRuntime: new WebRuntimeService(new CdpWebRuntimeProvider()) },
-    );
-    const client = new Client(
-      { name: "web-runtime-partial", version: "1" },
-      { jsonSchemaValidator: schemaValidation },
-    );
-    onTestFinished(async () => {
-      await client.close();
-      await server.close();
-      await session.close();
-      await browser.close();
-    });
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
+    onTestFinished(() => browser.close());
+    const { client, session } = await startRuntimeMcp();
 
     const response = await client.callTool({
       name,

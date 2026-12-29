@@ -1,14 +1,32 @@
-import { createDeferred } from "../../../../tests/fixtures/binarySession.js";
+import {
+  playwrightTraceLimits,
+  playwrightTraceSchema,
+} from "../../../domain/playwrightTrace/playwrightTrace.js";
 import { readFile, rename, copyFile } from "node:fs/promises";
 import { expect, it, vi } from "vitest";
-import { ArtifactResourceScope } from "../../../artifacts/ArtifactResourceScope.js";
-import { ZipArtifactReader } from "../../../artifacts/ZipArtifactReader.js";
+import { ArtifactResourceScope } from "../../../resources/ArtifactResourceScope.js";
 import { PlaywrightTraceDecoder } from "./PlaywrightTraceDecoder.js";
 import { PlaywrightTraceService } from "../../../application/playwrightTrace/PlaywrightTraceService.js";
+import { projectAnalysisError } from "../../../domain/analysisErrorProjection.js";
 import { parseEvidence } from "../../../domain/evidence.js";
-import { playwrightTraceSchema } from "../../../domain/playwrightTrace/playwrightTrace.js";
 import { playwrightTraceFixture } from "../../../../tests/fixtures/playwrightTrace.js";
 import { OwnedFileHandle } from "../../../filesystem/OwnedFileHandle.js";
+import { ZipArtifactReader } from "../../../resources/index.js";
+import { interceptFileCloses } from "../../../../tests/support/interceptFileCloses.js";
+
+const retainedTrace = (observation: unknown) =>
+  playwrightTraceSchema.parse(parseEvidence(observation).normalized_result);
+
+const failReaderAcknowledgement = (afterClose?: () => void) => {
+  const realClose = ZipArtifactReader.prototype.close;
+  return vi
+    .spyOn(ZipArtifactReader.prototype, "close")
+    .mockImplementationOnce(async function (this: ZipArtifactReader) {
+      await realClose.call(this);
+      afterClose?.();
+      throw new Error("Injected reader close acknowledgement failure");
+    });
+};
 
 it("preserves only fully verified streams when cancellation arrives before the network member", async () => {
   const fixture = await playwrightTraceFixture();
@@ -26,13 +44,10 @@ it("preserves only fully verified streams when cancellation arrives before the n
     const result = await new PlaywrightTraceService(
       new PlaywrightTraceDecoder(resources),
     ).inspect({ path: fixture.path }, controller.signal);
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected cancellation");
     expect(result.error._tag).toBe("AnalysisCancelledError");
     expect(result.error.cause).toBe(reason);
-    const partial = playwrightTraceSchema.parse(
-      parseEvidence(result.error.partialObservation).normalized_result,
-    );
+    const partial = retainedTrace(result.error.partialObservation);
     expect(partial.summary.events).toBe(20);
     expect(partial.summary.network).toBe(0);
     expect(partial.source_coverage.interpretation).toBe("partial");
@@ -49,28 +64,18 @@ it("retains complete Evidence and the exact failed reader owner when abort arriv
   const resources = new ArtifactResourceScope();
   const controller = new AbortController();
   const reason = { stage: "final-reader-cleanup" };
-  const realClose = ZipArtifactReader.prototype.close;
-  const closed = vi
-    .spyOn(ZipArtifactReader.prototype, "close")
-    .mockImplementationOnce(async function (this: ZipArtifactReader) {
-      await realClose.call(this);
-      controller.abort(reason);
-      throw new Error("Injected reader close acknowledgement failure");
-    });
+  const closed = failReaderAcknowledgement(() => controller.abort(reason));
   try {
     const result = await new PlaywrightTraceService(
       new PlaywrightTraceDecoder(resources),
     ).inspect({ path: fixture.path }, controller.signal);
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected composed failure");
     expect(result.error.cleanupIncomplete).toBe(true);
     expect(result.error.cleanupPrimary?._tag).toBe("AnalysisCancelledError");
     expect(result.error.cleanupPrimary?.cause).toBe(reason);
-    expect(
-      playwrightTraceSchema.parse(
-        parseEvidence(result.error.partialObservation).normalized_result,
-      ).summary.events,
-    ).toBe(23);
+    expect(retainedTrace(result.error.partialObservation).summary.events).toBe(
+      23,
+    );
     expect(resources.hasPending).toBe(true);
     await resources.retryCleanup();
     expect(resources.hasPending).toBe(false);
@@ -90,26 +95,23 @@ it("keeps completed Evidence on cancellation during the outer descriptor close",
   const resources = new ArtifactResourceScope();
   const controller = new AbortController();
   const reason = { stage: "outer-descriptor-close" };
-  const realClose = OwnedFileHandle.prototype.close;
-  const closed = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementationOnce(async function (this: OwnedFileHandle) {
-      await realClose.call(this);
+  const closed = interceptFileCloses(
+    async ({ close }) => {
+      await close();
       controller.abort(reason);
-    });
+    },
+    { once: true },
+  );
   try {
     const result = await new PlaywrightTraceService(
       new PlaywrightTraceDecoder(resources),
     ).inspect({ path: fixture.path }, controller.signal);
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected cancellation");
     expect(result.error._tag).toBe("AnalysisCancelledError");
     expect(result.error.cause).toBe(reason);
-    expect(
-      playwrightTraceSchema.parse(
-        parseEvidence(result.error.partialObservation).normalized_result,
-      ).summary.events,
-    ).toBe(23);
+    expect(retainedTrace(result.error.partialObservation).summary.events).toBe(
+      23,
+    );
     expect(resources.hasPending).toBe(false);
   } finally {
     closed.mockRestore();
@@ -117,64 +119,79 @@ it("keeps completed Evidence on cancellation during the outer descriptor close",
   }
 });
 
-it("keeps an existing unsupported-version failure ahead of cancellation during cleanup", async () => {
-  const fixture = await playwrightTraceFixture({
-    trace: '{"type":"context-options","version":11}\n',
-    network: "",
-  });
-  const resources = new ArtifactResourceScope();
-  const controller = new AbortController();
-  const realClose = ZipArtifactReader.prototype.close;
-  const closed = vi
-    .spyOn(ZipArtifactReader.prototype, "close")
-    .mockImplementationOnce(async function (this: ZipArtifactReader) {
-      await realClose.call(this);
-      controller.abort("late cleanup abort");
+it.each([false, true])(
+  "keeps an unsupported-version refusal and late cancellation through reader close (fails: %s)",
+  async (closeFails) => {
+    const fixture = await playwrightTraceFixture({
+      trace: '{"type":"context-options","version":11}\n',
+      network: "",
     });
-  try {
-    const result = await new PlaywrightTraceDecoder(resources).inspect(
-      fixture.path,
-      controller.signal,
-    );
-    expect(result.ok).toBe(false);
-    if (result.ok) throw new Error("Expected version refusal");
-    expect(controller.signal.aborted).toBe(true);
-    expect(result.error._tag).toBe("AnalysisUnsupportedTargetError");
-    expect(resources.hasPending).toBe(false);
-  } finally {
-    closed.mockRestore();
-    await resources.close();
-  }
-});
+    const resources = new ArtifactResourceScope();
+    const controller = new AbortController();
+    const reason = { stage: "late reader close" };
+    const realClose = ZipArtifactReader.prototype.close;
+    let allowClose = !closeFails;
+    const close = vi
+      .spyOn(ZipArtifactReader.prototype, "close")
+      .mockImplementation(async function (this: ZipArtifactReader) {
+        controller.abort(reason);
+        if (!allowClose) throw new Error("Injected reader close failure");
+        await realClose.call(this);
+      });
+    try {
+      const result = await new PlaywrightTraceDecoder(resources).inspect(
+        fixture.path,
+        playwrightTraceLimits(),
+        controller.signal,
+      );
+      if (result.ok) throw new Error("Expected version refusal");
+      const primary = result.error.cleanupPrimary ?? result.error;
+      expect(primary).toMatchObject({
+        _tag: "AnalysisTargetFailureError",
+        failure: { kind: "unsupported", format: "playwright-trace" },
+      });
+      expect(primary.secondaryFailures).toHaveLength(1);
+      expect(primary.secondaryFailures[0]?._tag).toBe("AnalysisCancelledError");
+      expect(primary.secondaryFailures[0]?.cause).toBe(reason);
+      expect(
+        projectAnalysisError(result.error).details?.secondary_failures,
+      ).toEqual([expect.objectContaining({ code: "cancelled" })]);
+      expect(result.error.cleanupIncomplete).toBe(closeFails);
+      expect(resources.cleanupResources).toEqual(
+        closeFails ? [`Playwright ZIP reader for ${fixture.path}`] : [],
+      );
+      allowClose = true;
+      await resources.retryCleanup();
+      expect(resources.hasPending).toBe(false);
+      expect(result.error.cleanupIncomplete).toBe(false);
+    } finally {
+      allowClose = true;
+      try {
+        await resources.close();
+      } finally {
+        close.mockRestore();
+      }
+    }
+  },
+);
 
 it("retains independent reader and file owners until both cleanup retries complete", async () => {
   const fixture = await playwrightTraceFixture();
   const resources = new ArtifactResourceScope();
-  const realClose = ZipArtifactReader.prototype.close;
-  const reader = vi
-    .spyOn(ZipArtifactReader.prototype, "close")
-    .mockImplementationOnce(async function (this: ZipArtifactReader) {
-      await realClose.call(this);
-      throw new Error("Injected reader acknowledgement failure");
-    });
+  const reader = failReaderAcknowledgement();
   const descriptor = vi
     .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementationOnce(async function (this: OwnedFileHandle) {
-      throw new Error("Injected descriptor close failure");
-    });
+    .mockRejectedValueOnce(new Error("Injected descriptor close failure"));
   try {
     const result = await new PlaywrightTraceService(
       new PlaywrightTraceDecoder(resources),
     ).inspect({ path: fixture.path });
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("Expected cleanup failure");
     expect(result.error.cleanupIncomplete).toBe(true);
     expect(resources.cleanupResources).toHaveLength(2);
-    expect(
-      playwrightTraceSchema.parse(
-        parseEvidence(result.error.partialObservation).normalized_result,
-      ).summary.events,
-    ).toBe(23);
+    expect(retainedTrace(result.error.partialObservation).summary.events).toBe(
+      23,
+    );
     await resources.retryCleanup();
     expect(resources.hasPending).toBe(false);
     expect(result.error.cleanupIncomplete).toBe(false);
@@ -215,8 +232,8 @@ it.skipIf(process.platform === "win32")(
     try {
       const result = await new PlaywrightTraceDecoder(resources).inspect(
         fixture.path,
+        playwrightTraceLimits(),
       );
-      expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Expected source identity refusal");
       expect(result.error._tag).toBe("AnalysisArtifactChangedError");
       expect((await readFile(held)).equals(original)).toBe(true);
@@ -232,33 +249,18 @@ it("bounds active imports without an unbounded queue and releases admission afte
   const fixture = await playwrightTraceFixture();
   const resources = new ArtifactResourceScope();
   const port = new PlaywrightTraceDecoder(resources);
-  const reached = createDeferred<void>(),
-    release = createDeferred<void>();
-  const realRun = resources.run.bind(resources);
-  const running = vi
-    .spyOn(resources, "run")
-    .mockImplementationOnce(
-      async <Value>(operation: () => Promise<Value>): Promise<Value> => {
-        reached.resolve();
-        await release.promise;
-        return realRun(operation);
-      },
-    );
-  const first = port.inspect(fixture.path);
+  const inspect = () => port.inspect(fixture.path, playwrightTraceLimits());
+  const first = inspect();
+  const second = inspect();
   try {
-    await reached.promise;
-    const second = await port.inspect(fixture.path);
-    expect(second.ok).toBe(false);
-    if (second.ok) throw new Error("Expected capacity refusal");
-    expect(second.error._tag).toBe("AnalysisResourceConstraintError");
-    release.resolve();
+    const earliest = await Promise.race([first, second]);
+    if (earliest.ok) throw new Error("Expected immediate capacity refusal");
+    expect(earliest.error._tag).toBe("AnalysisResourceConstraintError");
     expect((await first).ok).toBe(true);
-    expect((await port.inspect(fixture.path)).ok).toBe(true);
+    expect((await inspect()).ok).toBe(true);
     expect(resources.hasPending).toBe(false);
   } finally {
-    release.resolve();
-    await first;
-    running.mockRestore();
+    await Promise.allSettled([first, second]);
     await resources.close();
   }
 });

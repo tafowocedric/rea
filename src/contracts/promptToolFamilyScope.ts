@@ -1,26 +1,23 @@
 import { PROMPT_CONTRACTS, type PromptContract } from "./promptContracts.js";
-import { toolFamilyId } from "./toolFamilies.js";
+import { selectsTool } from "./toolFamilies.js";
 
-/**
- * Require core workflow tools and omit optional routes whose tools are disabled.
- * Consumers share this projected contract so discovery, rendering and catalog
- * identity agree. An absent selection preserves the complete inventory.
- */
+export const requiredPromptTools = (contract: PromptContract): string[] =>
+  contract.steps
+    .filter((step) => step.availability !== "optional")
+    .flatMap((step) => step.tools);
+
 export const promptsForToolFamilies = (
   selection: ReadonlySet<string> | undefined,
   contracts: readonly PromptContract[] = PROMPT_CONTRACTS,
-): readonly PromptContract[] =>
-  selection === undefined
-    ? contracts
-    : contracts.flatMap((contract) => {
-        const steps: PromptContract["steps"][number][] = [];
-        for (const step of contract.steps) {
-          const available = step.tools.every((tool) => {
-            const family = toolFamilyId(tool);
-            return family !== undefined && selection.has(family);
-          });
-          if (available) steps.push(step);
-          else if (step.availability !== "optional") return [];
-        }
-        return [{ ...contract, steps }];
-      });
+): readonly PromptContract[] => {
+  if (selection === undefined) return contracts;
+  const advertises = (tool: string) => selectsTool(selection, tool);
+  return contracts.flatMap((contract) => {
+    if (!requiredPromptTools(contract).every(advertises)) return [];
+    const steps = contract.steps.filter(
+      (step) =>
+        step.availability !== "optional" || step.tools.every(advertises),
+    );
+    return [{ ...contract, steps }];
+  });
+};

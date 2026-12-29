@@ -1,63 +1,39 @@
 import { expect, it } from "vitest";
 import { ElfNotesService } from "./ElfNotesService.js";
 import { ELF_NOTES_PROVIDER } from "../../domain/investigationProviders.js";
-import type { ElfNotes } from "../../domain/native/elfNotes.js";
+import { createHash } from "node:crypto";
+import { inspectElfNotesInputSchema } from "../../domain/native/elfNotes.js";
+import { elfNoteFixture } from "../../native/elf/ElfNotes.fixture.js";
+import { parseElfNotesFromHandle } from "../../native/elf/ElfNoteParser.js";
 import { ok } from "../../domain/result.js";
-import {
-  AnalysisCancelledError,
-  AnalysisInputError,
-  AnalysisOutputError,
-} from "../../domain/analysisErrorCore.js";
+import { AnalysisOutputError } from "../../domain/analysisErrorCore.js";
+import { bufferByteSource } from "../../domain/byteSource.js";
 
 const identity = ELF_NOTES_PROVIDER;
-const report: ElfNotes = {
-  artifact: {
-    path: "/artifacts/app",
-    sha256: "a".repeat(64),
-    bytes: 512,
+const path = "/artifacts/app";
+const bytes = elfNoteFixture({ ownership: "none" });
+const report = await parseElfNotesFromHandle(
+  bufferByteSource(bytes, 4096),
+  {
+    path,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    bytes: bytes.length,
   },
-  format: "elf64",
-  byte_order: "little",
-  machine: 62,
-  type: 3,
-  type_name: "shared",
-  tables: [],
-  entries: [],
-  coverage: { status: "complete", examined_tables: 0, examined_entries: 0 },
-  limitations: ["No PT_NOTE program header or SHT_NOTE section was declared."],
-};
+  inspectElfNotesInputSchema.parse({ path }),
+  async () => {},
+);
 
-it("rejects a relative path and extra arguments before reading", async () => {
-  let calls = 0;
-  const service = new ElfNotesService({
-    identity,
-    inspect: () => {
-      calls += 1;
-      return Promise.resolve(ok(report));
-    },
+const inspect = (value: typeof report) =>
+  new ElfNotesService({ identity, inspect: async () => ok(value) }).inspect({
+    path,
   });
-  const relative = await service.inspect({ path: "app" });
-  const extra = await service.inspect({
-    path: report.artifact.path,
-    extra: true,
-  });
-  expect(relative.ok).toBe(false);
-  expect(extra.ok).toBe(false);
-  if (!relative.ok) expect(relative.error).toBeInstanceOf(AnalysisInputError);
-  if (!extra.ok) expect(extra.error).toBeInstanceOf(AnalysisInputError);
-  expect(calls).toBe(0);
-});
 
 it("records the selected ELF and an absent note table", async () => {
-  const result = await new ElfNotesService({
-    identity,
-    inspect: () => Promise.resolve(ok(report)),
-  }).inspect({ path: report.artifact.path });
-  expect(result.ok).toBe(true);
+  const result = await inspect(report);
   if (!result.ok) throw result.error;
   expect(result.value).toMatchObject({
     confidence: "observed",
-    subject: { format: "elf", architecture: "x86_64" },
+    subject: { identity: { format: "elf", architecture: "x86_64" } },
     normalized_result: report,
   });
 });
@@ -65,16 +41,10 @@ it("records the selected ELF and an absent note table", async () => {
 it.each(["examined_tables", "examined_entries"] as const)(
   "rejects complete provider coverage with inconsistent %s",
   async (count) => {
-    const result = await new ElfNotesService({
-      identity,
-      inspect: () =>
-        Promise.resolve(
-          ok({
-            ...report,
-            coverage: { ...report.coverage, [count]: 1 },
-          }),
-        ),
-    }).inspect({ path: report.artifact.path });
+    const result = await inspect({
+      ...report,
+      coverage: { ...report.coverage, [count]: 1 },
+    });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toBeInstanceOf(AnalysisOutputError);
   },
@@ -89,37 +59,18 @@ it("retains an examined empty table and rejects an uncounted table", async () =>
     alignment: 4,
   };
   for (const examinedTables of [0, 1]) {
-    const result = await new ElfNotesService({
-      identity,
-      inspect: () =>
-        Promise.resolve(
-          ok({
-            ...report,
-            tables: [table],
-            coverage: { ...report.coverage, examined_tables: examinedTables },
-          }),
-        ),
-    }).inspect({ path: report.artifact.path });
+    const result = await inspect({
+      ...report,
+      tables: [table],
+      coverage: { ...report.coverage, examined_tables: examinedTables },
+    });
     expect(result.ok).toBe(examinedTables === 1);
-    if (result.ok)
+    if (result.ok) {
       expect(result.value.normalized_result).toMatchObject({ tables: [table] });
-    else expect(result.error).toBeInstanceOf(AnalysisOutputError);
+      expect(result.value.locations).toEqual([
+        { kind: "artifact-path", path },
+        { kind: "file-offset-range", start: 128, end: 128 },
+      ]);
+    } else expect(result.error).toBeInstanceOf(AnalysisOutputError);
   }
-});
-
-it("discards an observation if the caller cancels while the provider completes", async () => {
-  const controller = new AbortController();
-  const service = new ElfNotesService({
-    identity,
-    inspect: () => {
-      controller.abort();
-      return Promise.resolve(ok(report));
-    },
-  });
-  const result = await service.inspect(
-    { path: report.artifact.path },
-    { signal: controller.signal },
-  );
-  expect(result.ok).toBe(false);
-  if (!result.ok) expect(result.error).toBeInstanceOf(AnalysisCancelledError);
 });

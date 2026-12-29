@@ -1,17 +1,26 @@
 import { expect, it } from "vitest";
 
+import { analysisSettingDefinition } from "../domain/analysisSettingDefinitions.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
+import { GHIDRA_OPERATIONS } from "../ghidra/GhidraProviderMetadata.js";
+import { HOPPER_OPERATIONS } from "../hopper/HopperProviderMetadata.js";
 import { parseEnvironment } from "./environment.js";
 import { parseConfig } from "./parseConfig.js";
+import { runtimeAnalysisConfig } from "./runtimeAnalysisSettings.js";
+import { ConfigurationError } from "../domain/configurationErrors.js";
+import { runWithAnalysisOperationSnapshot } from "../domain/analysisOperationSnapshot.js";
 import {
   BRIDGE_MAX_REQUEST_BYTES_SETTING,
-  bridgeMaxRequestBytesConstraint,
   DEFAULT_BRIDGE_MAX_REQUEST,
+  bridgeRequestLimitMismatchError,
+  bridgeRequestOversizeError,
+  parseBridgeMaxRequestBytes,
+} from "./bridgeMaxRequestBytes.js";
+import {
   DEFAULT_BRIDGE_MAX_REQUEST_BYTES,
   MAXIMUM_BRIDGE_MAX_REQUEST_BYTES,
   MINIMUM_BRIDGE_MAX_REQUEST_BYTES,
-  parseBridgeMaxRequestBytes,
-} from "./bridgeMaxRequestBytes.js";
+} from "../domain/analysisResourceLimits.js";
 
 const configured = (maximumBytes: number) =>
   ({ maximumBytes, source: "setting" }) as const;
@@ -20,10 +29,25 @@ const symbolName = "\u0001".repeat(1024);
 const session = "00000000-0000-4000-8000-000000000001";
 const token = "a".repeat(64);
 
+it("advertises the bridge ceiling for every bridge-backed operation", () => {
+  const advertised = new Set(
+    analysisSettingDefinition("bridge.max_request_bytes").operations,
+  );
+  const required = [
+    ...HOPPER_OPERATIONS,
+    ...GHIDRA_OPERATIONS,
+    "list_cutter_sessions",
+    "cutter_command",
+  ];
+  expect(required.filter((operation) => !advertised.has(operation))).toEqual(
+    [],
+  );
+});
+
 it("keeps the 16 MiB ceiling when the setting is unset", () => {
   expect(parseBridgeMaxRequestBytes(undefined)).toEqual({
     ok: true,
-    value: DEFAULT_BRIDGE_MAX_REQUEST,
+    value: { maximumBytes: 16 * 1024 * 1024, source: "default" },
   });
   const parsed = parseConfig({});
   if (!parsed.ok) throw new Error("unset bridge ceiling was rejected");
@@ -31,8 +55,7 @@ it("keeps the 16 MiB ceiling when the setting is unset", () => {
     DEFAULT_BRIDGE_MAX_REQUEST,
   );
   const environment = parseEnvironment({});
-  if (!environment.ok) throw new Error("doctor rejected an unset ceiling");
-  expect(environment.value.REA_BRIDGE_MAX_REQUEST_BYTES).toBeUndefined();
+  expect(environment.ok).toBe(true);
 });
 
 it("accepts a caller-selected ceiling inside the floor and maximum", () => {
@@ -44,15 +67,13 @@ it("accepts a caller-selected ceiling inside the floor and maximum", () => {
   const environment = parseEnvironment({
     [BRIDGE_MAX_REQUEST_BYTES_SETTING]: "8192",
   });
-  if (!environment.ok) throw new Error("doctor rejected a valid ceiling");
-  expect(environment.value.REA_BRIDGE_MAX_REQUEST_BYTES).toBe(8192);
+  expect(environment.ok).toBe(true);
 });
 
 it("sets the maximum to the serialized string bound minus the framing LF", () => {
   const stringCeiling = 536_870_888;
   const hundredMib = 100 * 1024 * 1024;
   expect(MAXIMUM_BRIDGE_MAX_REQUEST_BYTES).toBe(stringCeiling - 1);
-  expect(MAXIMUM_BRIDGE_MAX_REQUEST_BYTES).toBe(536_870_887);
   expect(hundredMib).toBeLessThan(MAXIMUM_BRIDGE_MAX_REQUEST_BYTES);
   const parsed = parseConfig({
     [BRIDGE_MAX_REQUEST_BYTES_SETTING]: String(hundredMib),
@@ -84,17 +105,11 @@ it("locks the floor to the authenticated frame of the largest bounded symbol nam
   const framed = Buffer.byteLength(
     JSON.stringify({ request: command, proof: "f".repeat(64) }),
   );
-  let estimated =
-    Buffer.byteLength(JSON.stringify({ request: "", proof: "0".repeat(64) })) +
-    Buffer.byteLength(command);
-  for (const character of command)
-    if (character === '"' || character === "\\") estimated += 1;
   const hello = Buffer.byteLength(
     JSON.stringify({ kind: "rea-auth-v2", nonce: "ab".repeat(32) }),
   );
   expect(hopper).toBe(6322);
   expect(framed).toBe(7464);
-  expect(estimated).toBe(framed);
   expect(hello).toBeLessThan(MINIMUM_BRIDGE_MAX_REQUEST_BYTES);
   expect(Math.max(hopper, framed)).toBe(MINIMUM_BRIDGE_MAX_REQUEST_BYTES);
   expect(MINIMUM_BRIDGE_MAX_REQUEST_BYTES).toBeLessThan(
@@ -119,10 +134,17 @@ it.each([
   const parsed = parseBridgeMaxRequestBytes(value);
   expect(parsed.ok).toBe(false);
   if (parsed.ok) return;
+  for (const fact of [
+    BRIDGE_MAX_REQUEST_BYTES_SETTING,
+    "7464",
+    "536870887",
+    "16777216",
+  ])
+    expect(parsed.error.message).toContain(fact);
   expect(parsed.error.settings).toEqual([
     {
       setting: BRIDGE_MAX_REQUEST_BYTES_SETTING,
-      constraint: bridgeMaxRequestBytesConstraint,
+      constraint: parsed.error.message,
     },
   ]);
   expect(projectAnalysisError(parsed.error).code).toBe("configuration_invalid");
@@ -130,16 +152,124 @@ it.each([
   const doctor = parseEnvironment({
     [BRIDGE_MAX_REQUEST_BYTES_SETTING]: value,
   });
-  if (startup.ok) throw new Error(`Startup accepted ${JSON.stringify(value)}`);
-  expect(startup.error._tag).toBe("ConfigurationError");
-  expect(startup.error.settings).toContainEqual({
-    setting: BRIDGE_MAX_REQUEST_BYTES_SETTING,
-    constraint: bridgeMaxRequestBytesConstraint,
-  });
-  if (doctor.ok) throw new Error(`Doctor accepted ${JSON.stringify(value)}`);
-  expect(doctor.error._tag).toBe("ConfigurationError");
-  expect(doctor.error.settings).toContainEqual({
-    setting: BRIDGE_MAX_REQUEST_BYTES_SETTING,
-    constraint: bridgeMaxRequestBytesConstraint,
+  if (!startup.ok)
+    throw new Error(`Startup rejected a runtime seed ${JSON.stringify(value)}`);
+  expect(
+    startup.value.invalidRuntimeSeeds?.["bridge.max_request_bytes"]?.settings,
+  ).toEqual([
+    expect.objectContaining({ setting: BRIDGE_MAX_REQUEST_BYTES_SETTING }),
+  ]);
+  expect(doctor.ok).toBe(true);
+  expect(
+    () =>
+      runtimeAnalysisConfig(startup.value).bridgeMaxRequestBytes.maximumBytes,
+  ).toThrow(ConfigurationError);
+});
+
+it("restores the invalid seed after a runtime override ends", () => {
+  const startup = parseConfig({ [BRIDGE_MAX_REQUEST_BYTES_SETTING]: "7463" });
+  if (!startup.ok) throw startup.error;
+  const live = runtimeAnalysisConfig(startup.value);
+  expect(
+    runWithAnalysisOperationSnapshot(
+      {
+        revision: 1,
+        overrides: { "bridge.max_request_bytes": 8192 },
+      },
+      () => ({ ...live.bridgeMaxRequestBytes }),
+    ),
+  ).toEqual({ maximumBytes: 8192, source: "runtime" });
+  try {
+    void live.bridgeMaxRequestBytes.maximumBytes;
+    throw new Error("reset override activated the built-in default");
+  } catch (cause) {
+    expect(cause).toBeInstanceOf(ConfigurationError);
+    if (cause instanceof ConfigurationError)
+      expect(projectAnalysisError(cause)).toMatchObject({
+        code: "configuration_invalid",
+        details: {
+          settings: [{ setting: BRIDGE_MAX_REQUEST_BYTES_SETTING }],
+        },
+      });
+  }
+});
+
+it.each(["Cutter", "Hopper"] as const)(
+  "aligns unequal %s ceilings without claiming budget exhaustion",
+  (peer) => {
+    for (const [client, bridge] of [
+      [8192, 16384],
+      [16384, 8192],
+    ] as const) {
+      const error = bridgeRequestLimitMismatchError(
+        "cutter_command",
+        configured(client),
+        bridge,
+        peer,
+      );
+      const projected = projectAnalysisError(error);
+      expect(error).toBeInstanceOf(ConfigurationError);
+      expect(error.limit).toBeUndefined();
+      expect(projected).toMatchObject({
+        code: "configuration_invalid",
+        category: "invalid_input",
+        details: {
+          diagnostics: {
+            operation: "cutter_command",
+            reported_limits: {
+              bridge_max_request_bytes: bridge,
+              client_max_request_bytes: client,
+            },
+            request_sent: false,
+          },
+        },
+      });
+      expect(projected.details).not.toHaveProperty("limit");
+      expect(projected.details).not.toHaveProperty("refusal");
+      expect(projected.remediation.action).toContain(
+        `Set bridge.max_request_bytes to ${String(bridge)}`,
+      );
+      expect(projected.remediation.action).toContain(
+        "update_analysis_settings",
+      );
+      expect(projected.remediation.action).toContain(
+        `REA_BRIDGE_MAX_REQUEST_BYTES to ${String(client)}`,
+      );
+      expect(projected.remediation.action).toContain("restart");
+    }
+  },
+);
+
+it("does not recommend an unadmitted peer ceiling", () => {
+  const projected = projectAnalysisError(
+    bridgeRequestLimitMismatchError(
+      "cutter_command",
+      configured(8192),
+      1,
+      "Cutter",
+    ),
+  );
+  expect(projected.remediation.action).toContain("outside the admitted range");
+  expect(projected.remediation.action).toContain(
+    "REA_BRIDGE_MAX_REQUEST_BYTES to 8192",
+  );
+  expect(projected.remediation.action).not.toContain(
+    "Set bridge.max_request_bytes to 1 ",
+  );
+});
+
+it("retains an adjustable budget for an oversized bridge request", () => {
+  const projected = projectAnalysisError(
+    bridgeRequestOversizeError(
+      "cutter_command",
+      configured(8192),
+      8193,
+      "Cutter",
+    ),
+  );
+  expect(projected.details).toMatchObject({
+    request_sent: false,
+    limit: { setting: "bridge.max_request_bytes", effective_value: 8192 },
+    refusal: { kind: "adjustable_budget" },
   });
 });

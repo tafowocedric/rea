@@ -1,3 +1,7 @@
+import {
+  phaseArrival,
+  phaseGate,
+} from "../../../tests/support/lifecycleHarness.js";
 import { expect, it } from "vitest";
 
 import { combineBundleResourceClients } from "./BundleResourceSession.js";
@@ -5,10 +9,12 @@ import {
   createAnalysisExecution,
   type AnalysisClient,
   type ProviderIdentity,
-} from "../AnalysisProvider.js";
+} from "../../ports/AnalysisProvider.js";
 import { AnalysisInputError } from "../../domain/analysisErrorCore.js";
 import { ProviderCleanupError } from "../../domain/providerCleanupError.js";
+import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
 import { err, ok } from "../../domain/result.js";
+import { releaseOwnedCleanup } from "../../../tests/support/cleanupRelease.js";
 
 const identity: ProviderIdentity = {
   id: "bundle-resource-close-fixture",
@@ -16,94 +22,81 @@ const identity: ProviderIdentity = {
   version: "1",
 };
 
-it("retains both child close failures when a resource owner rejects", async () => {
-  const attempts: string[] = [];
-  const artifact: AnalysisClient = {
-    execute: async () => ({
-      ok: true,
-      value: createAnalysisExecution(null, identity),
-    }),
-    close: async () => {
-      attempts.push("artifact");
-      throw new Error("artifact close rejected");
-    },
-  };
-  const native: AnalysisClient = {
-    execute: async () => ({
-      ok: true,
-      value: createAnalysisExecution(null, identity),
-    }),
-    close: async () => {
-      attempts.push("native");
-      throw new Error("native close rejected");
-    },
-  };
-
-  const closed = await combineBundleResourceClients(artifact, native).close();
-  expect(attempts.sort()).toEqual(["artifact", "native"]);
-  expect(closed.ok).toBe(false);
-  if (!closed.ok) expect(closed.error.cleanupIncomplete).toBe(true);
+const clientWithClose = (close: AnalysisClient["close"]): AnalysisClient => ({
+  execute: async () => ok(createAnalysisExecution(null, identity)),
+  close,
 });
 
-it("reports the first mixed child failure before awaiting the other owner and retries both", async () => {
+it("retains both child close failures when a resource owner rejects", async () => {
+  const attempts: string[] = [];
+  const artifactCause = new Error("artifact close rejected");
+  const nativeCause = new Error("native close rejected");
+  const rejecting = (name: string, cause: Error) =>
+    clientWithClose(async () => {
+      attempts.push(name);
+      throw cause;
+    });
+  const closed = await combineBundleResourceClients(
+    rejecting("artifact", artifactCause),
+    rejecting("native", nativeCause),
+  ).close();
+  expect(attempts.sort()).toEqual(["artifact", "native"]);
+  if (closed.ok) throw new Error("Expected both child close failures");
+  expect(closed.error.cleanupIncomplete).toBe(true);
+  expect(closed.error.cause).toBeInstanceOf(AggregateError);
+  const failures = (closed.error.cause as AggregateError).errors;
+  expect(failures).toHaveLength(2);
+  expect((failures[0] as Error).cause).toBe(artifactCause);
+  expect((failures[1] as Error).cause).toBe(nativeCause);
+});
+
+it("reports a rejected child close before awaiting its peer and only retries the unfinished owner", async () => {
+  const artifactCause = new Error("artifact close rejected");
   let artifactCloseAttempts = 0;
   let nativeCloseAttempts = 0;
-  let nativeCloseStarted!: () => void;
-  const nativeStarted = new Promise<void>((resolve) => {
-    nativeCloseStarted = resolve;
+  const nativeClose = phaseGate();
+  const failure = phaseArrival<Error>();
+  const artifact = clientWithClose(async () => {
+    if (++artifactCloseAttempts === 1) throw artifactCause;
+    return ok(null);
   });
-  let releaseNativeClose!: () => void;
-  const nativeCloseGate = new Promise<void>((resolve) => {
-    releaseNativeClose = resolve;
+  const native = clientWithClose(async () => {
+    nativeCloseAttempts += 1;
+    await nativeClose.hold();
+    return ok(null);
   });
-  let cleanupFailureObserved!: (failure: Error) => void;
-  const failureObserved = new Promise<Error>((resolve) => {
-    cleanupFailureObserved = resolve;
-  });
-  const artifact: AnalysisClient = {
-    execute: async () => ({
-      ok: true,
-      value: createAnalysisExecution(null, identity),
-    }),
-    close: async () => {
-      artifactCloseAttempts += 1;
-      return artifactCloseAttempts === 1
-        ? err(
-            new ProviderCleanupError(identity.id, ["artifact-reader"], {
-              reason: "artifact owner remains open",
-            }),
-          )
-        : { ok: true, value: null };
-    },
-  };
-  const native: AnalysisClient = {
-    execute: async () => ({
-      ok: true,
-      value: createAnalysisExecution(null, identity),
-    }),
-    close: async () => {
-      nativeCloseAttempts += 1;
-      if (nativeCloseAttempts === 1) {
-        nativeCloseStarted();
-        await nativeCloseGate;
-      }
-      return { ok: true, value: null };
-    },
-  };
   const combined = combineBundleResourceClients(artifact, native);
-  const closing = combined.close({
-    onCleanupFailure: cleanupFailureObserved,
-  });
-  await Promise.all([nativeStarted, failureObserved]);
-  releaseNativeClose();
+  const closing = combined.close({ onCleanupFailure: failure.arrive });
+  let observed: Error;
+  try {
+    await nativeClose.reached(closing, "native close");
+    observed = await failure.reached(closing, "artifact rejection");
+  } finally {
+    nativeClose.release();
+    await Promise.allSettled([closing]);
+  }
   const first = await closing;
-  expect(first.ok).toBe(false);
   if (first.ok) throw new Error("Expected mixed close failure");
-  expect(first.error.cleanupIncomplete).toBe(true);
+  expect(observed).toBe(first.error);
+  expect(first.error.cause).toBe(artifactCause);
+  expect(projectAnalysisError(first.error)).toMatchObject({
+    code: "cleanup_incomplete",
+    details: { cleanup: "incomplete", resources: ["provider-client"] },
+  });
 
-  expect(await combined.close()).toMatchObject({ ok: true });
-  expect(artifactCloseAttempts).toBe(2);
-  expect(nativeCloseAttempts).toBe(2);
+  expect(await combined.close()).toEqual(ok(null));
+  const projected = projectAnalysisError(first.error);
+  expect({
+    artifactCloseAttempts,
+    nativeCloseAttempts,
+    incomplete: first.error.cleanupIncomplete,
+    projectedCleanup: projected.details?.cleanup,
+  }).toEqual({
+    artifactCloseAttempts: 2,
+    nativeCloseAttempts: 1,
+    incomplete: false,
+    projectedCleanup: undefined,
+  });
 });
 
 it("updates retained cleanup facts as the two child owners release independently", async () => {
@@ -119,17 +112,12 @@ it("updates retained cleanup facts as the two child owners release independently
   );
   let releaseArtifact = false;
   let releaseNative = false;
-  const client = (
-    failure: ProviderCleanupError,
-    released: () => boolean,
-  ): AnalysisClient => ({
-    execute: async () => ok(createAnalysisExecution(null, identity)),
-    close: async () => {
+  const client = (failure: ProviderCleanupError, released: () => boolean) =>
+    clientWithClose(async () => {
       if (!released()) return err(failure);
-      failure.resolveCleanup();
+      releaseOwnedCleanup(failure);
       return ok(null);
-    },
-  });
+    });
   const artifact = client(artifactFailure, () => releaseArtifact);
   const native = client(nativeFailure, () => releaseNative);
   const combined = combineBundleResourceClients(artifact, native);
@@ -155,17 +143,13 @@ it("updates retained cleanup facts as the two child owners release independently
 
 it("keeps cleanup unknown when a child close failure has no cleanup lifecycle", async () => {
   const owned = new ProviderCleanupError(identity.id, ["artifact-reader"], {});
-  const client = (
-    failure: AnalysisInputError | ProviderCleanupError,
-  ): AnalysisClient => ({
-    execute: async () => ok(createAnalysisExecution(null, identity)),
-    close: async () => err(failure),
-  });
+  const client = (failure: AnalysisInputError | ProviderCleanupError) =>
+    clientWithClose(async () => err(failure));
   const closed = await combineBundleResourceClients(
     client(owned),
     client(new AnalysisInputError("close_binary")),
   ).close();
   if (closed.ok) throw new Error("Expected child close failures");
-  owned.resolveCleanup();
+  releaseOwnedCleanup(owned);
   expect(closed.error.cleanupIncomplete).toBe(true);
 });

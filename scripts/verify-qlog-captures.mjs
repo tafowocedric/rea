@@ -1,13 +1,13 @@
 #!/usr/bin/env node
+import { canonicalOutputSchema } from "./lib/canonical-output-schema.mjs";
+import { withVerifierCleanup } from "./lib/verifier-cleanup.mjs";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { getDefaultEnvironment } from "@modelcontextprotocol/client/stdio";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { parseEvidence } from "../dist/domain/evidence.js";
 import { toolContract } from "../dist/contracts/toolContracts.js";
@@ -15,8 +15,10 @@ import {
   requireMcpOutput,
   requireMcpToolError,
 } from "./lib/mcp-verifier-results.mjs";
+import { completeEvidenceClient } from "./lib/complete-evidence.mjs";
+import { createOwnedMcpStdioTransport } from "./lib/owned-mcp-stdio.mjs";
+import { createVerifierCommands } from "./lib/verify-commands.mjs";
 
-// Caller-supplied producer evidence stays local; no fixture capture or secrets are bundled.
 const [controlPath, lossPath, reportPath] = process.argv.slice(2);
 if (
   ![controlPath, lossPath, reportPath].every(
@@ -27,38 +29,40 @@ if (
     "Usage: node scripts/verify-qlog-captures.mjs /absolute/control/origin.qlog /absolute/loss/origin.qlog /absolute/new-report.json",
   );
 const entrypoint = fileURLToPath(new URL("./rea.mjs", import.meta.url));
-const client = new Client({ name: "qlog-producer-verifier", version: "1" });
+const client = completeEvidenceClient(
+  new Client({ name: "qlog-producer-verifier", version: "1" }),
+);
 const environment = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   REA_LOG_LEVEL: "silent",
   HOPPER_LAUNCHER_PATH: "/rea-unconfigured-deep-provider/hopper",
 };
-const transport = new StdioClientTransport({
+const commands = await createVerifierCommands();
+const transport = await createOwnedMcpStdioTransport({
   command: process.execPath,
-  args: [entrypoint, "mcp"],
+  arguments: [entrypoint, "mcp"],
+  hostEnvironment: getDefaultEnvironment(),
   env: environment,
-  stderr: "pipe",
-});
-let diagnostics = "";
-transport.stderr?.on("data", (bytes) => {
-  if (diagnostics.length < 65536) diagnostics += bytes.toString("utf8");
+  expectedCommand: null,
+  sweepTokenOwnedProcesses: true,
 });
 const ajv = new Ajv2020({ strict: false, validateFormats: false });
 const measurements = [];
 const contract = toolContract("inspect_web_network_capture");
-try {
+const report = await withVerifierCleanup(async () => {
   try {
     await client.connect(transport);
   } catch (cause) {
+    const diagnostics = transport.diagnostics()?.stderr ?? "";
     throw new Error(`MCP startup failed: ${diagnostics}`, { cause });
   }
   const tool = (await client.listTools()).tools.find(
     (tool) => tool.name === "inspect_web_network_capture",
   );
-  assert.ok(tool?.outputSchema);
-  for (const schema of [tool.inputSchema, tool.outputSchema])
+  assert.ok(tool);
+  for (const schema of [tool.inputSchema, canonicalOutputSchema(tool.name)])
     assert.ok(ajv.validateSchema(schema));
-  const validateOutput = ajv.compile(tool.outputSchema);
+  const validateOutput = ajv.compile(canonicalOutputSchema(tool.name));
   for (const [lane, path] of [
     ["control", controlPath],
     ["loss", lossPath],
@@ -81,9 +85,17 @@ try {
       validateOutput(response.structuredContent),
       JSON.stringify(validateOutput.errors),
     );
-    const completed = await promisify(execFile)(
+    const completed = await commands.exec(
       process.execPath,
-      [entrypoint, "inspect-web-network-capture", path, "qlog", "--json"],
+      [
+        entrypoint,
+        "inspect-web-network-capture",
+        "--detail",
+        "complete",
+        path,
+        "qlog",
+        "--json",
+      ],
       { env: environment, timeout: 40_000, maxBuffer: 96 * 1024 * 1024 },
     );
     const cli = parseEvidence(JSON.parse(completed.stdout));
@@ -135,7 +147,6 @@ try {
         state: "reported",
         value: "5",
       });
-    // Structurally-known secrets may not survive in Evidence, including sidecars.
     const serialized = JSON.stringify(mcp);
     for (const original of raw.traces.flatMap((trace) => trace.events)) {
       if (
@@ -192,7 +203,7 @@ try {
     });
   }
   await client.ping();
-  const report = {
+  return {
     status: "passed",
     profile: "aioquic-1.5.0-json-0.3",
     measurements,
@@ -202,18 +213,16 @@ try {
       "No PCAP or keylog is read by this verifier; repeated STREAM coverage is not proof of retransmission or network loss.",
     ],
   };
-  await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", {
-    flag: "wx",
-    mode: 0o600,
-  });
-  console.log(
-    JSON.stringify({
-      status: report.status,
-      cases: measurements.length,
-      report: reportPath,
-    }),
-  );
-} finally {
-  await client.close();
-  await transport.close();
-}
+}, [() => client.close(), () => transport.close(), () => commands.close()]);
+
+await writeFile(reportPath, JSON.stringify(report, null, 2) + "\n", {
+  flag: "wx",
+  mode: 0o600,
+});
+console.log(
+  JSON.stringify({
+    status: report.status,
+    cases: measurements.length,
+    report: reportPath,
+  }),
+);

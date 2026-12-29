@@ -1,3 +1,4 @@
+import { fileIdentity } from "../../fixtures/evidenceSubject.js";
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -27,7 +28,7 @@ cliTest.for(["decreasing", "ordered"] as const)(
         path,
         "--detail",
         "summary",
-        "--evidence-bundle",
+        "--evidence_output",
         destination,
         "--json",
       ],
@@ -41,7 +42,7 @@ cliTest.for(["decreasing", "ordered"] as const)(
     );
     if (parent === undefined)
       throw new Error("Missing complete member Evidence");
-    expect(parent.subject?.digest.sha256).toBe(sha256);
+    expect(fileIdentity(parent.subject).sha256).toBe(sha256);
     const report = managedMemberInspectionSchema.parse(
       parent.normalized_result,
     );
@@ -100,8 +101,10 @@ cliTest.for(["decreasing", "ordered"] as const)(
         expect(view.page.collection).toBe(collection);
         expect(view.source_coverage.state).toBe("partial");
         if (typed && kind === "decreasing") {
-          expect(view.page.rows).toEqual([]);
-          expect(view.page.unresolved_filter_rows).toBe(1);
+          expect(view.page).toMatchObject({
+            rows: [],
+            unresolved_filter_rows: 1,
+          });
         } else {
           expect(view.page.rows).toMatchObject([
             {
@@ -115,6 +118,31 @@ cliTest.for(["decreasing", "ordered"] as const)(
         }
       }
     }
+    const totals = await call("inspect_analysis_view", {
+      source: {
+        kind: "retained-evidence",
+        evidence_id: summary.parent_evidence_id,
+      },
+      view: {
+        kind: "managed-members",
+        collection: "type_member_counts",
+        offset: 0,
+        limit: 8,
+      },
+    });
+    expect(totals.isError, JSON.stringify(totals)).not.toBe(true);
+    const ranked = analysisViewResultSchema.parse(
+      parseEvidence(totals.structuredContent).normalized_result,
+    );
+    const missing = kind === "decreasing" ? 1 : 0;
+    expect(ranked).toMatchObject({
+      source_coverage: report.coverage,
+      page: {
+        collection: "type_member_counts",
+        unassigned_methods: missing,
+        unassigned_fields: missing,
+      },
+    });
     expect((await readFile(path)).equals(bytes)).toBe(true);
   },
 );

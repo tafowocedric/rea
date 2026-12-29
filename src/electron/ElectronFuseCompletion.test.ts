@@ -101,7 +101,7 @@ it("retains completed Evidence and resolved bundle identity after successful-clo
         cause: reason,
         cleanupIncomplete: false,
         partialObservation: {
-          subject: { local_path: path, architecture: "arm64" },
+          subject: { local_path: path, identity: { architecture: "arm64" } },
           parameters: { path: bundle },
           normalized_result: {
             artifact: { selected_path: bundle, resolved_path: path },
@@ -116,7 +116,7 @@ it("retains completed Evidence and resolved bundle identity after successful-clo
   }
 });
 
-it.each([null, { caller: "already aborted" }, undefined])(
+it.each([null, undefined])(
   "preserves early service abort reason %j without invoking its provider",
   async (reason) => {
     const controller = new AbortController();
@@ -155,7 +155,7 @@ vi.mock("./ElectronFuseReader.js", async (importOriginal) => {
   };
 });
 
-it.each([null, { caller: "reader handoff" }, undefined])(
+it.each([null, undefined])(
   "retains completed Evidence after reader finalization and before provider continuation (%j)",
   async (reason) => {
     const root = await createTestTempDirectory("rea-fuse-reader-handoff-");

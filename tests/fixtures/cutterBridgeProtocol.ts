@@ -1,9 +1,23 @@
+import { listenOnLoopback } from "../support/listenOnLoopback.js";
+import { readFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:net";
 import { createHmac } from "node:crypto";
 
-/** Authenticate real v2 frames before dispatching controlled bridge replies. */
+export const listenCutterServer = async (
+  server: ReturnType<typeof createServer>,
+): Promise<number> => (await listenOnLoopback(server)).port;
+
+export const windowsDescriptorReaderFixture = () => ({
+  verifyDirectory: () => true,
+  readDescriptor: (root: string, name: string, maxBytes: number) => {
+    const bytes = readFileSync(join(root, name));
+    if (bytes.byteLength > maxBytes) throw new Error("Descriptor too large");
+    return bytes;
+  },
+});
+
 export const authenticatedServer = (
   token: string,
   sessionId: string,
@@ -119,6 +133,7 @@ export const writeDescriptor = async (
     readonly currentFile?: string | null;
     readonly documentGeneration?: number;
     readonly maxRequestBytes?: number;
+    readonly bridgeSourceSha256?: string | null;
   } = {},
 ): Promise<void> =>
   writeFile(
@@ -136,6 +151,9 @@ export const writeDescriptor = async (
       ...(options.maxRequestBytes === undefined
         ? {}
         : { max_request_bytes: options.maxRequestBytes }),
+      ...(options.bridgeSourceSha256 === undefined
+        ? {}
+        : { bridge_source_sha256: options.bridgeSourceSha256 }),
     }),
     { mode: 0o600 },
   );

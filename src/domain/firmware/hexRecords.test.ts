@@ -2,15 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   HEX_RECORD_MAX_FILE_BYTES,
-  HEX_RECORD_MAX_RUNS,
   createHexRecordDecoder,
   detectHexRecordEncoding,
 } from "./hexRecords.js";
-import {
-  INTEL_HEX_MAX_LINE_CHARS,
-  SREC_MAX_LINE_CHARS,
-  type HexRecordEncoding,
-} from "./hexRecordSyntax.js";
+import type { HexRecordEncoding } from "./hexRecordSyntax.js";
 import {
   INTEL_HEX_I16,
   INTEL_HEX_I32_GAP,
@@ -18,6 +13,7 @@ import {
   SREC_S19,
   SREC_S37,
   SREC_WIKIPEDIA,
+  intelHexInterleavedRuns,
   intelHexRecord,
   srecRecord,
 } from "./hexRecords.fixture.js";
@@ -39,8 +35,12 @@ const decode = (
   return created.value.finish();
 };
 
-const image = (text: string, encoding: HexRecordEncoding = "intel-hex") => {
-  const decoded = decode(text, encoding);
+const image = (
+  text: string,
+  encoding: HexRecordEncoding = "intel-hex",
+  chunkBytes?: number,
+) => {
+  const decoded = decode(text, encoding, chunkBytes);
   if (!decoded.ok) throw new Error(decoded.error.message);
   return decoded.value;
 };
@@ -123,6 +123,22 @@ describe("Intel HEX decoding", () => {
     });
   });
 
+  it("carries linear data over 64 KiB and wraps it at 4 GiB", () => {
+    const text = [
+      intelHexRecord(4, 0, [0x08, 0x00]),
+      intelHexRecord(0, 0xfffe, [1, 2, 3, 4]),
+      intelHexRecord(4, 0, [0xff, 0xff]),
+      intelHexRecord(0, 0xfffe, [5, 6, 7, 8]),
+      intelHexRecord(1, 0),
+      "",
+    ].join("\n");
+    expect(regionSummary(text)).toEqual([
+      { start: 0, end: 1, hex: "0708" },
+      { start: 0x0800_fffe, end: 0x0801_0001, hex: "01020304" },
+      { start: 0xffff_fffe, end: 0xffff_ffff, hex: "0506" },
+    ]);
+  });
+
   it("accepts identical overlap as duplicate bytes and rejects conflicts", () => {
     expect(
       image(":0400000001020304F2\n:020002000304F5\n:00000001FF\n"),
@@ -135,77 +151,166 @@ describe("Intel HEX decoding", () => {
     ).toEqual({
       ok: false,
       error: {
-        kind: "format",
-        message:
-          "address 0x00000003 written with different values at line 1 (0x04) and line 2 (0x99)",
+        kind: "malformed",
+        message: expect.stringMatching(
+          /0x00000003\b.*different values.*line 1\b.*0x04\b.*line 2\b.*0x99\b/iu,
+        ),
       },
     });
   });
+});
 
+describe("Intel HEX malformed records", () => {
   it.each([
     [
       "checksum",
       INTEL_HEX_I32_GAP.replace("BEEFC3", "BEEFC4"),
-      "line 4: record type 00 checksum 0xc4 does not match computed 0xc3",
+      /line 4.*00.*checksum.*0xc4.*0xc3/iu,
     ],
     [
       "unknown type",
       INTEL_HEX_I32_GAP.replace(":00000001FF", ":00000006FA\n:00000001FF"),
-      "line 6: unknown record type 06",
+      /line 6.*unknown.*06/iu,
     ],
-    ["odd length", ":0000000\n", "line 1: odd number of hex digits (7)"],
-    ["non-hex", ":00000001FG\n", "line 1: invalid character 0x47 at column 11"],
+    ["odd length", ":0000000\n", /line 1.*odd.*hex digits.*7/iu],
+    [
+      "odd invalid final digit",
+      ":000000G\n",
+      /line 1.*invalid.*0x47.*column 8/iu,
+    ],
+    ["first invalid digit", ":0G0000Z\n", /line 1.*invalid.*0x47.*column 3/iu],
+    ["non-hex", ":00000001FG\n", /line 1.*invalid.*0x47.*column 11/iu],
     [
       "lone CR",
       ":00000001FF\r:00000001FF\n",
-      "line 1: invalid character 0x0d at column 12",
+      /line 1.*invalid.*0x0d.*column 12/iu,
     ],
-    [
-      "byte count",
-      ":0200000001FD\n",
-      "line 1: record type 00 byte count 0x02 declares 2 data bytes, but the line holds 1",
-    ],
+    ["byte count", ":0200000001FD\n", /line 1.*00.*0x02.*2 data bytes.*1/iu],
     [
       "fixed length",
       `${intelHexRecord(4, 0, [8])}\n`,
-      "line 1: record type 04 requires 2 data bytes, found 1",
+      /line 1.*04.*2 data bytes.*1/iu,
+    ],
+    [
+      "segment start with a reserved offset",
+      `${intelHexRecord(3, 0x1234, [0, 0, 0, 1])}\n`,
+      /line 1.*03.*0x0000.*0x1234/iu,
+    ],
+    [
+      "linear start with a reserved offset",
+      `${intelHexRecord(5, 0x1234, [0, 0, 0, 1])}\n`,
+      /line 1.*05.*0x0000.*0x1234/iu,
     ],
     [
       "extended address with a non-zero address field",
       ":020001040800F1\n",
-      "line 1: record type 04 requires address 0x0000, found 0x0001",
+      /line 1.*04.*0x0000.*0x0001/iu,
     ],
     [
       "segment address with a non-zero address field",
       `${intelHexRecord(2, 0x10, [0x10, 0x00])}\n`,
-      "line 1: record type 02 requires address 0x0000, found 0x0010",
+      /line 1.*02.*0x0000.*0x0010/iu,
     ],
     [
-      "offset wrap",
-      ":020000040000FA\n:10FFF800000102030405060708090A0B0C0D0E0F81\n:00000001FF\n",
-      "line 2: data at offset 0xfff8 with 16 bytes wraps past 0xffff",
-    ],
-    [
-      "record after EOF",
-      `${INTEL_HEX_I8}:00000001FF\n`,
-      "line 3: record follows the termination record at line 2",
+      "segmented offset wrap",
+      ":020000020000FC\n:10FFF800000102030405060708090A0B0C0D0E0F81\n:00000001FF\n",
+      /line 2.*0xfff8.*16 bytes.*wraps.*0xffff/iu,
     ],
     [
       "conflicting start",
       `${intelHexRecord(5, 0, [0, 0, 0, 1])}\n${intelHexRecord(5, 0, [0, 0, 0, 2])}\n`,
-      "line 2: start address 0x00000002 conflicts with 0x00000001 declared at line 1",
+      /line 2.*0x00000002.*conflicts.*0x00000001.*line 1/iu,
     ],
     [
       "I16HEX above 0xfffff",
       `${intelHexRecord(2, 0, [0xff, 0xff])}\n${intelHexRecord(0, 0x20, [1])}\n`,
-      "line 2: I16HEX data at 0x00100010 with 1 bytes exceeds the 20-bit address 0xfffff",
+      /line 2.*I16HEX.*0x00100010.*1 bytes.*20.bit.*0xfffff/iu,
     ],
   ])("fails closed on %s", (_name, text, message) => {
     const decoded = decode(text);
     expect(decoded.ok).toBe(false);
     if (decoded.ok) return;
-    expect(decoded.error.kind).toBe("format");
-    expect(decoded.error.message).toContain(message);
+    expect(decoded.error.kind).toBe("malformed");
+    expect(decoded.error.message).toMatch(message);
+  });
+});
+
+describe("Hex record truncation at end of file", () => {
+  it.each([
+    {
+      label: "Intel HEX record header",
+      encoding: "intel-hex" as const,
+      text: `${intelHexRecord(0, 0, [0])}\n:02000004`,
+      line: 2,
+      detail: /record holds 4 bytes.*need 5/iu,
+    },
+    {
+      label: "Intel HEX odd hex digit",
+      encoding: "intel-hex" as const,
+      text: `${intelHexRecord(0, 0, [0])}\n:0200000`,
+      line: 2,
+      detail: /odd number of hex digits.*7/iu,
+    },
+    {
+      label: "S-record type character",
+      encoding: "srec" as const,
+      text: `${srecRecord(1, 0, [0x2a])}\nS`,
+      line: 2,
+      detail: /no type character/iu,
+    },
+    {
+      label: "S-record byte count",
+      encoding: "srec" as const,
+      text: `${srecRecord(1, 0, [0x2a])}\nS1`,
+      line: 2,
+      detail: /line holds 0/iu,
+    },
+  ])(
+    "reports a cut $label as truncated",
+    ({ encoding, text, line, detail }) => {
+      const decoded = decode(text, encoding, 1);
+      expect(decoded).toMatchObject({
+        ok: false,
+        error: {
+          kind: "truncated",
+          message: expect.stringMatching(new RegExp(`line ${line}.*`, "iu")),
+        },
+      });
+      if (decoded.ok) return;
+      expect(decoded.error.message).toMatch(detail);
+    },
+  );
+
+  it.each([
+    ["intel-hex", intelHexRecord(0, 0, [0]), intelHexRecord(1, 0, [])],
+    ["srec", srecRecord(1, 0, [0x2a]), srecRecord(9, 0, [])],
+  ] as const)(
+    "checks the declared size of a final %s record with an odd digit",
+    (encoding, first, last) => {
+      expect(
+        decode(`${first}\n${last.slice(0, -1)}`, encoding, 1),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: "truncated" },
+      });
+      expect(decode(`${first}\n${last}0`, encoding, 1)).toMatchObject({
+        ok: false,
+        error: {
+          kind: "malformed",
+          message: expect.stringContaining("odd number of hex digits"),
+        },
+      });
+    },
+  );
+
+  it("keeps a newline-terminated short record malformed", () => {
+    expect(decode(":02000004\n")).toEqual({
+      ok: false,
+      error: {
+        kind: "malformed",
+        message: expect.stringMatching(/line 1.*record holds 4 bytes/iu),
+      },
+    });
   });
 });
 
@@ -216,7 +321,7 @@ describe("Intel HEX lines, termination and limits", () => {
     expect(decoded.regions).toHaveLength(2);
     expect(decoded.metadata.termination).toBe("absent");
     expect(decoded.limitations).toEqual([
-      "Intel HEX has no termination record; the file may be truncated.",
+      expect.stringMatching(/no termination record.*may be truncated/iu),
     ]);
   });
 
@@ -226,9 +331,36 @@ describe("Intel HEX lines, termination and limits", () => {
       metadata: { line_count: 5, record_count: 2 },
       regions: [{ start: 0x30, firstLine: 2, lastLine: 2 }],
     });
-    // A final record without a line ending still decodes.
     expect(image(":00000001FF").terminated).toBe(true);
   });
+
+  it.each([
+    ["a leftover tail", "0001FF\n3D4F0D\n:00000001FF\n", 3, 5],
+    ["a second image after a blank line", ` \t\r\n${INTEL_HEX_I8}`, 4, 5],
+    ["an overlong line", `${"0".repeat(2_000)}\n`, 3, 3],
+    ["an unterminated byte", "\u001a", 3, 3],
+  ])(
+    "keeps the image that the EOF record ends before %s",
+    (_name, tail, trailingLine, lineCount) => {
+      const plain = image(INTEL_HEX_I8);
+      expect(plain).toMatchObject({
+        terminated: true,
+        trailingLine: null,
+        limitations: [],
+      });
+      for (const chunkBytes of [1, 7, 4_096])
+        expect(
+          image(`${INTEL_HEX_I8}${tail}`, "intel-hex", chunkBytes),
+        ).toEqual({
+          ...plain,
+          metadata: { ...plain.metadata, line_count: lineCount },
+          trailingLine,
+          limitations: [
+            `The termination record at line 2 ends the Intel HEX image. Content from line ${String(trailingLine)} on was not read as records.`,
+          ],
+        });
+    },
+  );
 
   it("bounds line length at the format maximum", () => {
     const longest = intelHexRecord(
@@ -236,39 +368,31 @@ describe("Intel HEX lines, termination and limits", () => {
       0,
       Array.from({ length: 255 }, () => 1),
     );
-    expect(longest).toHaveLength(INTEL_HEX_MAX_LINE_CHARS);
+    expect(longest).toHaveLength(521);
     expect(image(`${longest}\r\n:00000001FF\n`).metadata.data_bytes).toBe(255);
-    const decoded = decode(`${longest}0\n`);
+    const decoded = decode(`${longest} \n:00000001FF\n`);
     expect(decoded).toMatchObject({
       ok: false,
       error: {
-        kind: "format",
-        message: "line 1: line exceeds the 521-character Intel HEX maximum",
+        kind: "malformed",
+        message: expect.stringMatching(/line 1.*521.*Intel HEX/iu),
       },
     });
   });
 
-  it("bounds address runs before creating another", () => {
-    const records = (count: number): string => {
-      const rows: string[] = [];
-      for (let index = 0; index < count; index += 1) {
-        const address = index * 2;
-        if (address % 0x1_0000 === 0)
-          rows.push(
-            intelHexRecord(4, 0, [address >>> 24, (address >>> 16) & 0xff]),
-          );
-        rows.push(intelHexRecord(0, address & 0xffff, [index & 0xff]));
-      }
-      return `${rows.join("\n")}\n:00000001FF\n`;
-    };
-    expect(image(records(HEX_RECORD_MAX_RUNS)).regions).toHaveLength(
-      HEX_RECORD_MAX_RUNS,
-    );
-    const over = decode(records(HEX_RECORD_MAX_RUNS + 1), "intel-hex", 65_536);
-    expect(over).toMatchObject({
-      ok: false,
-      error: { kind: "limit", boundary: "capacity" },
+  it("merges the full physical run allowance into one exact address range", () => {
+    const decoded = image(intelHexInterleavedRuns());
+    expect(decoded.metadata).toMatchObject({
+      data_record_count: 65_536,
+      region_count: 1,
+      data_bytes: 65_536,
     });
+    expect(decoded.regions).toMatchObject([
+      { start: 0, end: 0xffff, recordCount: 65_536 },
+    ]);
+    expect([...decoded.regions[0]!.bytes.subarray(-4)]).toEqual([
+      252, 253, 254, 255,
+    ]);
   });
 
   it("refuses a file over the fixed size ceiling before allocation", () => {
@@ -326,15 +450,30 @@ describe("S-record decoding", () => {
       variant: "S19",
     });
     expect(decoded.limitations).toEqual([
-      "S-record termination S7 does not match the address width of S1 data records.",
+      expect.stringMatching(
+        /termination.*S7.*does not match.*address width.*S1/iu,
+      ),
     ]);
+  });
+
+  it("keeps the image that the S9 record ends before other content", () => {
+    const plain = image(SREC_S19, "srec");
+    const lines = plain.metadata.line_count;
+    expect(image(`${SREC_S19}S104002042A9 junk\n`, "srec")).toEqual({
+      ...plain,
+      metadata: { ...plain.metadata, line_count: lines + 1 },
+      trailingLine: lines + 1,
+      limitations: [
+        `The termination record at line ${String(lines)} ends the S-record image. Content from line ${String(lines + 1)} on was not read as records.`,
+      ],
+    });
   });
 
   it("keeps regions with unknown termination when S9 is missing", () => {
     const decoded = image(SREC_S19.replace("S9030000FC\n", ""), "srec");
     expect(decoded.terminated).toBe(false);
     expect(decoded.limitations).toEqual([
-      "S-record has no termination record; the file may be truncated.",
+      expect.stringMatching(/no termination record.*may be truncated/iu),
     ]);
   });
 
@@ -342,33 +481,33 @@ describe("S-record decoding", () => {
     [
       "count mismatch",
       SREC_S19.replace("S5030002FA", "S5030003F9"),
-      "line 4: record type S5 declares 3 data records, but 2 precede it",
+      /line 4.*S5.*3 data records.*2/iu,
     ],
-    ["reserved S4", "S4030000FC\n", "line 1: reserved record type S4"],
+    ["reserved S4", "S4030000FC\n", /line 1.*reserved.*S4/iu],
     [
       "second header",
       `${SREC_S19.split("\n")[0] ?? ""}\n${SREC_S19}`,
-      "line 2: second S0 header record; the first is at line 1",
+      /line 2.*second S0.*line 1/iu,
     ],
     [
       "S9 with data",
       `${srecRecord(9, 0, [1])}\n`,
-      "line 1: record type S9 byte count 0x04 does not fit its 2-byte address and checksum",
+      /line 1.*S9.*0x04.*2.byte address.*checksum/iu,
     ],
     [
       "S1 crossing 0xffff",
       `${srecRecord(1, 0xffff, [1, 2])}\n`,
-      "line 1: record type S1 data at 0x0000ffff with 2 bytes crosses 0xffff",
+      /line 1.*S1.*0x0000ffff.*2 bytes.*crosses 0xffff/iu,
     ],
     [
       "S3 crossing 0xffffffff",
       `${srecRecord(3, 0xffff_ffff, [1, 2])}\n`,
-      "crosses 0xffffffff",
+      /crosses 0xffffffff/iu,
     ],
   ])("fails closed on %s", (_name, text, message) => {
     const decoded = decode(text, "srec");
     expect(decoded.ok).toBe(false);
-    if (!decoded.ok) expect(decoded.error.message).toContain(message);
+    if (!decoded.ok) expect(decoded.error.message).toMatch(message);
   });
 
   it("bounds line length at the format maximum", () => {
@@ -377,9 +516,15 @@ describe("S-record decoding", () => {
       0,
       Array.from({ length: 252 }, () => 1),
     );
-    expect(longest).toHaveLength(SREC_MAX_LINE_CHARS);
-    expect(image(`${longest}\n`, "srec").metadata.data_bytes).toBe(252);
-    expect(decode(`${longest} 0\n`, "srec").ok).toBe(false);
+    expect(longest).toHaveLength(514);
+    expect(image(`${longest}\r\n`, "srec").metadata.data_bytes).toBe(252);
+    expect(decode(`${longest} \n`, "srec")).toMatchObject({
+      ok: false,
+      error: {
+        kind: "malformed",
+        message: expect.stringMatching(/line 1.*514.*S-record/iu),
+      },
+    });
   });
 });
 

@@ -2,27 +2,42 @@ import { z } from "zod";
 
 import {
   BINARY_ARCHITECTURES,
-  ELF_METADATA_ARCHITECTURES,
+  HEADER_ARCHITECTURE_EXCLUSIONS,
   RAW_ONLY_ARCHITECTURES,
 } from "./binaryTargetTypes.js";
 import { digestSchema } from "./digests.js";
+import { localPathStringSchema } from "./localPath.js";
+import { machODebugCompanionCommitmentShape } from "./machoDebugCompanion.js";
 import {
   binaryArchitectureSchema,
+  rawBinaryBaseAddressSchema,
   rawBinaryEntryPointSchema,
+  rawBinaryVectorTableAddressSchema,
 } from "./rawBinary.js";
-import { ZIP_PACKAGE_FORMATS } from "./zipPackageFormat.js";
+import { architectureVariantSchema } from "./architectureVariant.js";
+import { targetFormatsOfKind } from "./targetFormats.js";
 
 const architectureSchema = z.enum(BINARY_ARCHITECTURES);
-const headerArchitectureSchema = architectureSchema.exclude([
-  ...ELF_METADATA_ARCHITECTURES,
-  ...RAW_ONLY_ARCHITECTURES,
-  "hexagon",
-  "arm64_32",
-]);
-const identity = { path: z.string(), sha256: digestSchema };
+const headerArchitectureSchema = architectureSchema.exclude(
+  HEADER_ARCHITECTURE_EXCLUSIONS,
+);
+const identity = {
+  path: z.string(),
+  sha256: digestSchema,
+  caller_input_path: localPathStringSchema
+    .exactOptional()
+    .describe(
+      "Verbatim selected path when it differs from the inspected file path.",
+    ),
+};
+const debugCompanionSchema = z
+  .object(machODebugCompanionCommitmentShape)
+  .exactOptional()
+  .describe(
+    "Caller-selected dSYM companion admitted for this Mach-O target; omitted when none was admitted.",
+  );
 const executable = { ...identity, kind: z.literal("executable") };
 
-/** Live target classifications; historical Evidence and snapshots retain their own admission. */
 export const liveBinaryTargetSummaryVariants = [
   z.object({
     ...executable,
@@ -36,10 +51,17 @@ export const liveBinaryTargetSummaryVariants = [
     ...executable,
     format: z.literal("mach-o"),
     architecture: z.enum([...headerArchitectureSchema.options, "arm64_32"]),
+    debug_companion: debugCompanionSchema,
   }),
   z.object({
     ...executable,
-    format: z.enum(["mach-o-universal", "pe", "dos-mz", "dos-com"]),
+    format: z.literal("mach-o-universal"),
+    architecture: headerArchitectureSchema,
+    debug_companion: debugCompanionSchema,
+  }),
+  z.object({
+    ...executable,
+    format: z.enum(["pe", "dos-mz", "dos-com"]),
     architecture: headerArchitectureSchema,
   }),
   z.object({
@@ -47,8 +69,19 @@ export const liveBinaryTargetSummaryVariants = [
     format: z.literal("raw-binary"),
     architecture: binaryArchitectureSchema,
     entry_point: rawBinaryEntryPointSchema.describe(
-      "Canonical caller-selected address where raw file offset 0 is mapped and execution is seeded.",
+      "Canonical code entry where execution is seeded. Raw file offset 0 is also mapped here unless base_address is present.",
     ),
+    base_address: rawBinaryBaseAddressSchema
+      .exactOptional()
+      .describe(
+        "Canonical address of raw file offset 0. Present when the load names a separate base or an architecture_variant.",
+      ),
+    architecture_variant: architectureVariantSchema.exactOptional(),
+    vector_table_address: rawBinaryVectorTableAddressSchema
+      .exactOptional()
+      .describe(
+        "Canonical address of the vector table whose Reset word gave entry_point. Present only when entry_point was omitted.",
+      ),
   }),
   z.object({
     ...executable,
@@ -67,23 +100,11 @@ export const liveBinaryTargetSummaryVariants = [
   z.object({
     ...identity,
     kind: z.literal("archive"),
-    format: z.enum([
-      ...ZIP_PACKAGE_FORMATS,
-      "asar",
-      "ines",
-      "godot-pck",
-      "unityfs",
-      "wxapkg",
-      "uimage",
-      "dmg",
-      "pkg",
-      "intel-hex",
-      "srec",
-      "esp-image",
-      "uf2",
-      "dfuse",
-      "fit",
-    ]),
+    format: z.enum(
+      targetFormatsOfKind("archive").filter(
+        (format) => format !== "esp-flash-image",
+      ),
+    ),
     architecture: z.null(),
   }),
   z.object({
@@ -113,12 +134,11 @@ export const liveBinaryTargetSummaryVariants = [
   z.object({
     ...identity,
     kind: z.literal("artifact"),
-    format: z.enum(["plist", "javascript", "source-map"]),
+    format: z.enum(targetFormatsOfKind("artifact")),
     architecture: z.null(),
   }),
 ] as const;
 
-/** Exact wire projection of the currently admitted canonical target variants. */
 export const liveBinaryTargetSummarySchema = z.discriminatedUnion(
   "format",
   liveBinaryTargetSummaryVariants,

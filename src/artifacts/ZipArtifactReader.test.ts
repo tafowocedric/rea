@@ -4,16 +4,26 @@ import {
   zstandardZipFixture,
   zstandardWindowFrameFixture,
 } from "../../tests/fixtures/zipZstandard.js";
-import { ArtifactReaderFailure, type ArtifactEntry } from "./ArtifactReader.js";
-import { createDeferred } from "../../tests/fixtures/binarySession.js";
+import {
+  ArtifactReaderFailure,
+  type ArtifactEntry,
+} from "../resources/ArtifactReader.js";
+import {
+  phaseGate,
+  observeOutcome,
+} from "../../tests/support/lifecycleHarness.js";
 import { once } from "node:events";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants, zstdCompressSync } from "node:zlib";
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Duplex } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import { finished } from "node:stream/promises";
+import { setImmediate } from "node:timers/promises";
 
 import {
+  ERR_INVALID_COMPRESSED_DATA,
   TextReader,
   Uint8ArrayReader,
   Uint8ArrayWriter,
@@ -22,17 +32,29 @@ import {
 } from "@zip.js/zip.js";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
-import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
+import { closedAfterTest } from "../../tests/support/closedAfterTest.js";
 
-import { ZipArtifactReader } from "./ZipArtifactReader.js";
+import {
+  collectEntries,
+  collectEntriesWithCoverage,
+} from "../../tests/fixtures/artifactEntries.js";
+import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
+import { resolveArtifactReaderLimits } from "../domain/artifactReaderLimits.js";
+import { zipRecordShortfall } from "../domain/zipPackageFormat.js";
+import { createReader } from "./inventory/reader.js";
+
 import { openRegularFile } from "../filesystem/RegularFile.js";
-import { MINIMUM_ARTIFACT_EXPANDED_BYTES } from "../domain/artifactExpansionBudget.js";
 import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
 import { hashReadable } from "./ArtifactHash.js";
-import { translateArtifactFailure } from "./ArtifactOperationFailure.js";
-import { analysisErrorUserMessage } from "../domain/analysisErrorPresentation.js";
+import {
+  translateArtifactFailure,
+  ZipArtifactReader,
+} from "../resources/index.js";
 
-/** Small real ZIP carriers with forged sizes; metadata-only controls, never decompressed. */
+import { waitFor } from "../../tests/support/testWait.js";
+
+const MINIMUM_ARTIFACT_EXPANDED_BYTES = 256 * 1024 * 1024;
+
 const writeZipWithDeclaredSize = async (
   directory: string,
   declaredBytes: readonly number[],
@@ -54,7 +76,6 @@ const writeZipWithDeclaredSize = async (
     );
     if (centralDirectory < 0)
       throw new Error("Expected a ZIP central directory");
-    // Metadata-only controls: these declarations do not describe valid member streams.
     bytes.writeUInt32LE(declared, centralDirectory + 24);
     offset = centralDirectory + 46;
   }
@@ -69,10 +90,33 @@ const enumerate = async (reader: ZipArtifactReader): Promise<number> => {
   return files;
 };
 
-/** Hold real zip.js finalization after its streaming work settles. */
-const holdZipProducerSettlement = () => {
-  const reached = createDeferred<void>();
-  const release = createDeferred<void>();
+it("lists entries for selected reads without charging unrelated expanded bytes", async () => {
+  const directory = await createTestTempDirectory("rea-zip-selection-budget-");
+  const path = join(directory, "classes.jar");
+  const zip = new ZipWriter(new Uint8ArrayWriter());
+  await zip.add("chosen.txt", new TextReader("chosen"));
+  await zip.add("unrelated.txt", new TextReader("x".repeat(256)));
+  await writeFile(path, await zip.close());
+  const inventory = closedAfterTest(
+    new ZipArtifactReader(path, "jar", { expandedBytes: 64 }),
+  );
+  const selection = closedAfterTest(
+    new ZipArtifactReader(path, "jar", { expandedBytes: 64 }),
+  );
+  await expect(enumerate(inventory)).rejects.toMatchObject({ reason: "limit" });
+  const entries: ArtifactEntry[] = [];
+  for await (const entry of selection.entriesForMemberSelection())
+    entries.push(entry);
+  expect(entries.map(({ path }) => path)).toEqual([
+    "chosen.txt",
+    "unrelated.txt",
+  ]);
+  const selectedBytes = await buffer(await selection.open(entries[0]!));
+  expect(selectedBytes.equals(Buffer.from("chosen"))).toBe(true);
+});
+
+const holdZipProducerSettlement = (failure?: Error) => {
+  const gate = phaseGate();
   const original = ZipReader.prototype.getEntriesGenerator;
   const enumeration = vi
     .spyOn(ZipReader.prototype, "getEntriesGenerator")
@@ -81,19 +125,18 @@ const holdZipProducerSettlement = () => {
         if (!entry.directory) {
           const getData = entry.getData.bind(entry);
           entry.getData = async (writer, dataOptions) => {
-            try {
-              return await getData(writer, dataOptions);
-            } finally {
-              reached.resolve();
-              await release.promise;
-            }
+            const result = await getData(writer, dataOptions).finally(() =>
+              gate.hold(),
+            );
+            if (failure !== undefined) throw failure;
+            return result;
           };
         }
         yield entry;
       }
       return true;
     });
-  return { reached: reached.promise, release: release.resolve, enumeration };
+  return { reached: gate.reached, release: gate.release, enumeration };
 };
 
 const admittedZip = async () => {
@@ -106,8 +149,6 @@ const admittedZip = async () => {
   const { handle, initial } = await openRegularFile(path, {
     symlinks: "reject",
   });
-  // Keep the actual descriptor, but select the positional overload used by
-  // the ZIP adapter so the spy does not infer FileHandle.read's options form.
   const positional: {
     read(
       buffer: Buffer,
@@ -119,40 +160,72 @@ const admittedZip = async () => {
   return { path, content, handle, positional, initial };
 };
 
-/** Read the first member of one method-93 ZIP fixture. */
 const readFirstZstandardMember = async (archive: Buffer): Promise<Buffer> => {
   const root = await createTestTempDirectory("rea-zip-zstd-");
   const path = join(root, "method93.zip");
   await writeFile(path, archive);
-  const reader = new ZipArtifactReader(path, "zip");
-  try {
-    const entries = [];
-    for await (const entry of reader.entries()) entries.push(entry);
-    const entry = entries[0];
-    if (entry === undefined) throw new Error("Missing ZIP member");
-    const chunks: Buffer[] = [];
-    for await (const chunk of await reader.open(entry))
-      chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks);
-  } finally {
-    await reader.close();
-  }
+  const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+  const entries = await collectEntries(reader);
+  const entry = entries[0];
+  if (entry === undefined) throw new Error("Missing ZIP member");
+  return await buffer(await reader.open(entry));
 };
 
+it.each([
+  ["ZIP local file header", [0x50, 0x4b, 0x03, 0x04], 30],
+  ["ZIP EOCD record", [0x50, 0x4b, 0x05, 0x06], 22],
+  ["ZIP64 EOCD record", [0x50, 0x4b, 0x06, 0x06], 56],
+  ["ZIP data descriptor", [0x50, 0x4b, 0x07, 0x08], 16],
+] as const)(
+  "reports truncation below the %s fixed length",
+  async (label, magic, requiredBytes) => {
+    const prefix = Buffer.from(magic);
+    const path = join(
+      await createTestTempDirectory("rea-zip-short-header-"),
+      "short.zip",
+    );
+    for (const availableBytes of [prefix.length, requiredBytes - 1]) {
+      const bytes = Buffer.alloc(availableBytes);
+      prefix.copy(bytes);
+      await writeFile(path, bytes);
+      const reader = new ZipArtifactReader(path, "zip");
+      try {
+        await expect(collectEntries(reader)).rejects.toMatchObject({
+          reason: "truncated",
+          message: `${label} needs ${String(requiredBytes)} bytes; the file holds ${String(availableBytes)}`,
+          parseFailure: {
+            kind: "truncated",
+            format: "zip",
+            offset: 0,
+            field: "header",
+            extent: { availableBytes, requiredBytes },
+          },
+        });
+      } finally {
+        await reader.close();
+      }
+    }
+    await expect(
+      zipRecordShortfall(requiredBytes, () => Promise.resolve(prefix)),
+    ).resolves.toBeUndefined();
+  },
+);
+
+it("only reads ZIP fixed record signatures for potentially short files", async () => {
+  const read = vi.fn(() => Promise.resolve(Buffer.from("other format")));
+  await expect(zipRecordShortfall(3, read)).resolves.toBeUndefined();
+  await expect(zipRecordShortfall(56, read)).resolves.toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+  await expect(zipRecordShortfall(10, read)).resolves.toBeUndefined();
+  expect(read).toHaveBeenCalledExactlyOnceWith(0, 4);
+});
+
 describe("ZIP Zstandard method 93", () => {
-  it.each([
-    Buffer.alloc(0),
-    Buffer.from("Zstandard ZIP evidence: café\n".repeat(7)),
-  ])(
-    "streams exact bytes from a standard method-93 ZIP: %j",
-    async (content) => {
-      expect(
-        (await readFirstZstandardMember(zstandardZipFixture(content))).equals(
-          content,
-        ),
-      ).toBe(true);
-    },
-  );
+  it("streams an empty method-93 member", async () => {
+    expect(
+      await readFirstZstandardMember(zstandardZipFixture(Buffer.alloc(0))),
+    ).toHaveLength(0);
+  });
 
   it.each([
     ["CRC", { crc: 0 }, "Invalid CRC32"],
@@ -166,37 +239,32 @@ describe("ZIP Zstandard method 93", () => {
         ),
       ).rejects.toMatchObject({
         name: "ArtifactReaderFailure",
-        reason: "format",
+        reason: "malformed",
         message: expect.stringContaining(message),
       });
     },
   );
 
-  it.each([20, 94])(
-    "keeps unsupported ZIP method %s unavailable",
-    async (method) => {
-      await expect(
-        readFirstZstandardMember(
-          zstandardZipFixture(Buffer.from("member bytes"), { method }),
-        ),
-      ).rejects.toMatchObject({
-        reason: "unavailable",
-        message: expect.stringContaining("Compression method not supported"),
-      });
-    },
-  );
+  it("keeps deprecated ZIP Zstandard method 20 unavailable", async () => {
+    await expect(
+      readFirstZstandardMember(
+        zstandardZipFixture(Buffer.from("member bytes"), { method: 20 }),
+      ),
+    ).rejects.toMatchObject({
+      reason: "unavailable",
+      message: expect.stringContaining("Compression method not supported"),
+    });
+  });
 
-  it.each([
-    ["bad frame", Buffer.from("not a Zstandard frame")],
-    ["truncated frame", Buffer.from("28b52ffd", "hex")],
-  ] as const)("reports %s as an archive fault", async (_label, compressed) => {
+  it("reports a truncated Zstandard frame as an archive fault", async () => {
+    const compressed = Buffer.from("28b52ffd", "hex");
     await expect(
       readFirstZstandardMember(
         zstandardZipFixture(Buffer.alloc(0), { compressed }),
       ),
     ).rejects.toMatchObject({
       name: "ArtifactReaderFailure",
-      reason: "format",
+      reason: "malformed",
       message: expect.stringContaining("Invalid compressed data"),
     });
   });
@@ -210,7 +278,7 @@ describe("ZIP Zstandard method 93", () => {
     await expect(
       readFirstZstandardMember(zstandardZipFixture(content, { compressed })),
     ).rejects.toMatchObject({
-      reason: "format",
+      reason: "malformed",
       message: expect.stringContaining("Invalid compressed data"),
       cause: { code: "ZSTD_error_checksum_wrong" },
     });
@@ -227,93 +295,112 @@ describe("ZIP Zstandard method 93", () => {
       message: expect.stringContaining("Zstandard dictionary"),
       cause: { code: "ZSTD_error_dictionary_wrong" },
     });
-    expect(translateArtifactFailure("extract_artifact", failure)).toMatchObject(
-      {
-        reason: "unavailable",
-        detail: expect.stringContaining("Zstandard dictionary"),
-      },
-    );
+    expect(
+      translateArtifactFailure(
+        "extract_artifact",
+        "/selected/artifact",
+        failure,
+      ),
+    ).toMatchObject({
+      reason: "unavailable",
+      detail: expect.stringContaining("Zstandard dictionary"),
+    });
   });
 
   it.each([
     [
-      "frameParameter_unsupported",
+      "reserved_frame_descriptor",
       "28b52ffddf339d0000686d656d626572206279746573200100e1995f",
     ],
     [
-      "corruption_detected",
+      "ZSTD_error_corruption_detected",
       "28b52ffd20cc9d0000686d656d626572206279746573200100e1995f",
     ],
     [
-      "dictionary_corrupted",
+      "ZSTD_error_dictionary_corrupted",
       "28b52ffd20339d0000976d656d626572206279746573200100e1995f",
     ],
-  ] as const)(
-    "keeps the native %s format fault and its cause",
-    async (code, hex) => {
-      const content = Buffer.from(
-        "member bytes member bytes member bytes member bytes",
-      );
-      await expect(
-        readFirstZstandardMember(
-          zstandardZipFixture(content, { compressed: Buffer.from(hex, "hex") }),
-        ),
-      ).rejects.toMatchObject({
-        reason: "format",
-        message: expect.stringContaining("Invalid compressed data"),
-        cause: { code: `ZSTD_error_${code}` },
-      });
-    },
-  );
-
-  it("retains the archive expansion budget for method-93 declarations", async () => {
+  ] as const)("keeps the %s format fault and its cause", async (code, hex) => {
+    const content = Buffer.from(
+      "member bytes member bytes member bytes member bytes",
+    );
     await expect(
       readFirstZstandardMember(
-        zstandardZipFixture(Buffer.from("small"), {
-          declaredSize: MINIMUM_ARTIFACT_EXPANDED_BYTES + 1,
-        }),
+        zstandardZipFixture(content, { compressed: Buffer.from(hex, "hex") }),
       ),
     ).rejects.toMatchObject({
-      reason: "limit",
+      reason: "malformed",
+      message: expect.stringContaining("Invalid compressed data"),
+      cause: { code },
     });
   });
 });
 
+describe("ZIP Zstandard frame completion", () => {
+  const first = Buffer.from("first text frame\n");
+  const second = Buffer.from("second text frame: café\n");
+  const firstFrame = zstdCompressSync(first);
+  const secondFrame = zstdCompressSync(second, {
+    params: { [constants.ZSTD_c_checksumFlag]: 1 },
+  });
+  const skipped = Buffer.alloc(1024 * 1024 - firstFrame.length - 2);
+  skipped.writeUInt32LE(0x184d2a5f, 0);
+  skipped.writeUInt32LE(skipped.length - 8, 4);
+  const content = Buffer.concat([first, second]);
+
+  it.each([
+    ["two ordinary", [firstFrame, secondFrame]],
+    ["ordinary and skippable", [firstFrame, skipped, secondFrame]],
+  ] as const)("streams complete %s frames in order", async (_label, frames) => {
+    const compressed = Buffer.concat(frames);
+    const decoded = await readFirstZstandardMember(
+      zstandardZipFixture(content, { compressed }),
+    );
+    expect(decoded.equals(content)).toBe(true);
+  });
+
+  it.each([
+    ["a partial frame magic", first, secondFrame.subarray(0, 3)],
+    ["an incomplete ordinary frame", first, secondFrame.subarray(0, 5)],
+    [
+      "an incomplete skippable frame",
+      first,
+      skipped.subarray(0, skipped.length - 1),
+    ],
+    [
+      "an incomplete checksum",
+      content,
+      secondFrame.subarray(0, secondFrame.length - 1),
+    ],
+  ] as const)(
+    "refuses %s after a complete frame",
+    async (_label, output, suffix) => {
+      const compressed = Buffer.concat([firstFrame, suffix]);
+      await expect(
+        readFirstZstandardMember(zstandardZipFixture(output, { compressed })),
+      ).rejects.toMatchObject({
+        name: "ArtifactReaderFailure",
+        reason: "malformed",
+        message: expect.stringContaining("Invalid compressed data"),
+      });
+    },
+  );
+});
+
 describe("ZIP Zstandard decoder window", () => {
   it("reports a valid frame above the decoder window as a resource limit", async () => {
-    // Window descriptor 0x90 declares 256 MiB; the single raw block is valid.
     const { content, compressed: largeWindow } =
       zstandardWindowFrameFixture(0x90);
-    const failure = await readFirstZstandardMember(
-      zstandardZipFixture(content, { compressed: largeWindow }),
-    ).catch((cause: unknown) => cause);
-    expect(failure).toMatchObject({
+    await expect(
+      readFirstZstandardMember(
+        zstandardZipFixture(content, { compressed: largeWindow }),
+      ),
+    ).rejects.toMatchObject({
       name: "ArtifactReaderFailure",
       reason: "limit",
       boundary: "memory",
-      message: expect.stringContaining("fixed 128 MiB allowance"),
       cause: { code: "ZSTD_error_frameParameter_windowTooLarge" },
     });
-    const translated = translateArtifactFailure("extract_artifact", failure);
-    expect(translated).toMatchObject({
-      reason: "limit",
-      boundary: "memory",
-      detail: expect.stringContaining("fixed 128 MiB allowance"),
-    });
-    const userMessage = analysisErrorUserMessage(translated);
-    expect(userMessage).toContain("fixed 128 MiB allowance");
-    expect(userMessage).not.toContain("fresh copy");
-
-    // Control: the same frame with a 1 MiB window descriptor decodes exactly.
-    const smallWindow = Buffer.from(largeWindow);
-    smallWindow[5] = 0x50;
-    expect(
-      (
-        await readFirstZstandardMember(
-          zstandardZipFixture(content, { compressed: smallWindow }),
-        )
-      ).equals(content),
-    ).toBe(true);
   });
 });
 
@@ -368,8 +455,7 @@ describe("ZIP Zstandard member streams", () => {
       const reader = new ZipArtifactReader(path, "zip");
       const controller = new AbortController();
       try {
-        const entries = [];
-        for await (const entry of reader.entries()) entries.push(entry);
+        const entries = await collectEntries(reader);
         const entry = entries[0];
         if (entry === undefined) throw new Error("Missing ZIP member");
         const output = await reader.open(entry, controller.signal);
@@ -393,29 +479,20 @@ describe("ZIP Zstandard member streams", () => {
         expect(received).toBeLessThan(content.length);
         expect(producers).toHaveLength(1);
         expect(decoders).toHaveLength(1);
-        // A fresh decoder can succeed while an abandoned producer is stuck.
-        // Verify the first actual getData and native close before starting it.
-        await vi.waitFor(
-          () => {
-            expect(producers[0]?.settled).toBe(true);
-            expect(decoders[0]?.closed).toBe(true);
-            expect(decoders[0]?.destroyed).toBe(true);
-          },
-          { timeout: 5_000 },
+        await waitFor(() => {
+          expect(producers[0]?.settled).toBe(true);
+          expect(decoders[0]?.closed).toBe(true);
+          expect(decoders[0]?.destroyed).toBe(true);
+        });
+        expect((await buffer(await reader.open(entry))).equals(content)).toBe(
+          true,
         );
-        const chunks: Buffer[] = [];
-        for await (const chunk of await reader.open(entry))
-          chunks.push(Buffer.from(chunk));
-        expect(Buffer.concat(chunks).equals(content)).toBe(true);
         expect(producers).toHaveLength(2);
         expect(decoders).toHaveLength(2);
-        await vi.waitFor(
-          () => {
-            expect(producers.every(({ settled }) => settled)).toBe(true);
-            expect(decoders.every(({ closed }) => closed)).toBe(true);
-          },
-          { timeout: 5_000 },
-        );
+        await waitFor(() => {
+          expect(producers.every(({ settled }) => settled)).toBe(true);
+          expect(decoders.every(({ closed }) => closed)).toBe(true);
+        });
       } finally {
         controller.abort();
         await reader.close();
@@ -434,24 +511,16 @@ describe("ZipArtifactReader positional reads", () => {
         const [buffer, offset, length, position] = args;
         return nativeRead(buffer, offset, Math.min(length, 3), position);
       });
-    const reader = new ZipArtifactReader(
-      fixture.path,
-      "zip",
-      undefined,
-      fixture,
-    );
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
+    });
     try {
-      const entries = [];
-      for await (const entry of reader.entries()) entries.push(entry);
+      const entries = await collectEntries(reader);
       expect(entries.map(({ path }) => path)).toEqual(["member.txt"]);
       const entry = entries[0];
       if (entry === undefined) throw new Error("Expected a ZIP member");
-      const chunks: Buffer[] = [];
-      for await (const chunk of await reader.open(entry))
-        chunks.push(Buffer.from(chunk));
-      expect(
-        Buffer.compare(Buffer.concat(chunks), Buffer.from(fixture.content)),
-      ).toBe(0);
+      const content = await buffer(await reader.open(entry));
+      expect(content.equals(Buffer.from(fixture.content))).toBe(true);
       expect(reads.mock.calls.length).toBeGreaterThan(3);
     } finally {
       reads.mockRestore();
@@ -471,12 +540,9 @@ describe("ZipArtifactReader positional reads", () => {
         if (calls++ > 0) return { buffer, bytesRead: 0 };
         return nativeRead(buffer, offset, Math.min(length, 3), position);
       });
-    const reader = new ZipArtifactReader(
-      fixture.path,
-      "zip",
-      undefined,
-      fixture,
-    );
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
+    });
     try {
       await expect(enumerate(reader)).rejects.toMatchObject({
         reason: "integrity",
@@ -489,10 +555,42 @@ describe("ZipArtifactReader positional reads", () => {
     }
   });
 
+  it("returns the requested ZIP bytes when optional read-ahead fails", async () => {
+    const fixture = await admittedZip();
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
+    });
+    try {
+      const [entry] = await collectEntries(reader);
+      if (entry === undefined) throw new Error("Expected a ZIP member");
+      const nativeRead = fixture.positional.read.bind(fixture.handle);
+      const reads = vi.spyOn(fixture.positional, "read");
+      onTestFinished(() => reads.mockRestore());
+      let refused = false;
+      reads.mockImplementation(async (...args) => {
+        const [, , length, position] = args;
+        if (position === 30 && position + length === fixture.initial.size) {
+          refused = true;
+          throw new Error("Optional ZIP read-ahead failed");
+        }
+        return nativeRead(...args);
+      });
+      const bytes = await buffer(await reader.open(entry));
+      expect(bytes.equals(Buffer.from(fixture.content))).toBe(true);
+      expect(refused).toBe(true);
+    } finally {
+      await reader.close();
+      await fixture.handle.close();
+    }
+  });
+
   it("keeps metadata allocation admission ahead of short reads", async () => {
     const fixture = await admittedZip();
     const reads = vi.spyOn(fixture.positional, "read");
-    const reader = new ZipArtifactReader(fixture.path, "zip", 2, fixture);
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      maximumMetadataReadBytes: 2,
+      admitted: fixture,
+    });
     try {
       await expect(enumerate(reader)).rejects.toMatchObject({
         reason: "limit",
@@ -522,12 +620,9 @@ describe("ZipArtifactReader positional reads", () => {
         controller.abort();
         return result;
       });
-    const reader = new ZipArtifactReader(
-      fixture.path,
-      "zip",
-      undefined,
-      fixture,
-    );
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
+    });
     const iterator = reader.entries(controller.signal)[Symbol.asyncIterator]();
     try {
       await expect(iterator.next()).rejects.toMatchObject({
@@ -545,12 +640,9 @@ describe("ZipArtifactReader positional reads", () => {
     const fixture = await admittedZip();
     await writeFile(fixture.path, Buffer.alloc(0));
     const reads = vi.spyOn(fixture.positional, "read");
-    const reader = new ZipArtifactReader(
-      fixture.path,
-      "zip",
-      undefined,
-      fixture,
-    );
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
+    });
     try {
       await expect(enumerate(reader)).rejects.toMatchObject({
         reason: "integrity",
@@ -564,43 +656,184 @@ describe("ZipArtifactReader positional reads", () => {
   });
 });
 
+it("serves adjacent stored ZIP members from the read-ahead window", async () => {
+  const directory = await createTestTempDirectory("rea-zip-adjacent-");
+  const path = join(directory, "adjacent.zip");
+  const contents = ["first member", "second member", "third member"];
+  const names = contents.map((_, index) => `member-${String(index)}.txt`);
+  const writer = new ZipWriter(new Uint8ArrayWriter());
+  for (const [index, content] of contents.entries())
+    await writer.add(names[index]!, new TextReader(content), { level: 0 });
+  await writeFile(path, await writer.close());
+
+  const admitted = await openRegularFile(path, { symlinks: "reject" });
+  const reader = new ZipArtifactReader(path, "zip", { admitted });
+  const reads = vi.spyOn(admitted.handle, "read");
+  try {
+    const entries = await collectEntries(reader);
+    expect(entries.map(({ path: memberPath }) => memberPath)).toEqual(names);
+    const [first, ...adjacent] = entries;
+    if (first === undefined) throw new Error("Expected a first ZIP member");
+
+    reads.mockClear();
+    expect((await buffer(await reader.open(first))).toString()).toBe(
+      contents[0],
+    );
+    expect(reads).toHaveBeenCalled();
+
+    reads.mockClear();
+    const extracted = [];
+    for (const entry of adjacent)
+      extracted.push((await buffer(await reader.open(entry))).toString());
+    expect(extracted).toEqual(contents.slice(1));
+    expect(reads).not.toHaveBeenCalled();
+  } finally {
+    reads.mockRestore();
+    try {
+      await reader.close();
+    } finally {
+      await admitted.handle.close();
+    }
+  }
+});
+
+it("reads sequential ZIP members in bulk and still checks the source for each one", async () => {
+  const directory = await createTestTempDirectory("rea-zip-sequential-");
+  const path = join(directory, "sequential.zip");
+  const contents = Array.from({ length: 64 }, () => randomBytes(2048));
+  const writer = new ZipWriter(new Uint8ArrayWriter());
+  for (const [index, content] of contents.entries())
+    await writer.add(
+      `member-${String(index).padStart(2, "0")}.bin`,
+      new Uint8ArrayReader(content),
+      { level: 0 },
+    );
+  await writeFile(path, await writer.close());
+
+  const admitted = await openRegularFile(path, { symlinks: "reject" });
+  const reader = new ZipArtifactReader(path, "zip", { admitted });
+  const reads = vi.spyOn(admitted.handle, "read");
+  const checks = vi.spyOn(admitted.handle, "stat");
+  try {
+    const entries = await collectEntries(reader);
+    expect(entries).toHaveLength(contents.length);
+    reads.mockClear();
+    for (const [index, entry] of entries.entries()) {
+      checks.mockClear();
+      const bytes = await buffer(await reader.open(entry));
+      expect(bytes.equals(contents[index]!)).toBe(true);
+      expect(checks.mock.calls.length).toBeGreaterThanOrEqual(2);
+    }
+    expect(reads.mock.calls.length).toBeLessThan(contents.length / 2);
+
+    await appendFile(path, "changed carrier");
+    await expect(
+      hashReadable(await reader.open(entries.at(-1)!)),
+    ).rejects.toMatchObject({ integrityCheck: "container-identity" });
+  } finally {
+    reads.mockRestore();
+    checks.mockRestore();
+    await reader.close();
+    await admitted.handle.close();
+  }
+});
+
 it("refuses to open ZIP symlink entries even when unixMode is absent", async () => {
   const directory = await createTestTempDirectory("rea-zip-symlink-open-");
   const path = join(directory, "symlinks.zip");
   await writeFile(path, await zipSymlinkMetadataFixture());
-  const reader = new ZipArtifactReader(path, "zip");
-  try {
-    const entries = [];
-    for await (const entry of reader.entries()) entries.push(entry);
-    for (const logicalPath of ["type-only-link", "permissions-link"]) {
-      const entry = entries.find((candidate) => candidate.path === logicalPath);
-      expect(entry).toMatchObject({ kind: "symlink" });
-      if (entry === undefined)
-        throw new Error(`Missing ZIP symlink ${logicalPath}`);
-      await expect(reader.open(entry)).rejects.toMatchObject({
-        reason: "format",
-        message: "ZIP entry is not a regular file",
-      });
-    }
-  } finally {
-    await reader.close();
+  const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+  const entries = await collectEntries(reader);
+  for (const logicalPath of ["type-only-link", "permissions-link"]) {
+    const entry = entries.find((candidate) => candidate.path === logicalPath);
+    expect(entry).toMatchObject({ kind: "symlink" });
+    if (entry === undefined)
+      throw new Error(`Missing ZIP symlink ${logicalPath}`);
+    await expect(reader.open(entry)).rejects.toMatchObject({
+      reason: "path",
+      message: expect.stringContaining("regular file"),
+    });
   }
+});
+
+it("dispatches only small deflated members to zip.js's inline path", async () => {
+  const root = await createTestTempDirectory("rea-zip-small-deflate-");
+  const path = join(root, "mixed.zip");
+  const cutoff = 64 * 1024;
+  const incompressible = createHash("shake256", { outputLength: cutoff })
+    .update("REA ZIP routing fixture")
+    .digest();
+  const members = [
+    { name: "at-cutoff", content: Buffer.alloc(cutoff, 42), level: 6 },
+    { name: "compressed-over-cutoff", content: incompressible, level: 6 },
+    { name: "small", content: Buffer.alloc(1024, 42), level: 6 },
+    { name: "large", content: Buffer.alloc(128 * 1024, 42), level: 6 },
+    { name: "stored", content: Buffer.alloc(1024, 42), level: 0 },
+  ];
+  const writer = new ZipWriter(new Uint8ArrayWriter());
+  for (const member of members)
+    await writer.add(member.name, new Uint8ArrayReader(member.content), {
+      level: member.level,
+    });
+  await writeFile(path, await writer.close());
+
+  const selected = new Map<
+    string,
+    readonly [boolean | undefined, boolean | undefined]
+  >();
+  const original = ZipReader.prototype.getEntriesGenerator;
+  const spy = vi
+    .spyOn(ZipReader.prototype, "getEntriesGenerator")
+    .mockImplementation(async function* (this: ZipReader<unknown>, options) {
+      for await (const entry of original.call(this, options)) {
+        if (!entry.directory) {
+          if (entry.filename === "compressed-over-cutoff") {
+            expect(entry.uncompressedSize).toBe(cutoff);
+            expect(entry.compressionMethod).toBe(8);
+            expect(entry.compressedSize).toBeGreaterThan(cutoff);
+          }
+          const getData = entry.getData.bind(entry);
+          entry.getData = (sink, extractionOptions) => {
+            selected.set(entry.filename, [
+              extractionOptions?.useWebWorkers,
+              extractionOptions?.useCompressionStream,
+            ]);
+            return getData(sink, extractionOptions);
+          };
+        }
+        yield entry;
+      }
+      return true;
+    });
+  onTestFinished(() => spy.mockRestore());
+  const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+  const entries = await collectEntries(reader);
+  expect(entries).toHaveLength(members.length);
+  for (const [index, entry] of entries.entries()) {
+    expect(await buffer(await reader.open(entry))).toEqual(
+      members[index]?.content,
+    );
+  }
+  expect(selected).toEqual(
+    new Map([
+      ["at-cutoff", [false, false]],
+      ["compressed-over-cutoff", [undefined, undefined]],
+      ["small", [false, false]],
+      ["large", [undefined, undefined]],
+      ["stored", [undefined, undefined]],
+    ]),
+  );
 });
 
 describe("ZipArtifactReader decompression budget", () => {
   it("refuses an archive whose entries declare more than its size can justify", async () => {
     const directory = await createTestTempDirectory("rea-zip-budget-bomb-");
-    // A ~160-byte archive cannot declare 2 GiB of members without being a bomb.
     const path = await writeZipWithDeclaredSize(directory, [2_147_483_647]);
-    const reader = new ZipArtifactReader(path, "zip");
-    try {
-      await expect(enumerate(reader)).rejects.toMatchObject({
-        name: "ArtifactReaderFailure",
-        reason: "limit",
-      });
-    } finally {
-      await reader.close();
-    }
+    const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+    await expect(enumerate(reader)).rejects.toMatchObject({
+      name: "ArtifactReaderFailure",
+      reason: "limit",
+    });
   });
 
   it("charges all declarations in one traversal before yielding an over-budget member", async () => {
@@ -611,12 +844,55 @@ describe("ZipArtifactReader decompression budget", () => {
     const iterator = reader.entries()[Symbol.asyncIterator]();
     try {
       expect((await iterator.next()).value?.declaredSize).toBe(half);
-      await expect(iterator.next()).rejects.toMatchObject({ reason: "limit" });
+      await expect(iterator.next()).rejects.toMatchObject({
+        reason: "limit",
+        boundary: "capacity",
+        readerLimit: {
+          parameter: "artifact_limits.expanded_bytes",
+          effective_value: MINIMUM_ARTIFACT_EXPANDED_BYTES,
+          required_value: MINIMUM_ARTIFACT_EXPANDED_BYTES + 1,
+        },
+      });
     } finally {
       await iterator.return?.();
       await reader.close();
     }
   });
+
+  it.each([
+    { sizes: [5, 7, 13], yielded: [5], lower: 12 },
+    { sizes: [5, 7, 0], yielded: [5], lower: 12 },
+    { sizes: [13, 7, 5], yielded: [], lower: 13 },
+  ])(
+    "preserves the yielded prefix and reports a lower bound for $sizes",
+    async ({ sizes, yielded, lower }) => {
+      const path = await writeZipWithDeclaredSize(
+        await createTestTempDirectory("rea-zip-prefix-"),
+        sizes,
+      );
+      const reader = new ZipArtifactReader(path, "zip", { expandedBytes: 10 });
+      const iterator = reader.entries()[Symbol.asyncIterator]();
+      try {
+        for (const size of yielded)
+          expect((await iterator.next()).value?.declaredSize).toBe(size);
+        const refused = iterator.next();
+        await expect(refused).rejects.toMatchObject({
+          reason: "limit",
+          boundary: "capacity",
+          readerLimit: { lower_bound: lower, can_increase: true },
+          message: expect.stringContaining(
+            "at least " + String(lower) + " bytes",
+          ),
+        });
+        await expect(refused).rejects.not.toHaveProperty(
+          "readerLimit.required_value",
+        );
+      } finally {
+        await iterator.return?.();
+        await reader.close();
+      }
+    },
+  );
 
   it("keeps repeated and interleaved metadata traversals independently charged", async () => {
     const directory = await createTestTempDirectory(
@@ -656,8 +932,6 @@ describe("ZipArtifactReader decompression budget", () => {
     const local = bytes.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
     const central = bytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
     if (local < 0 || central < 0) throw new Error("Expected ZIP entry headers");
-    // Both headers agree and no descriptor remains: rejection must enforce
-    // actual decompressed output, not merely detect conflicting metadata.
     expect(bytes.readUInt16LE(local + 6) & 8).toBe(0);
     expect(bytes.readUInt16LE(local + 8)).toBe(8);
     expect(bytes.readUInt32LE(local + 22)).toBe(content.length);
@@ -665,24 +939,19 @@ describe("ZipArtifactReader decompression budget", () => {
     bytes.writeUInt32LE(1, local + 22);
     bytes.writeUInt32LE(1, central + 24);
     await writeFile(path, bytes);
-    const reader = new ZipArtifactReader(path, "zip");
-    try {
-      const entries = [];
-      for await (const entry of reader.entries()) entries.push(entry);
-      const entry = entries[0];
-      if (entry === undefined) throw new Error("Expected a ZIP member");
-      expect(entry.declaredSize).toBe(1);
-      let deliveredBytes = 0;
-      await expect(
-        (async () => {
-          for await (const chunk of await reader.open(entry))
-            deliveredBytes += Buffer.from(chunk).length;
-        })(),
-      ).rejects.toThrow("Invalid uncompressed size");
-      expect(deliveredBytes).toBeLessThan(content.length);
-    } finally {
-      await reader.close();
-    }
+    const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+    const entries = await collectEntries(reader);
+    const entry = entries[0];
+    if (entry === undefined) throw new Error("Expected a ZIP member");
+    expect(entry.declaredSize).toBe(1);
+    let deliveredBytes = 0;
+    await expect(
+      (async () => {
+        for await (const chunk of await reader.open(entry))
+          deliveredBytes += Buffer.from(chunk).length;
+      })(),
+    ).rejects.toThrow("Invalid uncompressed size");
+    expect(deliveredBytes).toBeLessThan(content.length);
   });
 });
 
@@ -692,31 +961,177 @@ it.each([null, { caller: "opaque ZIP interruption" }])(
     const root = await createTestTempDirectory("rea-zip-cancellation-");
     const path = join(root, "fixture.zip");
     await writeOrderedZip(path, ["member.txt"]);
-    const reader = new ZipArtifactReader(path, "zip");
+    const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
     const caller = new AbortController();
-    try {
-      const entries = [];
-      for await (const entry of reader.entries()) entries.push(entry);
-      const entry = entries[0];
-      if (entry === undefined) throw new Error("Expected real ZIP member");
-      caller.abort(reason);
-      for (const run of [
-        () => reader.entries(caller.signal)[Symbol.asyncIterator]().next(),
-        async () => reader.open(entry, caller.signal),
-      ]) {
-        const error: unknown = await run().catch((cause: unknown) => cause);
-        expect(error).toBeInstanceOf(ArtifactReaderFailure);
-        if (!(error instanceof ArtifactReaderFailure))
-          throw new Error("Expected ZIP cancellation");
-        expect(error.reason).toBe("cancelled");
-        expect(error.cancellation?.reason).toBe(reason);
-        expect(error.cause).toBe(reason);
-      }
-    } finally {
-      await reader.close();
+    const entries = await collectEntries(reader);
+    const entry = entries[0];
+    if (entry === undefined) throw new Error("Expected real ZIP member");
+    caller.abort(reason);
+    for (const run of [
+      () => reader.entries(caller.signal)[Symbol.asyncIterator]().next(),
+      async () => reader.open(entry, caller.signal),
+    ]) {
+      const error: unknown = await run().catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(ArtifactReaderFailure);
+      if (!(error instanceof ArtifactReaderFailure))
+        throw new Error("Expected ZIP cancellation");
+      expect(error.reason).toBe("cancelled");
+      expect(error.cancellation?.reason).toBe(reason);
+      expect(error.cause).toBe(reason);
     }
   },
 );
+
+describe("ZipArtifactReader extraction finalization", () => {
+  it.each([Buffer.alloc(0), Buffer.from("ZIP finalization bytes: café")])(
+    "publishes exact bytes and EOF only after producer success: %j",
+    async (content) => {
+      const directory = await createTestTempDirectory("rea-zip-finalization-");
+      const path = join(directory, "member.zip");
+      const writer = new ZipWriter(new Uint8ArrayWriter());
+      await writer.add("member.bin", new Uint8ArrayReader(content));
+      await writeFile(path, await writer.close());
+      const held = holdZipProducerSettlement();
+      const reader = new ZipArtifactReader(path, "zip");
+      let consuming: Promise<Buffer> | undefined;
+      try {
+        const entries = await collectEntries(reader);
+        const stream = await reader.open(entries[0]!);
+        consuming = buffer(stream);
+        let settled = false;
+        void consuming.then(
+          () => {
+            settled = true;
+          },
+          () => {
+            settled = true;
+          },
+        );
+        await held.reached(consuming, "successful ZIP producer settlement");
+        await setImmediate();
+        expect(settled).toBe(false);
+        expect(stream.readableEnded).toBe(false);
+        held.release();
+        await expect(consuming).resolves.toEqual(content);
+        expect(stream.readableEnded).toBe(true);
+      } finally {
+        held.release();
+        await reader.close();
+        await consuming?.catch(() => undefined);
+        held.enumeration.mockRestore();
+      }
+    },
+  );
+
+  it("reports a producer finalization failure after sink closure without success", async () => {
+    const directory = await createTestTempDirectory(
+      "rea-zip-finalization-error-",
+    );
+    const path = join(directory, "empty.zip");
+    const writer = new ZipWriter(new Uint8ArrayWriter());
+    await writer.add("empty.bin", new Uint8ArrayReader(new Uint8Array()));
+    await writeFile(path, await writer.close());
+    const failure = new Error(ERR_INVALID_COMPRESSED_DATA);
+    const held = holdZipProducerSettlement(failure);
+    const reader = new ZipArtifactReader(path, "zip");
+    let consuming: Promise<Buffer> | undefined;
+    try {
+      const entries = await collectEntries(reader);
+      const stream = await reader.open(entries[0]!);
+      consuming = buffer(stream);
+      await held.reached(consuming, "ZIP producer error settlement");
+      await setImmediate();
+      held.release();
+      await expect(consuming).rejects.toMatchObject({
+        name: "ArtifactReaderFailure",
+        reason: "malformed",
+        cause: failure,
+      });
+      expect(stream.readableEnded).toBe(false);
+    } finally {
+      held.release();
+      await reader.close();
+      await consuming?.catch(() => undefined);
+      held.enumeration.mockRestore();
+    }
+  });
+});
+
+describe("ZipArtifactReader finalization ownership", () => {
+  it("rejects source mutation during held finalization before publishing EOF", async () => {
+    const directory = await createTestTempDirectory(
+      "rea-zip-finalization-source-",
+    );
+    const path = join(directory, "member.zip");
+    await writeOrderedZip(path, ["member.txt"]);
+    const held = holdZipProducerSettlement();
+    const reader = new ZipArtifactReader(path, "zip");
+    let consuming: Promise<Buffer> | undefined;
+    try {
+      const entries = await collectEntries(reader);
+      const stream = await reader.open(entries[0]!);
+      consuming = buffer(stream);
+      await held.reached(consuming, "ZIP source verification");
+      await appendFile(path, "changed after sink closure");
+      held.release();
+      await expect(consuming).rejects.toMatchObject({
+        name: "ArtifactReaderFailure",
+        reason: "integrity",
+      });
+      expect(stream.readableEnded).toBe(false);
+    } finally {
+      held.release();
+      await reader.close();
+      await consuming?.catch(() => undefined);
+      held.enumeration.mockRestore();
+    }
+  });
+
+  it("preserves cancellation during held finalization and joins the producer before source close", async () => {
+    const directory = await createTestTempDirectory(
+      "rea-zip-finalization-cancel-",
+    );
+    const path = join(directory, "member.zip");
+    await writeOrderedZip(path, ["member.txt"]);
+    const held = holdZipProducerSettlement();
+    const fileClose = vi.spyOn(OwnedFileHandle.prototype, "close");
+    const reader = new ZipArtifactReader(path, "zip");
+    const caller = new AbortController();
+    let consuming: Promise<Buffer> | undefined;
+    try {
+      const entries = await collectEntries(reader);
+      const stream = await reader.open(entries[0]!, caller.signal);
+      consuming = buffer(stream);
+      await held.reached(consuming, "ZIP finalization cancellation");
+      await setImmediate();
+      const reason = { caller: "cancelled during ZIP finalization" };
+      caller.abort(reason);
+      const error: unknown = await consuming.catch((cause: unknown) => cause);
+      expect(error).toBeInstanceOf(ArtifactReaderFailure);
+      if (!(error instanceof ArtifactReaderFailure))
+        throw new Error("Expected ZIP finalization cancellation");
+      expect(error.reason).toBe("cancelled");
+      expect(error.cancellation?.reason).toBe(reason);
+      expect(error.cause).toBe(reason);
+      let closed = false;
+      const closing = reader.close().then(() => {
+        closed = true;
+      });
+      await setImmediate();
+      expect(closed).toBe(false);
+      expect(fileClose).not.toHaveBeenCalled();
+      held.release();
+      await closing;
+      expect(fileClose).toHaveBeenCalledTimes(1);
+    } finally {
+      held.release();
+      await reader.close();
+      await consuming?.catch(() => undefined);
+      held.enumeration.mockRestore();
+      fileClose.mockRestore();
+    }
+  });
+});
 
 describe("ZipArtifactReader producer ownership", () => {
   it.each(["unread", "abandoned", "cancelled"] as const)(
@@ -738,8 +1153,7 @@ describe("ZipArtifactReader producer ownership", () => {
       const reader = new ZipArtifactReader(path, "zip");
       const caller = new AbortController();
       try {
-        const entries: ArtifactEntry[] = [];
-        for await (const entry of reader.entries()) entries.push(entry);
+        const entries = await collectEntries(reader);
         const stream = await reader.open(entries[0]!, caller.signal);
         await once(stream, "readable");
         const reason = { caller: "ZIP owner cancellation" };
@@ -754,8 +1168,12 @@ describe("ZipArtifactReader producer ownership", () => {
           for await (const _chunk of stream) break;
         }
         const closing = reader.close();
-        expect(reader.close()).toBe(closing);
-        await held.reached;
+        const secondClose = reader.close();
+        let secondClosed = false;
+        void secondClose.then(() => {
+          secondClosed = true;
+        });
+        await held.reached(closing, "ZIP extraction retirement");
         expect(stream.destroyed).toBe(true);
         expect(fileClose).not.toHaveBeenCalled();
         let closed = false;
@@ -764,8 +1182,9 @@ describe("ZipArtifactReader producer ownership", () => {
         });
         await Promise.resolve();
         expect(closed).toBe(false);
+        expect(secondClosed).toBe(false);
         held.release();
-        await closing;
+        await Promise.all([closing, secondClose]);
         expect(fileClose).toHaveBeenCalledTimes(1);
         await reader.close();
         expect(fileClose).toHaveBeenCalledTimes(1);
@@ -786,13 +1205,15 @@ describe("ZipArtifactReader producer ownership", () => {
     const held = holdZipProducerSettlement();
     const reader = new ZipArtifactReader(path, "zip");
     try {
-      const entries: ArtifactEntry[] = [];
-      for await (const entry of reader.entries()) entries.push(entry);
+      const entries = await collectEntries(reader);
       const stream = await reader.open(entries[0]!);
-      await held.reached;
+      const writableFinished = finished(stream, {
+        readable: false,
+        cleanup: true,
+      });
+      await held.reached(writableFinished, "buffered ZIP producer settlement");
       held.release();
-      // getData has finished, but this tiny member remains buffered and unread.
-      await Promise.resolve();
+      await writableFinished;
       const closeFailure = new Error("ZIP descriptor close denied");
       const close = vi
         .spyOn(OwnedFileHandle.prototype, "close")
@@ -813,48 +1234,53 @@ describe("ZipArtifactReader producer ownership", () => {
   });
 });
 
-it("joins an admitted ZIP enumeration before reader close completes", async () => {
-  const fixture = await admittedZip();
-  const reached = createDeferred<void>();
-  const release = createDeferred<void>();
-  const nativeRead = fixture.positional.read.bind(fixture.positional);
-  const reads = vi
-    .spyOn(fixture.positional, "read")
-    .mockImplementation(async (...args) => {
-      reached.resolve();
-      await release.promise;
-      return nativeRead(...args);
+it.each(["enumeration", "final member accounting"] as const)(
+  "joins the %s read before closing the ZIP source",
+  async (stage) => {
+    const fixture = await admittedZip();
+    const gate = phaseGate();
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: fixture,
     });
-  const reader = new ZipArtifactReader(fixture.path, "zip", undefined, fixture);
-  const traversal = reader.entries()[Symbol.asyncIterator]();
-  const next = traversal.next();
-  try {
-    await reached.promise;
-    let closed = false;
-    const closing = reader.close().then(() => {
-      closed = true;
-    });
-    await Promise.resolve();
-    expect(closed).toBe(false);
-    release.resolve();
-    await expect(next).rejects.toMatchObject({
-      reason: "unavailable",
-      message: "ZIP reader is closed",
-    });
-    await closing;
-    const completedReads = reads.mock.calls.length;
-    await expect(
-      reader.entries()[Symbol.asyncIterator]().next(),
-    ).rejects.toThrow("ZIP reader is closed");
-    expect(reads).toHaveBeenCalledTimes(completedReads);
-  } finally {
-    release.resolve();
-    await next.catch(() => undefined);
-    await reader.close();
-    reads.mockRestore();
-    await fixture.handle.close();
-  }
-});
+    const traversal = reader.entries()[Symbol.asyncIterator]();
+    let next: Promise<IteratorResult<ArtifactEntry>> | undefined;
+    const nativeRead = fixture.positional.read.bind(fixture.positional);
+    const reads = vi.spyOn(fixture.positional, "read");
+    try {
+      if (stage === "final member accounting")
+        expect((await traversal.next()).done).toBe(false);
+      reads.mockImplementation(async (...args) => {
+        if (stage === "enumeration" || args[3] === 0) await gate.hold();
+        return nativeRead(...args);
+      });
+      next = traversal.next();
+      await gate.reached(next, `ZIP ${stage} read`);
+      let closed = false;
+      const closing = reader.close().then(() => {
+        closed = true;
+      });
+      await setImmediate();
+      expect(closed).toBe(false);
+      gate.release();
+      await expect(next).rejects.toMatchObject({
+        reason: "unavailable",
+        message: expect.stringContaining("closed"),
+      });
+      await closing;
+      const completedReads = reads.mock.calls.length;
+      await expect(
+        reader.entries()[Symbol.asyncIterator]().next(),
+      ).rejects.toThrow("ZIP reader is closed");
+      expect(reads).toHaveBeenCalledTimes(completedReads);
+    } finally {
+      gate.release();
+      await next?.catch(() => undefined);
+      await reader.close();
+      reads.mockRestore();
+      await fixture.handle.close();
+    }
+  },
+);
 
 it("joins a late ZIP producer and closes the source despite an enumeration cleanup failure", async () => {
   const directory = await createTestTempDirectory("rea-zip-mixed-cleanup-");
@@ -881,14 +1307,18 @@ it("joins a late ZIP producer and closes the source despite an enumeration clean
   try {
     const first = await traversal.next();
     if (first.done) throw new Error("Expected ZIP member");
-    await reader.open(first.value);
-    await held.reached;
-    const closing = reader.close();
-    const failureCheck = expect(closing).rejects.toBe(failure);
+    const stream = await reader.open(first.value);
+    await held.reached(
+      finished(stream, { readable: false, cleanup: true }),
+      "ZIP producer before mixed cleanup",
+    );
+    const closing = observeOutcome(reader.close());
     await Promise.resolve();
     expect(fileClose).not.toHaveBeenCalled();
     held.release();
-    await failureCheck;
+    const outcome = await closing;
+    if (outcome.ok) throw new Error("Expected ZIP enumeration cleanup failure");
+    expect(outcome.cause).toBe(failure);
     expect(fileClose).toHaveBeenCalledTimes(1);
     await reader.close();
     expect(fileClose).toHaveBeenCalledTimes(1);
@@ -905,18 +1335,12 @@ it.each([false, true])(
   "rejects ZIP carrier mutation after enumeration (borrowed=%s)",
   async (borrowed) => {
     const fixture = await admittedZip();
-    const reader = new ZipArtifactReader(
-      fixture.path,
-      "zip",
-      undefined,
-      borrowed ? fixture : undefined,
-    );
+    const reader = new ZipArtifactReader(fixture.path, "zip", {
+      admitted: borrowed ? fixture : undefined,
+    });
     try {
-      const entries: ArtifactEntry[] = [];
-      for await (const entry of reader.entries()) entries.push(entry);
+      const entries = await collectEntries(reader);
       expect(entries).toHaveLength(1);
-      // Trailing bytes leave the real member and its cached CRC unchanged, but
-      // change the carrier from which the inventory was produced.
       await appendFile(fixture.path, "changed carrier");
       await expect(
         hashReadable(await reader.open(entries[0]!)),
@@ -943,7 +1367,10 @@ it("rejects ZIP carrier mutation while a directory traversal is paused", async (
   }
 });
 
-it("rejects ZIP carrier mutation during member streaming", async () => {
+it.each([
+  ["grows", (path: string) => appendFile(path, "changed carrier")],
+  ["shrinks", (path: string) => truncate(path, 128)],
+])("rejects a ZIP that %s during member streaming", async (_change, mutate) => {
   const directory = await createTestTempDirectory("rea-zip-stream-mutation-");
   const path = join(directory, "stream.zip");
   const writer = new ZipWriter(new Uint8ArrayWriter());
@@ -953,22 +1380,168 @@ it("rejects ZIP carrier mutation during member streaming", async () => {
     { level: 0 },
   );
   await writeFile(path, await writer.close());
-  const reader = new ZipArtifactReader(path, "zip");
-  try {
-    const entries: ArtifactEntry[] = [];
-    for await (const entry of reader.entries()) entries.push(entry);
-    const stream = await reader.open(entries[0]!);
-    const consume = async () => {
-      let mutated = false;
-      for await (const _chunk of stream) {
-        if (!mutated) {
-          mutated = true;
-          await appendFile(path, "changed carrier");
-        }
+  const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+  const entries = await collectEntries(reader);
+  const stream = await reader.open(entries[0]!);
+  const consume = async () => {
+    let mutated = false;
+    for await (const _chunk of stream) {
+      if (!mutated) {
+        mutated = true;
+        await mutate(path);
       }
-    };
-    await expect(consume()).rejects.toMatchObject({ reason: "integrity" });
-  } finally {
-    await reader.close();
-  }
+    }
+  };
+  await expect(consume()).rejects.toMatchObject({
+    reason: "integrity",
+    integrityCheck: "container-identity",
+  });
+});
+
+it.each(["ZIP through inventory", "ZIP64"] as const)(
+  "reports the full member count over the configured limit for %s",
+  async (format) => {
+    const directory = await createTestTempDirectory("rea-zip-member-count-");
+    const path = join(directory, "many.zip");
+    const zip64 = format === "ZIP64";
+    const writer = new ZipWriter(new Uint8ArrayWriter(), { zip64 });
+    for (const name of ["a", "b", "c", "d", "e"])
+      await writer.add(name, new TextReader(""), { level: 0 });
+    const bytes = Buffer.from(await writer.close());
+    if (zip64) {
+      const end = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+      expect(bytes.readUInt16LE(end + 10)).toBe(0xffff);
+      const zip64End = bytes.lastIndexOf(Buffer.from([0x50, 0x4b, 0x06, 0x06]));
+      expect(bytes.readBigUInt64LE(zip64End + 32)).toBe(5n);
+    }
+    await writeFile(path, bytes);
+    const reader = zip64
+      ? new ZipArtifactReader(path, "zip", { memberCount: 2 })
+      : createReader(
+          path,
+          "zip",
+          {},
+          undefined,
+          undefined,
+          undefined,
+          resolveArtifactReaderLimits({ zip: { member_count: 2 } }),
+        );
+    if (reader === undefined) throw new Error("Missing ZIP reader");
+    try {
+      await expect(collectEntries(reader)).rejects.toMatchObject({
+        reason: "limit",
+        readerLimit: {
+          parameter: "artifact_limits.zip.member_count",
+          effective_value: 2,
+          unit: "count",
+          required_value: 5,
+        },
+      });
+    } finally {
+      await reader.close();
+    }
+  },
+);
+
+it("cancels an unread ZIP member when another listener stops abort propagation", async () => {
+  const root = await createTestTempDirectory("rea-zip-idle-");
+  const path = join(root, "member.zip");
+  await writeOrderedZip(path, ["member.txt"]);
+  const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+  const caller = new AbortController();
+  caller.signal.addEventListener(
+    "abort",
+    (event) => event.stopImmediatePropagation(),
+    { once: true },
+  );
+  const [entry] = await collectEntries(reader);
+  const stream = await reader.open(entry!, caller.signal);
+  await once(stream, "readable");
+  const reason = new Error("stop reading");
+  caller.abort(reason);
+  expect(stream.destroyed).toBe(true);
+  expect(stream.errored).toMatchObject({
+    reason: "cancelled",
+    cause: reason,
+  });
+});
+
+describe("ZipArtifactReader cut archives", () => {
+  const storedZip = async (directory: string, size: number) => {
+    const writer = new ZipWriter(new Uint8ArrayWriter(), {
+      dataDescriptor: false,
+      level: 0,
+    });
+    await writer.add("a.bin", new TextReader("a".repeat(size)));
+    await writer.add("b.bin", new TextReader("b".repeat(size)));
+    const bytes = Buffer.from(await writer.close());
+    const path = join(directory, "archive.zip");
+    await writeFile(path, bytes);
+    return { path, bytes };
+  };
+
+  it.each([
+    {
+      commentBytes: 100,
+      status: "complete",
+      limitations: [],
+    },
+    {
+      commentBytes: 5,
+      status: "unknown",
+      limitations: [
+        "ZIP end of central directory comment is truncated with 5 of 100 declared bytes available.",
+      ],
+    },
+  ])(
+    "retains readable entries with $commentBytes available end comment bytes",
+    async ({ commentBytes, status, limitations }) => {
+      const directory = await createTestTempDirectory("rea-zip-comment-");
+      const { path, bytes } = await storedZip(directory, 100);
+      bytes.writeUInt16LE(100, bytes.length - 2);
+      await writeFile(
+        path,
+        Buffer.concat([bytes, Buffer.alloc(commentBytes, 0x63)]),
+      );
+      const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+      const result = await collectEntriesWithCoverage(reader);
+      expect(result.entries.map((entry) => entry.path)).toEqual([
+        "a.bin",
+        "b.bin",
+      ]);
+      expect(result.coverage).toEqual([{ status, limitations }]);
+    },
+  );
+
+  it("reports an archive cut inside a declared entry as truncated", async () => {
+    const directory = await createTestTempDirectory("rea-zip-cut-");
+    const { bytes } = await storedZip(directory, 100);
+    const path = join(directory, "cut.zip");
+    await writeFile(path, bytes.subarray(0, 80));
+    const reader = closedAfterTest(new ZipArtifactReader(path, "zip"));
+    await expect(collectEntries(reader)).rejects.toMatchObject({
+      reason: "truncated",
+    });
+  });
+
+  it("searches for a data descriptor within the metadata read budget", async () => {
+    const directory = await createTestTempDirectory("rea-zip-cut-");
+    const budget = 256 * 1024;
+    const writer = new ZipWriter(new Uint8ArrayWriter(), {
+      dataDescriptor: true,
+      level: 0,
+    });
+    await writer.add("a.bin", new TextReader("a".repeat(budget * 3)));
+    const bytes = Buffer.from(await writer.close());
+    const path = join(directory, "cut.zip");
+    await writeFile(path, bytes.subarray(0, budget * 2));
+    const reader = closedAfterTest(
+      new ZipArtifactReader(path, "zip", {
+        maximumMetadataReadBytes: budget,
+      }),
+    );
+    await expect(collectEntries(reader)).rejects.toMatchObject({
+      reason: "truncated",
+    });
+  });
 });

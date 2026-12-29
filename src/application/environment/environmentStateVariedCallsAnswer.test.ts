@@ -12,7 +12,7 @@ import {
 import { servedFrom } from "../../../tests/fixtures/environmentStateServing.js";
 
 describe("served writes whose calls send different members", () => {
-  it("numbers a created bundle that leaves its order out, and keeps one a call sends", () => {
+  it("keeps a sent order and continues the sequence after its bundle is removed", () => {
     const bundles = servedFrom(NUMBERED_UNLESS_SENT_ROWS);
     expect(
       bundles.answer("post_bundles", { body: { name: "Echo" } }).body,
@@ -24,76 +24,63 @@ describe("served writes whose calls send different members", () => {
       name: "Foxtrot",
       order: 9,
     });
-  });
-
-  it("numbers past an order a call sent, even once that bundle is gone", () => {
-    const bundles = servedFrom(NUMBERED_UNLESS_SENT_ROWS);
-    bundles.answer("post_bundles", { body: { name: "Echo" } });
-    bundles.answer("post_bundles", { body: { name: "Foxtrot", order: 9 } });
-    bundles.store.removeAll(
-      bundles.store
-        .ofType("/api/bundles")
-        .filter((entity) => entity.fields["order"] === 9),
-    );
+    const explicit = bundles.store
+      .ofType("/api/bundles")
+      .find((entity) => entity.fields["order"] === 9);
+    if (explicit === undefined) throw new Error("Expected order 9 to be held");
+    bundles.store.remove(explicit);
+    expect(
+      bundles.store.entity(explicit.type, explicit.collection, explicit.id),
+    ).toBeUndefined();
     expect(
       bundles.answer("post_bundles", { body: { name: "Golf" } }).body,
     ).toMatchObject({ name: "Golf", order: 10 });
   });
 
-  it("clears a member a PUT leaves out, as the application did, and keeps one it sends", () => {
-    const tags = servedFrom(PUT_CLEARS_ROWS);
-    expect(
-      tags.answer("put_tags_by_id", { id: "2", body: { name: "Receipts" } })
-        .body,
-    ).toMatchObject({
-      name: "Receipts",
-      owner: null,
-    });
-    expect(tags.answer("get_tags_by_id", { id: "2" }).body).toMatchObject({
-      owner: null,
-    });
-    expect(
-      tags.answer("put_tags_by_id", {
-        id: "1",
-        body: { name: "Mail", owner: 3 },
-      }).body,
-    ).toMatchObject({
-      name: "Mail",
-      owner: 3,
-    });
-  });
-
+  const referenced = {
+    clear: "1",
+    set: "2",
+    sent: { ownerId: 4 },
+    owner: { id: 4, name: "Bo" },
+  };
   it.each([
-    ["named first", OWNER_NAMED_THEN_CLEARED_ROWS],
-    ["cleared first", OWNER_CLEARED_THEN_NAMED_ROWS],
-  ])(
-    "clears a referenced owner a PUT leaves out, and stores the one a PUT names by its id: %s",
-    (_order, rows) => {
+    [
+      "scalar owner",
+      PUT_CLEARS_ROWS,
+      { clear: "2", set: "1", sent: { owner: 3 }, owner: 3 },
+    ],
+    ["named first", OWNER_NAMED_THEN_CLEARED_ROWS, referenced],
+    ["cleared first", OWNER_CLEARED_THEN_NAMED_ROWS, referenced],
+  ] as const)(
+    "clears omitted owners and persists the supplied owner on PUT (%s)",
+    (_case, rows, { clear, set, sent, owner }) => {
       const tags = servedFrom(rows);
-      expect(
-        tags.answer("put_tags_by_id", { id: "1", body: { name: "Receipts" } })
-          .body,
-      ).toMatchObject({ name: "Receipts", owner: null });
-      expect(
-        tags.answer("put_tags_by_id", {
-          id: "2",
-          body: { name: "Mail", ownerId: 4 },
-        }).body,
-      ).toMatchObject({ name: "Mail", owner: { id: 4, name: "Bo" } });
+      const put = (
+        id: string,
+        body: { name: string; ownerId?: number; owner?: number },
+        expected: typeof owner | null,
+      ) => {
+        const stored = { name: body.name, owner: expected };
+        const result = tags.answer("put_tags_by_id", { id, body });
+        expect(result.body).toMatchObject(stored);
+        expect(tags.answer("get_tags_by_id", { id }).body).toMatchObject(
+          stored,
+        );
+      };
+      put(clear, { name: "Receipts" }, null);
+      put(set, { name: "Unassigned" }, null);
+      put(set, { name: "Mail", ...sent }, owner);
     },
   );
 
   it("answers an update with its clock spelled as the recorded answer and stores it as reads spell it", () => {
     const tasks = servedFrom(DONE_CLOCK_ROWS);
-    const answered = tasks.answer("patch_tasks_by_id", {
-      id: "1",
-      body: { done: true },
-    }).body as { done_at: string };
-    expect(answered.done_at).toMatch(/\.\d{9}Z$/u);
-    const read = tasks.answer("get_tasks_by_id", { id: "1" }).body as {
-      done_at: string;
-    };
-    expect(read.done_at).toMatch(/:\d{2}Z$/u);
+    expect(
+      tasks.answer("patch_tasks_by_id", { id: "1", body: { done: true } }).body,
+    ).toMatchObject({ done_at: "2026-10-17T18:00:08.000000000Z" });
+    expect(tasks.answer("get_tasks_by_id", { id: "1" }).body).toMatchObject({
+      done_at: "2026-10-17T18:00:08Z",
+    });
   });
 
   it("serves an update that sends only the member every recorded update sent", () => {

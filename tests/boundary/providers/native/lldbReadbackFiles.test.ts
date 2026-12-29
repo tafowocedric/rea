@@ -1,18 +1,14 @@
-import {
-  mkdtemp,
-  open,
-  rm,
-  writeFile,
-  type FileHandle,
-} from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { open, writeFile, type FileHandle } from "node:fs/promises";
+
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 
 import { LldbReadbackFiles } from "../../../../src/native/LldbReadbackFiles.js";
+import { interceptFileHandles } from "../../../support/interceptFileHandles.js";
 
 it("bounds PID readback while retaining newline-terminated producer fixtures", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "rea-lldb-pid-"));
+  const directory = await createTestTempDirectory("rea-lldb-pid-");
   const values = [
     ["max-safe.pid", String(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER],
     [
@@ -51,22 +47,18 @@ it("bounds PID readback while retaining newline-terminated producer fixtures", a
       bytesRead += Buffer.byteLength(value);
       return value;
     });
-  const originalRead = prototype.read;
-  const readSpy = vi
-    .spyOn(prototype, "read")
-    .mockImplementation(async function (this: FileHandle, ...args) {
-      const requestedLength = typeof args[2] === "number" ? args[2] : 0;
-      requestedLengths.push(requestedLength);
-      const result = await originalRead.call(
-        this,
-        args[0],
-        args[1],
-        Math.min(requestedLength, 1),
-        args[3],
-      );
-      bytesRead += result.bytesRead;
-      return result;
-    });
+  const readSpy = interceptFileHandles("read", async ({ args, run }) => {
+    const requestedLength = typeof args[2] === "number" ? args[2] : 0;
+    requestedLengths.push(requestedLength);
+    const result = await run(
+      args[0],
+      args[1],
+      Math.min(requestedLength, 1),
+      args[3],
+    );
+    bytesRead += result.bytesRead;
+    return result;
+  });
   const files = new LldbReadbackFiles();
   try {
     for (const [name, , expected] of values) {
@@ -84,6 +76,5 @@ it("bounds PID readback while retaining newline-terminated producer fixtures", a
     readSpy.mockRestore();
     readFileSpy.mockRestore();
     await files.retryCleanup();
-    await rm(directory, { recursive: true, force: true });
   }
 });

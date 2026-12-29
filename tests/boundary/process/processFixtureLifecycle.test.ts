@@ -1,3 +1,4 @@
+import { listenOnLoopback } from "../../support/listenOnLoopback.js";
 import { EventEmitter, once } from "node:events";
 import { createServer, type Socket } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
@@ -124,12 +125,12 @@ it("retains an unconfirmed child for shutdown retry after the run deadline", asy
   }
 });
 
-it("returns normal completion without a timeout and preserves child errors", async () => {
+it("preserves launch failure when shutdown runs before the failed spawn closes", async () => {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
     stderr: new PassThrough(),
-    pid: 789,
+    pid: 789 as number | undefined,
     exitCode: null as number | null,
     signalCode: null as NodeJS.Signals | null,
     kill: vi.fn(() => true),
@@ -151,17 +152,18 @@ it("returns normal completion without a timeout and preserves child errors", asy
   await processes.shutdown();
 
   const failure = new Error("spawn failed");
+  child.pid = undefined;
   child.exitCode = null;
   const failedRun = processes.run("fixture", []);
   child.emit("error", failure);
-  child.emit("close", null, null);
   await expect(failedRun).rejects.toBe(failure);
   await processes.shutdown();
+  expect(child.kill).not.toHaveBeenCalled();
+  child.emit("close", null, null);
 });
 
 const releaseDescendant = async (peer: Socket | undefined): Promise<void> => {
   if (peer === undefined) {
-    // The child has a finite self-expiry even if it never connects.
     await delay(9_500);
     return;
   }
@@ -183,11 +185,7 @@ const releaseDescendant = async (peer: Socket | undefined): Promise<void> => {
 
 it("times out when a real descendant holds the exited leader's output open", async () => {
   const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (address === null || typeof address === "string")
-    throw new Error("Expected TCP listener");
+  const address = await listenOnLoopback(server);
   let peer: Socket | undefined;
   let descendantPid: number | undefined;
   const connected = new Promise<void>((resolve) => {
@@ -248,4 +246,125 @@ it("times out when a real descendant holds the exited leader's output open", asy
       );
     }
   }
-}, 17_000);
+});
+
+it("terminates a stalled real child at its deadline while retaining captured output", async () => {
+  const processes = createTestProcessRegistry();
+  try {
+    const result = await processes
+      .run(
+        process.execPath,
+        [
+          "-e",
+          'process.stdout.write("ready\\n"); setInterval(() => {}, 1000);',
+        ],
+        { timeoutMs: 1000 },
+      )
+      .catch((cause: unknown) => cause);
+    expect(result).toMatchObject({
+      message: "Test process exceeded its 1000ms deadline",
+      cause: {
+        exitCode: null,
+        signal: expect.stringMatching(/^SIG(?:TERM|KILL)$/u),
+        stdout: "ready\n",
+        stderr: "",
+      },
+    });
+    await expect(processes.shutdown()).resolves.toBeUndefined();
+  } finally {
+    await processes.shutdown();
+  }
+});
+
+it(
+  "stops a hung child before its running test's deadline and reports its output",
+  { timeout: 8_000 },
+  async () => {
+    const processes = createTestProcessRegistry();
+    const started = performance.now();
+    try {
+      const failure: unknown = await processes
+        .run(process.execPath, [
+          "-e",
+          "process.stdout.write('started'); setInterval(() => {}, 1_000);",
+        ])
+        .catch((error: unknown) => error);
+      expect(failure).toMatchObject({
+        message: expect.stringMatching(
+          /^Test process exceeded its \d+ms deadline$/u,
+        ),
+        cause: { stdout: "started" },
+      });
+      expect(performance.now() - started).toBeLessThan(6_000);
+    } finally {
+      await processes.shutdown();
+    }
+  },
+);
+
+it("preserves the exit result when a child closes stdin before consuming its input", async () => {
+  const processes = createTestProcessRegistry();
+  try {
+    await expect(
+      processes.run(
+        process.execPath,
+        [
+          "-e",
+          'process.stderr.write("input refused\\n", () => process.exit(7));',
+        ],
+        { input: Buffer.alloc(4 * 1024 * 1024) },
+      ),
+    ).resolves.toMatchObject({
+      exitCode: 7,
+      stderr: "input refused\n",
+    });
+  } finally {
+    await processes.shutdown();
+  }
+});
+
+it.each(["input", "spawn", "deadline"] as const)(
+  "preserves the %s failure when stdin emits a non-EPIPE error",
+  async (failure) => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      pid: 901,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(() => true),
+    });
+    const processes = createTestProcessRegistry(
+      () => child as unknown as ChildProcessWithoutNullStreams,
+    );
+    const outcome = processes
+      .run("fixture", [], { timeoutMs: 100 })
+      .catch((error: unknown) => error);
+    const inputError = Object.assign(new Error("stdin write failed"), {
+      code: "EIO",
+    });
+    const spawnError = new Error("spawn failed");
+    try {
+      child.stdin.emit("error", inputError);
+      if (failure === "spawn") child.emit("error", spawnError);
+      if (failure === "deadline") await vi.advanceTimersByTimeAsync(100);
+      child.emit("close", 0, null);
+      if (failure === "deadline") {
+        expect(await outcome).toMatchObject({
+          message: "Test process exceeded its 100ms deadline",
+        });
+      } else {
+        expect(await outcome).toBe(
+          failure === "spawn" ? spawnError : inputError,
+        );
+      }
+    } finally {
+      child.emit("close", 0, null);
+      await outcome;
+      await processes.shutdown();
+      vi.useRealTimers();
+    }
+  },
+);

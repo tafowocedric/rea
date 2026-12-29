@@ -9,8 +9,8 @@ import {
 import { ProviderCleanupError } from "../../../../src/domain/providerCleanupError.js";
 import { err, ok, type Result } from "../../../../src/domain/result.js";
 import type { AnalysisError } from "../../../../src/domain/analysisErrorBase.js";
+import { releaseOwnedCleanup } from "../../../support/cleanupRelease.js";
 
-// These controls exercise shared wait semantics without executing commands or opening files.
 const fixture = () => {
   const session = new AbortController();
   const work = new KunaQueryWork(
@@ -34,11 +34,7 @@ const fixture = () => {
   return { session, work };
 };
 
-it.each([
-  null,
-  "caller stopped",
-  new ProviderCleanupError("foreign", ["foreign-owner"], {}),
-])(
+it.each([null, new ProviderCleanupError("foreign", ["foreign-owner"], {})])(
   "keeps exact peer/final reasons without adopting foreign cleanup: %j",
   async (reason) => {
     const { work } = fixture();
@@ -121,7 +117,7 @@ it.each(["physical", "cancel-with-cleanup"] as const)(
     expect(result.error.capturedOutput).toEqual(output);
     if (kind === "cancel-with-cleanup") {
       expect(result.error.cleanupIncomplete).toBe(true);
-      primary.resolveCleanup();
+      releaseOwnedCleanup(primary);
       expect(result.error.cleanupIncomplete).toBe(false);
     }
   },

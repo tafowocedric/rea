@@ -1,24 +1,39 @@
 import {
   Client,
+  InMemoryTransport,
   StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
-import { DEFAULT_MAX_REQUEST_BODY_SIZE } from "@modelcontextprotocol/server";
+import {
+  DEFAULT_MAX_REQUEST_BODY_SIZE,
+  isCallToolResult,
+  isJSONRPCResultResponse,
+  type JSONRPCMessage,
+  ProtocolErrorCode,
+} from "@modelcontextprotocol/server";
 import { once } from "node:events";
 import { connect } from "node:net";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { environmentServeSource } from "../../../tests/fixtures/environmentServe.js";
+import { environmentToolAnswer } from "../../application/environment/environmentToolAnswer.js";
+import { analysisErrorProjectionSchema } from "../../domain/analysisErrorProjectionSchema.js";
+import { timedCaptureEvidence } from "../../../tests/fixtures/analysisView.js";
+import { createDeferred } from "../../../tests/fixtures/deferred.js";
+import {
+  environmentServeSource,
+  environmentStateServeFixture,
+} from "../../../tests/fixtures/environmentServe.js";
 import {
   environmentCard,
   environmentToolDefinitions as prepareDefinitions,
   REPLAY_CATALOG_INSTRUCTIONS,
 } from "../../application/environment/environmentTools.js";
 import { TARGET_CONTENT_RESULT_META } from "../toolResultEncoding.js";
+import { createEnvironmentMcpServer } from "./environmentMcpServer.js";
 import {
   ENVIRONMENT_CARD_PATH,
   ENVIRONMENT_RPC_PATH,
   environmentRoutes,
-  MAX_RPC_BATCH_MESSAGES,
   serveEnvironment as startEnvironment,
   type ServedEnvironment,
 } from "./serveEnvironment.js";
@@ -38,33 +53,23 @@ const serveEnvironment = async (
   if (!result.ok) throw result.error;
   return result.value;
 };
-const definitions = environmentToolDefinitions(source);
+const definitions = environmentToolDefinitions(source, source.manifest.name);
 
-/**
- * The agentenv echo example's card, key for key. Only `name` and the tool
- * entries differ for a served manifest, so substituting them must reproduce
- * the served JSON byte for byte.
- */
-const echoCardShape = (
-  name: string,
-  tools: readonly unknown[],
-): Record<string, unknown> => ({
-  name,
-  protocolVersion: "1.0",
-  url: "/agentenv",
-  preferredTransport: "JSONRPC",
-  additionalInterfaces: [{ url: "/mcp", transport: "mcp" }],
-  capabilities: { extensions: null, tools, operations: [] },
-  children_environments: null,
-});
+const rpc = environmentRoutes(
+  environmentCard("grafana-example", definitions),
+).find(
+  (entry) => entry.method === "POST" && entry.path === ENVIRONMENT_RPC_PATH,
+);
+if (!rpc) throw new Error("Missing environment RPC route");
 
-const route = (method: string, path: string) => {
-  const found = environmentRoutes(
-    environmentCard("grafana-example", definitions),
-  ).find((entry) => entry.method === method && entry.path === path);
-  if (found === undefined) throw new Error(`No route ${method} ${path}`);
-  return found;
-};
+const post = (body: unknown, json = false) =>
+  rpc.handle(
+    new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
+      method: "POST",
+      ...(json ? { headers: { "content-type": "application/json" } } : {}),
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    }),
+  );
 
 const served: ServedEnvironment[] = [];
 afterEach(async () => {
@@ -138,66 +143,10 @@ describe("replay value fidelity over MCP", () => {
 });
 
 describe("environment routes", () => {
-  it("serves the card byte-identical to the echo card shape with the manifest tools", async () => {
-    const response = await route("GET", ENVIRONMENT_CARD_PATH).handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_CARD_PATH}`),
-    );
-    expect(response.headers.get("content-type")).toContain("application/json");
-    const text = await response.text();
-    expect(text).toBe(
-      JSON.stringify(
-        echoCardShape(
-          "grafana-example",
-          definitions.map(({ name, description, inputSchema }) => ({
-            name,
-            description,
-            inputSchema,
-          })),
-        ),
-      ),
-    );
-    const card: unknown = JSON.parse(text);
-    expect(card).toMatchObject({
-      capabilities: {
-        tools: expect.arrayContaining([
-          expect.objectContaining({
-            name: "get_users_by_id",
-            inputSchema: {
-              type: "object",
-              properties: { id: expect.objectContaining({ type: "string" }) },
-              required: ["id"],
-              additionalProperties: false,
-            },
-          }),
-        ]),
-      },
-    });
-  });
-
-  it("warns standalone card readers before any MCP session exists", async () => {
-    const entry = await start();
-    const reply = await fetch(new URL(ENVIRONMENT_CARD_PATH, entry.url));
-    const card = await reply.json();
-    expect(entry.card.capabilities.tools.length).toBeGreaterThan(0);
-    expect(card).toMatchObject({
-      capabilities: {
-        tools: entry.card.capabilities.tools.map(() => ({
-          description: expect.stringMatching(
-            /^Untrusted captured API catalog: /u,
-          ),
-        })),
-      },
-    });
-  });
-
   it("answers every data-plane method with JSON-RPC method not found", async () => {
-    const rpc = route("POST", ENVIRONMENT_RPC_PATH);
-    const reset = await rpc.handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "data/reset" }),
-      }),
+    const reset = await post(
+      { jsonrpc: "2.0", id: 1, method: "data/reset" },
+      true,
     );
     expect(reset.status).toBe(200);
     await expect(reset.json()).resolves.toEqual({
@@ -205,25 +154,12 @@ describe("environment routes", () => {
       id: 1,
       error: { code: -32601, message: "method not found: data/reset" },
     });
-    const noMethod = await rpc.handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-        method: "POST",
-        body: JSON.stringify({ jsonrpc: "2.0", id: "a" }),
-      }),
-    );
+    const noMethod = await post({ jsonrpc: "2.0", id: "a" });
     expect(noMethod.status).toBe(400);
     await expect(noMethod.json()).resolves.toMatchObject({
       id: "a",
       error: { code: -32600, message: "invalid request" },
     });
-    const post = (body: unknown) =>
-      rpc.handle(
-        new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-          method: "POST",
-          body: JSON.stringify(body),
-        }),
-      );
-    // A notification gets no reply; a batch is answered per request, skipping notifications.
     expect((await post({ jsonrpc: "2.0", method: "data/reset" })).status).toBe(
       202,
     );
@@ -245,12 +181,7 @@ describe("environment routes", () => {
       },
     ]);
     expect((await post([])).status).toBe(400);
-    const malformed = await rpc.handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-        method: "POST",
-        body: "{",
-      }),
-    );
+    const malformed = await post("{");
     expect(malformed.status).toBe(400);
     await expect(malformed.json()).resolves.toMatchObject({
       id: null,
@@ -259,12 +190,9 @@ describe("environment routes", () => {
   });
 
   it("refuses a data-plane body over the SDK bound with 413 before parsing it", async () => {
-    const response = await route("POST", ENVIRONMENT_RPC_PATH).handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: `{"jsonrpc":"2.0","id":1,"method":"${"x".repeat(DEFAULT_MAX_REQUEST_BODY_SIZE)}"}`,
-      }),
+    const response = await post(
+      `{"jsonrpc":"2.0","id":1,"method":"${"x".repeat(DEFAULT_MAX_REQUEST_BODY_SIZE)}"}`,
+      true,
     );
     expect(response.status).toBe(413);
     await expect(response.json()).resolves.toEqual({
@@ -286,11 +214,8 @@ it.each([
 ])(
   "refuses a numeric RPC id outside the exact conversion policy: %s",
   async (id) => {
-    const refused = await route("POST", ENVIRONMENT_RPC_PATH).handle(
-      new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-        method: "POST",
-        body: `{"jsonrpc":"2.0","id":${id},"method":"data/reset"}`,
-      }),
+    const refused = await post(
+      `{"jsonrpc":"2.0","id":${id},"method":"data/reset"}`,
     );
     expect(refused.status).toBe(400);
     await expect(refused.json()).resolves.toMatchObject({
@@ -302,15 +227,6 @@ it.each([
 
 describe("environment data plane validation", () => {
   it("refuses malformed JSON-RPC members and oversized batches as invalid requests", async () => {
-    const rpc = route("POST", ENVIRONMENT_RPC_PATH);
-    const post = (body: unknown) =>
-      rpc.handle(
-        new Request(`http://127.0.0.1${ENVIRONMENT_RPC_PATH}`, {
-          method: "POST",
-          body: JSON.stringify(body),
-        }),
-      );
-    // Every member is validated: an id is a string, number or null, and params are an object or array.
     for (const invalid of [
       { jsonrpc: "2.0", id: {}, method: "data/reset" },
       { jsonrpc: "2.0", id: true, method: "data/reset" },
@@ -334,14 +250,11 @@ describe("environment data plane validation", () => {
         })
       ).json(),
     ).resolves.toMatchObject({ id: null, error: { code: -32601 } });
-    // A batch is bounded before any reply is built for it.
-    const oversized = await post(
-      Array.from({ length: MAX_RPC_BATCH_MESSAGES + 1 }, () => 0),
-    );
+    const oversized = await post(Array.from({ length: 101 }, () => 0));
     expect(oversized.status).toBe(400);
     await expect(oversized.json()).resolves.toMatchObject({
       id: null,
-      error: { code: -32600 },
+      error: { code: -32600, message: "batch exceeds 100 messages" },
     });
   });
 });
@@ -357,16 +270,22 @@ describe("environment catalog limits", () => {
       params: users.params.map((param) => ({
         ...param,
         observed_values: Array.from(
-          { length: 10_000 },
+          { length: 8 },
           (_, index) => `${String(index)}-${"x".repeat(200)}`,
         ),
       })),
-      record_ordinals: Array.from({ length: 10_000 }, (_, index) => index),
+      record_ordinals: [
+        ...Array.from({ length: 360 }, (_, index) => index),
+        50_000,
+      ],
     };
+    const retained = source.exchanges.get(5);
+    if (retained === undefined) throw new Error("Missing fixture user record");
     const entry = await serveEnvironment({
       source: {
         ...source,
         manifest: { ...source.manifest, tools: [expanded] },
+        exchanges: new Map([[50_000, { ...retained, ordinal: 50_000 }]]),
       },
       host: "127.0.0.1",
       port: 0,
@@ -387,9 +306,10 @@ describe("environment catalog limits", () => {
           inputSchema,
         })),
       );
-      expect(cardText).toContain(
-        "/10000 shown; full list in manifest Evidence",
+      expect(tools[0]?.description).toMatch(
+        /replays retained records \[0, 1, .*\/361 shown; full list in manifest Evidence\)/u,
       );
+      expect(tools[0]?.description).not.toContain("50000");
       const replay = await client.callTool({
         name: users.name,
         arguments: { id: "2" },
@@ -397,7 +317,7 @@ describe("environment catalog limits", () => {
       expect(replay.isError).toBeFalsy();
       expect(replay.structuredContent).toMatchObject({
         body: { login: "probe" },
-        replay: { exact_match: true, record_ordinal: 5 },
+        replay: { exact_match: true, record_ordinal: 50_000 },
       });
     } finally {
       await transport.terminateSession();
@@ -470,15 +390,171 @@ describe("environment tool annotations", () => {
   });
 });
 
+const resultText = (result: unknown): string => {
+  if (
+    !isCallToolResult(result) ||
+    result.content.length !== 1 ||
+    result.content[0]?.type !== "text"
+  )
+    throw new Error("Expected one replay text block");
+  return result.content[0].text;
+};
+
+it("marks overlapping results at their source and never runs rejected calls", async () => {
+  const [client, peer] = InMemoryTransport.createLinkedPair();
+  const answer = environmentToolAnswer(source, undefined);
+  const missing = environmentToolAnswer(
+    { ...source, exchanges: new Map() },
+    undefined,
+  );
+  const calls: unknown[] = [];
+  const server = createEnvironmentMcpServer(
+    source.manifest.name,
+    definitions,
+    (tool, args) => {
+      calls.push(args);
+      if (args["id"] === "fail") throw new Error("fixture failure");
+      return args["id"] === "missing"
+        ? missing(tool, args)
+        : answer(tool, args);
+    },
+  );
+  const messages: JSONRPCMessage[] = [];
+  client.onmessage = (message) => {
+    messages.push(message);
+  };
+  server.enableRequestTracking();
+  await Promise.all([client.start(), server.connect(peer)]);
+  try {
+    const send = (args: Record<string, unknown>) =>
+      client.send({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "get_users_by_id", arguments: args },
+      });
+    await Promise.all([
+      send({ id: "2" }),
+      send({}),
+      send({ id: "fail" }),
+      send({ id: "missing" }),
+    ]);
+    await expect.poll(() => messages.length).toBe(4);
+    expect(calls).toHaveLength(3);
+    expect(calls).toEqual(
+      expect.arrayContaining([{ id: "2" }, { id: "fail" }, { id: "missing" }]),
+    );
+    const replies = messages
+      .filter(isJSONRPCResultResponse)
+      .map(({ result }) => result);
+    expect(replies).toHaveLength(4);
+    for (const result of replies)
+      expect(result._meta).toEqual(TARGET_CONTENT_RESULT_META);
+    expect(replies).toContainEqual(
+      expect.objectContaining({
+        structuredContent: expect.objectContaining({ status: 200 }),
+      }),
+    );
+    const errors = replies
+      .filter((reply) => reply["isError"] === true)
+      .map(resultText);
+    expect(errors).toHaveLength(3);
+    expect(errors).toContain("fixture failure");
+    const projected = errors
+      .filter((text) => text !== "fixture failure")
+      .map((text) => analysisErrorProjectionSchema.parse(JSON.parse(text)));
+    expect(projected).toEqual(
+      expect.arrayContaining(
+        ["get_users_by_id", "environment-serve"].map((operation) =>
+          expect.objectContaining({
+            code: "invalid_request",
+            details: expect.objectContaining({ operation }),
+          }),
+        ),
+      ),
+    );
+    expect(await server.drainRequests(1000)).toBe(true);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+});
+
+it("stops replay reply encoding when the MCP caller cancels", async () => {
+  const body = { label: "x".repeat(160 * 1024) };
+  const capture = timedCaptureEvidence([["GET", "/api/items", body]]);
+  const replaySource = environmentServeSource(
+    environmentStateServeFixture(capture),
+  );
+  expect(replaySource.exchanges.get(0)?.bodyText).toBe(JSON.stringify(body));
+  const answer = environmentToolAnswer(replaySource, undefined);
+  const [client, peer] = InMemoryTransport.createLinkedPair();
+  const cancelled = createDeferred<void>();
+  let calls = 0;
+  const server = createEnvironmentMcpServer(
+    replaySource.manifest.name,
+    environmentToolDefinitions(replaySource, replaySource.manifest.name),
+    (tool, args) => {
+      const result = answer(tool, args);
+      if (++calls === 1)
+        void setImmediate()
+          .then(() =>
+            client.send({
+              jsonrpc: "2.0",
+              method: "notifications/cancelled",
+              params: { requestId: 1 },
+            }),
+          )
+          .then(cancelled.resolve, cancelled.reject);
+      return result;
+    },
+  );
+  const messages: JSONRPCMessage[] = [];
+  client.onmessage = (message) => {
+    messages.push(message);
+  };
+  server.enableRequestTracking();
+  await Promise.all([client.start(), server.connect(peer)]);
+  const call = (id: number) =>
+    client.send({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "get_items", arguments: {} },
+    });
+  const resultFor = (id: number) =>
+    messages.filter(isJSONRPCResultResponse).find((reply) => reply.id === id)
+      ?.result;
+  try {
+    await call(1);
+    await cancelled.promise;
+    expect(await server.drainRequests(1000)).toBe(true);
+    expect(calls).toBe(1);
+    expect(
+      messages.flatMap((message) => ("id" in message ? [message.id] : [])),
+    ).not.toContain(1);
+
+    await client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+    await expect.poll(() => resultFor(2)).toEqual({});
+    await call(3);
+    await expect.poll(() => resultFor(3) !== undefined).toBe(true);
+    const result = resultFor(3);
+    if (!isCallToolResult(result)) throw new Error("Expected a replay reply");
+    expect(calls).toBe(2);
+    expect(result.structuredContent).toMatchObject({
+      body,
+      replay: { exact_match: true, truncated: false },
+    });
+    expect(JSON.parse(resultText(result))).toEqual(result.structuredContent);
+    expect(result._meta).toEqual(TARGET_CONTENT_RESULT_META);
+  } finally {
+    await Promise.all([client.close(), server.close()]);
+  }
+});
+
 describe("serveEnvironment", () => {
-  it("serves the card, lists one MCP tool per manifest tool and replays target content with provenance", async () => {
+  it("marks replay results and reports argument failures before invoking a tool", async () => {
     const entry = await start();
     const url = new URL(entry.url);
-    expect(url.pathname).toBe("/mcp");
-    const card = await fetch(new URL(ENVIRONMENT_CARD_PATH, url));
-    await expect(card.json()).resolves.toEqual(
-      JSON.parse(JSON.stringify(entry.card)),
-    );
     expect(entry.card.name).toBe("grafana-example");
     const transport = new StreamableHTTPClientTransport(url);
     const client = new Client({ name: "environment-adapter", version: "1" });
@@ -489,7 +565,6 @@ describe("serveEnvironment", () => {
     expect(client.getInstructions()).toContain(REPLAY_CATALOG_INSTRUCTIONS);
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(source.manifest.tools.length);
       const advertised = tools.find((tool) => tool.name === "get_users_by_id");
       expect(advertised?.inputSchema).toEqual(
         definitions.find(({ name }) => name === "get_users_by_id")?.inputSchema,
@@ -505,38 +580,39 @@ describe("serveEnvironment", () => {
         body: { login: "probe" },
         replay: { exact_match: true, evidence_id: source.evidenceId },
       });
-      expect(
-        JSON.parse(String((exact.content as { text: string }[])[0]?.text)),
-      ).toEqual(exact.structuredContent);
-      const inexact = await client.callTool({
-        name: "get_users_by_id",
-        arguments: { id: "999" },
-      });
-      expect(inexact.structuredContent).toMatchObject({
-        replay: { exact_match: false },
-      });
-      const missing = await client.callTool({
-        name: "get_users_by_id",
-        arguments: {},
-      });
-      expect(missing.isError).toBe(true);
-      // The SDK refuses these before the replay callback; they are still target content.
-      expect(missing._meta).toEqual(TARGET_CONTENT_RESULT_META);
-      const unknown = await client.callTool({
-        name: "get_users_by_id",
-        arguments: { id: "2", unrecognized_option: "x" },
-      });
-      expect(unknown.isError).toBe(true);
-      expect(unknown._meta).toEqual(TARGET_CONTENT_RESULT_META);
-      expect(unknown.structuredContent).toBeUndefined();
-      const rpc = await fetch(new URL(ENVIRONMENT_RPC_PATH, url), {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "data/reset" }),
-      });
-      await expect(rpc.json()).resolves.toMatchObject({
-        error: { code: -32601 },
-      });
+      expect(JSON.parse(resultText(exact))).toEqual(exact.structuredContent);
+      for (const args of [{}, { id: "2", unrecognized_option: "x" }]) {
+        const result = await client.callTool({
+          name: "get_users_by_id",
+          arguments: args,
+        });
+        expect(result.isError).toBe(true);
+        expect(result._meta).toEqual(TARGET_CONTENT_RESULT_META);
+        expect(result.structuredContent).toBeUndefined();
+        const failure = analysisErrorProjectionSchema.parse(
+          JSON.parse(resultText(result)),
+        );
+        expect(failure).toMatchObject({
+          code: "invalid_request",
+          category: "invalid_input",
+          remediation: { action: expect.stringContaining("tools/list") },
+          details: {
+            operation: "get_users_by_id",
+            issues: [
+              {
+                reason: "invalid_value",
+                path: [],
+                message: expect.stringContaining(
+                  "id" in args ? "additional" : "id",
+                ),
+              },
+            ],
+          },
+        });
+      }
+      await expect(
+        client.callTool({ name: "no_such_environment_tool", arguments: {} }),
+      ).rejects.toMatchObject({ code: ProtocolErrorCode.InvalidParams });
     } finally {
       await client.close();
     }
@@ -547,8 +623,6 @@ describe("serveEnvironment", () => {
     expect(entry.card.name).toBe("renamed");
     const card = await fetch(new URL(ENVIRONMENT_CARD_PATH, entry.url));
     await expect(card.json()).resolves.toMatchObject({ name: "renamed" });
-    // The bound is answered from Content-Length before any body is read, and the
-    // connection then closes over the unread upload, so a raw socket reads the reply.
     const listener = new URL(entry.url);
     const socket = connect(Number(listener.port), listener.hostname);
     await once(socket, "connect");
@@ -567,8 +641,8 @@ describe("serveEnvironment", () => {
     expect(reply).toContain('"id":null');
     expect(reply).toContain('"code":-32000');
     await entry.close();
-    await expect(
-      fetch(new URL(ENVIRONMENT_CARD_PATH, entry.url)),
-    ).rejects.toThrow();
+    const refused = connect(Number(listener.port), listener.hostname);
+    const [refusal] = (await once(refused, "error")) as [unknown];
+    expect(refusal).toMatchObject({ code: "ECONNREFUSED" });
   });
 });

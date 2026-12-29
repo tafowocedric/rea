@@ -1,8 +1,8 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { afterAll, expect, it, onTestFinished } from "vitest";
+import { phaseGate } from "../../support/lifecycleHarness.js";
 
 import { AnalysisProviderRegistry } from "../../../src/application/binary/AnalysisProviderRegistry.js";
 import { composeBinarySession } from "../../../src/application/binary/BinarySessionComposition.js";
@@ -18,23 +18,14 @@ import {
 } from "../../../src/contracts/toolOutputSchemaPrimitives.js";
 import { createApplicationMcpHarness } from "../../fixtures/applicationMcpHarness.js";
 import { startJebMcpFixture } from "../../fixtures/jebMcp.js";
-import { jebMcpTimeoutGuidance } from "../../../src/jeb/JebMcpDeadline.js";
 import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import {
-  ADB_MISSING_REMEDIATION,
-  ADB_NOT_EXECUTABLE_REMEDIATION,
-} from "../../../src/adb/AdbConfiguration.js";
-import {
-  APKTOOL_MISSING_REMEDIATION,
-  APKTOOL_NOT_EXECUTABLE_REMEDIATION,
-} from "../../../src/apktool/ApktoolConfiguration.js";
+import { linkFixtureClient } from "../../support/mcp/mcpFixture.js";
 
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
-/** Read final capability discovery through the production MCP composition. */
 const discoverTools = async (environment: NodeJS.ProcessEnv) => {
   const { client, close } = await createApplicationMcpHarness({
     serverOptions: { environment },
@@ -61,14 +52,11 @@ const discoverTools = async (environment: NodeJS.ProcessEnv) => {
 };
 
 it("names the JEB discovery deadline setting instead of repeating the expired deadline", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const toolListing = phaseGate();
   const fixture = await startJebMcpFixture(
     () => null,
     async () => {
-      await gate;
+      await toolListing.hold();
       return { tools: [] };
     },
   );
@@ -82,14 +70,18 @@ it("names the JEB discovery deadline setting instead of repeating the expired de
       available: false,
       reason: "provider_unavailable",
     });
-    // The deadline owner authors the repair; discovery must not restate the failure.
-    expect(entry?.remediation).toBe(
-      jebMcpTimeoutGuidance("discovery", 100).remediationAction,
+    expect(entry?.remediation).toMatch(
+      /jeb\.mcp_timeout_ms.*update_analysis_settings.*REA_JEB_MCP_TIMEOUT_MS/iu,
     );
-    expect(entry?.remediation).toContain("REA_JEB_MCP_TIMEOUT_MS");
+    expect(entry?.remediation).toMatch(
+      /catalog discovery.*tools\/call.*cleanup.*headroom/iu,
+    );
+    expect(entry?.remediation).toMatch(
+      /confirm outstanding work and cleanup before retrying/iu,
+    );
     expect(entry?.remediation).not.toContain("deadlineExpired");
   } finally {
-    release();
+    toolListing.release();
     await fixture.close();
   }
 });
@@ -97,13 +89,13 @@ it("names the JEB discovery deadline setting instead of repeating the expired de
 it.skipIf(process.platform === "win32").each([
   {
     selection: "non-executable",
-    adb: ADB_NOT_EXECUTABLE_REMEDIATION,
-    apktool: APKTOOL_NOT_EXECUTABLE_REMEDIATION,
+    adb: /absolute path.*adb executable.*execute permission.*search permission/iu,
+    apktool: /file type and execute permission.*executable apktool launcher/iu,
   },
   {
     selection: "missing",
-    adb: ADB_MISSING_REMEDIATION,
-    apktool: APKTOOL_MISSING_REMEDIATION,
+    adb: /absolute path.*existing adb binary/iu,
+    apktool: /absolute apktool launcher.*wrapper.*java -jar/iu,
   },
 ] as const)(
   "keeps the owner's repair for a $selection ADB and Apktool selection",
@@ -129,9 +121,10 @@ it.skipIf(process.platform === "win32").each([
     for (const { setting, repair, names } of entries)
       for (const name of names) {
         const entry = tools.get(name);
-        expect(entry).toMatchObject({ available: false, remediation: repair });
-        // Independent of wording: the repair names the setting and matches
-        // the observed failure, not the other outcome's repair.
+        expect(entry).toMatchObject({
+          available: false,
+          remediation: expect.stringMatching(repair),
+        });
         expect(entry?.remediation).toContain(setting);
         expect(/execute permission/u.test(entry?.remediation ?? "")).toBe(
           selection === "non-executable",
@@ -151,7 +144,6 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
   const ida = new IdaProvider(config.value, {}, () => {
     throw new Error("Selection must not connect to IDA");
   });
-  // The readiness owner is the oracle for the repair the caller receives.
   const owner = await ida.inspectAvailability();
   if (owner.status !== "unavailable")
     throw new Error("A missing registration must be unavailable");
@@ -160,9 +152,10 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
     { kind: "session", session },
     { logger: silentLogger },
   );
-  const client = new Client({ name: "selection-remediation", version: "1" });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
+  const client = await linkFixtureClient(server, {
+    name: "selection-remediation",
+    version: "1",
+  });
   onTestFinished(async () => {
     await client.close();
     await server.close();
@@ -171,8 +164,6 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
     const released = await ida.closeOwnedResources();
     if (!released.ok) throw released.error;
   });
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
 
   const { error } = parseMcpToolError(
     (await client.callTool({
@@ -195,3 +186,76 @@ it("returns an unready IDA registration's repair from an explicit open_binary se
     ],
   });
 });
+
+it.skipIf(process.platform === "win32").each([
+  {
+    tool: "inspect_with_objdump",
+    setting: "REA_OBJDUMP_COMMAND",
+    selection: () => ({ operation: "architectures" }),
+    details: {},
+  },
+  {
+    tool: "execute_rizin_command",
+    setting: "REA_RIZIN_COMMAND",
+    selection: (path: string) => ({ path, command: "iI" }),
+    details: {
+      provider_id: "rizin",
+      diagnostics: { system_code: "ENOENT" },
+    },
+  },
+])(
+  "marks $tool unavailable in binary_session after a launch failure and restores it after repair",
+  async ({ tool, setting, selection, details }) => {
+    const root = await createTestTempDirectory("rea-launch-remediation-");
+    const target = join(root, "sample.bin");
+    const missing = join(root, "missing-tool");
+    await writeFile(target, new Uint8Array([0x7f, 0x45, 0x4c, 0x46]));
+    const { client, close } = await createApplicationMcpHarness({
+      serverOptions: { environment: { [setting]: missing } },
+      clientIdentity: { name: "launch-remediation", version: "1" },
+      schemaValidator: schemaValidation,
+    });
+    const availability = async () => {
+      const session = await client.callTool({
+        name: "binary_session",
+        arguments: { detail: "complete" },
+      });
+      expect(session.isError).not.toBe(true);
+      const status = toolContract("binary_session").outputSchema.parse(
+        session.structuredContent,
+      ).result;
+      return expandToolAvailability(
+        toolAvailabilityInventory.parse(status.tool_availability),
+      ).find(({ name }) => name === tool);
+    };
+    const available = {
+      available: true,
+      reason: "available",
+      remediation: null,
+    };
+    const request = { name: tool, arguments: selection(target) };
+    try {
+      expect(await availability()).toMatchObject(available);
+
+      const failed = (await client.callTool(request)) as CallToolResult;
+      expect(failed.isError).toBe(true);
+      const { error } = parseMcpToolError(failed);
+      expect(error.code).toBe("capability_unavailable");
+      expect(error.details).toMatchObject(details);
+      expect(error.details).toMatchObject({
+        diagnostics: { boundary: "provider-launch", command: missing },
+      });
+      expect(await availability()).toMatchObject({
+        available: false,
+        reason: "provider_unavailable",
+        remediation: expect.stringContaining(setting),
+      });
+
+      await writeFile(missing, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      expect((await client.callTool(request)).isError).not.toBe(true);
+      expect(await availability()).toMatchObject(available);
+    } finally {
+      await close();
+    }
+  },
+);

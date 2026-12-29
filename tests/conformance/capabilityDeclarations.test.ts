@@ -3,11 +3,17 @@ import { describe, expect, it } from "vitest";
 import { providerCatalog } from "../../scripts/lib/catalog-builders.mjs";
 import { ADB_PROVIDER_IDENTITY } from "../../src/adb/AdbProviderIdentity.js";
 import {
+  BINARY_NINJA_OPERATIONS,
+  BINARY_NINJA_PROVIDER_IDENTITY,
+} from "../../src/binaryNinja/BinaryNinjaProviderCapabilities.js";
+import {
   CAPABILITY_DECLARATIONS,
   type CapabilityDeclaration,
 } from "../../src/composition/capabilityDeclarations.js";
-import { TOOL_CONTRACTS } from "../../src/contracts/toolContracts.js";
-import { TOOL_CONTRACT_GROUPS } from "../../src/contracts/toolFamilies.js";
+import {
+  TOOL_CONTRACT_GROUPS,
+  TOOL_CONTRACTS,
+} from "../../src/contracts/toolContracts.js";
 import { QLOG_CAPTURE_PROVIDER_IDENTITY } from "../../src/browser/history/CaptureProviderIdentities.js";
 import { HARMONY_APPLICATION_PROVIDER } from "../../src/domain/investigationProviders.js";
 import {
@@ -26,8 +32,7 @@ const catalog = (
   >[0]["capabilityDeclarations"]["CAPABILITY_DECLARATIONS"],
 ) =>
   providerCatalog({
-    toolContracts: { TOOL_CONTRACTS },
-    toolFamilies: { TOOL_CONTRACT_GROUPS },
+    toolContracts: { TOOL_CONTRACTS, TOOL_CONTRACT_GROUPS },
     capabilityDeclarations: { CAPABILITY_DECLARATIONS: declarations },
   });
 
@@ -37,14 +42,11 @@ describe("whole canonical contract groups", () => {
     const adb = before.find(({ id }) => id === ADB_PROVIDER_IDENTITY.id);
     expect(adb).toBeDefined();
     if (adb === undefined) throw new Error("Missing actual ADB provider");
-    // Simulate the next real contract being added to its existing source group.
-    // The production declaration is deliberately unchanged, so a copied list
-    // would miss this valid operation even if every other provider used groups.
     const added = { name: "new_valid_adb_operation" };
     const after = providerCatalog({
       capabilityDeclarations: { CAPABILITY_DECLARATIONS },
-      toolContracts: { TOOL_CONTRACTS: [...TOOL_CONTRACTS, added] },
-      toolFamilies: {
+      toolContracts: {
+        TOOL_CONTRACTS: [...TOOL_CONTRACTS, added],
         TOOL_CONTRACT_GROUPS: {
           ...TOOL_CONTRACT_GROUPS,
           ADB_TOOL_CONTRACTS: [
@@ -90,6 +92,17 @@ describe("whole canonical contract groups", () => {
 });
 
 describe("static capability provider declarations", () => {
+  it("retains Binary Ninja's supported operations in the shared provider catalog", () => {
+    expect(
+      catalog(CAPABILITY_DECLARATIONS).find(
+        ({ id }) => id === BINARY_NINJA_PROVIDER_IDENTITY.id,
+      ),
+    ).toEqual({
+      ...BINARY_NINJA_PROVIDER_IDENTITY,
+      capabilities: [...BINARY_NINJA_OPERATIONS].sort(),
+    });
+  });
+
   it("reports the actual trace, Harmony and qlog provenance without changing their public operations", () => {
     const providers = catalog(CAPABILITY_DECLARATIONS);
     for (const [identity, operation] of [

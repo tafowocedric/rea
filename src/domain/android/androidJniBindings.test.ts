@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   androidJniReportSchema,
   expectedJniNames,
@@ -6,11 +6,10 @@ import {
   type AndroidJniLibraryObservation,
   type AndroidJniSelection,
 } from "./androidJniBindings.js";
-import type {
-  AndroidNativeDeclaration,
-  AndroidNativeDeclarations,
-} from "./androidNativeDeclarations.js";
+import type { AndroidNativeDeclarations } from "./androidNativeDeclarations.js";
 import type { AndroidJniLibraryFacts } from "./androidJniLibraryFacts.js";
+
+type AndroidNativeDeclaration = AndroidNativeDeclarations["methods"][number];
 
 const declaration = (
   changes: Partial<AndroidNativeDeclaration> = {},
@@ -37,6 +36,12 @@ const inventory = (methods = [declaration()]): AndroidNativeDeclarations => ({
     examined_methods: methods.length,
   },
   unknowns: [],
+  jna_registrations: [],
+  manifest_splits: {
+    status: "observed",
+    required_split_types: [],
+    split_required: false,
+  },
 });
 
 const exportRow = (
@@ -146,6 +151,31 @@ const project = (
   expect(androidJniReportSchema.safeParse(result.value).success).toBe(true);
   return result.value;
 };
+
+it("preserves APS2 group/member provenance through binding projection and JSON delivery", () => {
+  const observed = table();
+  const entry = observed.entries[0];
+  if (entry === undefined) throw new Error("fixture");
+  entry.slots.forEach((slot, index) => {
+    if (slot.relocation !== null)
+      slot.relocation = {
+        ...slot.relocation,
+        record_file_offset: 256,
+        packing: { format: "aps2", group_entry_index: index },
+      };
+  });
+  const report = androidJniReportSchema.parse(
+    JSON.parse(
+      JSON.stringify(
+        project([library(0, "arm64-v8a", facts({ tables: [observed] }))]),
+      ),
+    ),
+  );
+  expect(report.bindings[0]?.status).toBe("matched");
+  expect(
+    report.candidates[0]?.table?.entry.slots.map((slot) => slot.relocation),
+  ).toEqual(entry.slots.map((slot) => slot.relocation));
+});
 
 it.each([
   [
@@ -356,6 +386,90 @@ it("keeps an explicit empty library selection without introducing ABI candidates
   });
 });
 
+describe("split APK requirements", () => {
+  const withSplits = (
+    manifest_splits: AndroidNativeDeclarations["manifest_splits"],
+  ) =>
+    projectAndroidJniBindings({
+      apk: { path: "/selected/base.apk", sha256: "a".repeat(64) },
+      selection: { abis: ["arm64-v8a"] },
+      inventory: { ...inventory(), manifest_splits },
+      libraries: [],
+      libraryInventory: {
+        status: "complete",
+        examined_entries: 2776,
+        selected_libraries: 0,
+        unknowns: [],
+      },
+    });
+
+  it("qualifies the library inventory when the manifest requires splits", () => {
+    const splits: AndroidNativeDeclarations["manifest_splits"] = {
+      status: "observed",
+      required_split_types: ["base__abi", "base__density"],
+      split_required: true,
+    };
+    const result = withSplits(splits);
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    expect(androidJniReportSchema.safeParse(result.value).success).toBe(true);
+    expect(result.value.native_inventory.manifest_splits).toEqual(splits);
+    expect(result.value.library_inventory).toMatchObject({
+      status: "partial",
+      examined_entries: 2776,
+      unknowns: [expect.stringContaining("base__abi, base__density")],
+    });
+    expect(result.value.bindings[0]).toMatchObject({
+      abi: "arm64-v8a",
+      status: "unknown",
+      coverage: "partial",
+    });
+  });
+
+  it("keeps the library inventory unknown-qualified when split requirements are unknown", () => {
+    const result = withSplits({
+      status: "unknown",
+      reason: "Root AndroidManifest.xml is absent",
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    expect(result.value.library_inventory).toMatchObject({
+      status: "partial",
+      unknowns: [expect.stringContaining("Root AndroidManifest.xml is absent")],
+    });
+  });
+
+  it("still reads a saved report from before split facts were recorded", () => {
+    const result = withSplits({
+      status: "observed",
+      required_split_types: [],
+      split_required: false,
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    const { manifest_splits: _omitted, ...native_inventory } =
+      result.value.native_inventory;
+    expect(
+      androidJniReportSchema.safeParse({ ...result.value, native_inventory })
+        .success,
+    ).toBe(true);
+  });
+
+  it("leaves an APK without required splits complete", () => {
+    const result = withSplits({
+      status: "observed",
+      required_split_types: [],
+      split_required: false,
+    });
+    if (!result.ok) throw new Error(JSON.stringify(result.error));
+    expect(result.value.library_inventory).toMatchObject({
+      status: "complete",
+      unknowns: [],
+    });
+    expect(result.value.bindings[0]).toMatchObject({
+      status: "unmatched",
+      coverage: "complete",
+    });
+  });
+});
+
 it("preserves selected native declarations when no library establishes an ABI", () => {
   const report = project([], inventory());
   expect(report.bindings).toEqual([]);
@@ -475,4 +589,153 @@ it("preserves an observed export with explicit incomplete uniqueness coverage", 
     candidate_ids: [report.candidates[0]?.candidate_id],
   });
   expect(report.libraries[0]?.unknowns).toEqual(observed.unknowns);
+});
+
+describe("JNA bindings", () => {
+  type Registration = AndroidNativeDeclarations["jna_registrations"][number];
+  const registration = (changes: Partial<Registration> = {}): Registration => ({
+    class_names: ["fixture.Native"],
+    other_class_sources: [],
+    mapping: "direct",
+    call_site: {
+      class_name: "fixture.Native",
+      method_name: "<clinit>",
+      descriptor: "()V",
+      dex_entry: "classes.dex",
+      code_unit_offset: 4,
+    },
+    library_names: ["0"],
+    other_name_sources: [],
+    custom_options: false,
+    ...changes,
+  });
+  const registered = (
+    changes: Partial<Registration> = {},
+    methods = [declaration()],
+  ): AndroidNativeDeclarations => ({
+    ...inventory(methods),
+    jna_registrations: [registration(changes)],
+  });
+  const exporting = (index: number, name = "readNative") =>
+    library(index, "arm64-v8a", facts({ exports: [exportRow(7, name)] }));
+
+  it("matches the method name in the library that the class registers", () => {
+    const report = project([exporting(0), exporting(1)], registered());
+    expect(report.candidates).toMatchObject([
+      {
+        library_id: "library-0",
+        basis: "jna-export",
+        name: "readNative",
+        class_attribution: "jna-library-name",
+        export_source_index: 7,
+      },
+    ]);
+    expect(report.bindings).toMatchObject([
+      {
+        status: "matched",
+        coverage: "complete",
+        jna: { mapping: "direct", library_names: ["0"] },
+        unknowns: [],
+      },
+    ]);
+    expect(report.jna_registrations).toHaveLength(1);
+  });
+
+  it("does not look up a JNI name for a class that JNA registers", () => {
+    const report = project(
+      [exporting(0, "Java_fixture_Native_readNative")],
+      registered(),
+    );
+    expect(report.bindings).toMatchObject([
+      { status: "unmatched", candidate_ids: [] },
+    ]);
+  });
+
+  it("keeps a match and names the other source of the library name", () => {
+    const report = project(
+      [exporting(0)],
+      registered({ other_name_sources: ["The result of getProperty"] }),
+    );
+    expect(report.bindings).toMatchObject([
+      {
+        status: "matched",
+        coverage: "partial",
+        unknowns: [expect.stringContaining("The result of getProperty")],
+      },
+    ]);
+  });
+
+  it.each([
+    [[exporting(0)], "unknown", 1],
+    [[exporting(0), exporting(1)], "ambiguous", 2],
+  ] as const)(
+    "lists symbol-only candidates when the library name is unknown",
+    (libraries, status, count) => {
+      const report = project(
+        [...libraries],
+        registered({
+          library_names: [],
+          other_name_sources: ["A parameter of the method"],
+        }),
+      );
+      expect(report.bindings).toMatchObject([{ status }]);
+      expect(report.candidates).toHaveLength(count);
+      expect(
+        report.candidates.every(
+          ({ class_attribution }) => class_attribution === "jna-symbol-only",
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it("is ambiguous when two registered libraries export the name", () => {
+    const report = project(
+      [exporting(0), exporting(1)],
+      registered({ library_names: ["0", "1"] }),
+    );
+    expect(report.bindings).toMatchObject([{ status: "ambiguous" }]);
+  });
+
+  it.each([
+    ["is not in the APK", registered({ library_names: ["c"] }), library(0)],
+    [
+      "has an incomplete export list",
+      registered(),
+      library(
+        0,
+        "arm64-v8a",
+        facts({
+          coverage: { ...facts().coverage, exports_status: "partial" },
+        }),
+      ),
+    ],
+    ["could not be read", registered(), { ...library(0), facts: null }],
+    [
+      "is loaded with options",
+      registered({ custom_options: true }),
+      library(0),
+    ],
+  ] as const)(
+    "does not call a method unmatched when the library %s",
+    (_name, declarations, observed) => {
+      const [binding] = project([observed], declarations).bindings;
+      expect(binding).toMatchObject({ status: "unknown", coverage: "partial" });
+      expect(binding?.unknowns).toHaveLength(1);
+    },
+  );
+
+  it("binds interface methods only through JNA", () => {
+    const mapped = declaration({ declared_as: "jna-interface" });
+    const linked = project(
+      [exporting(0)],
+      registered({ mapping: "interface" }, [mapped]),
+    );
+    expect(linked.bindings).toMatchObject([
+      { status: "matched", jna: { mapping: "interface" } },
+    ]);
+    const unregistered = project([exporting(0)], inventory([mapped]));
+    expect(unregistered.bindings).toMatchObject([
+      { status: "unknown", unknowns: [expect.stringContaining("Native.load")] },
+    ]);
+  });
 });

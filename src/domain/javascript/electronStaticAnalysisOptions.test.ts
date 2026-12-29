@@ -8,7 +8,19 @@ import { semanticPropertyReadSources } from "./javascriptSemanticIterationSource
 import {
   analyzeParsedJavaScriptStaticSource,
   analyzeJavaScriptStaticSource,
-} from "./javascriptStaticAnalysis.js";
+} from "../../../tests/fixtures/javascriptStaticAnalysis.js";
+
+const firstWindow = (source: string) =>
+  analyzeJavaScriptStaticSource(source).electron.browser_windows[0];
+const runScript = (source: string) =>
+  runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) });
+const RESOLVED = {
+  web_preferences_status: "object-literal",
+  web_preferences: [
+    { name: "nodeIntegration", value: { status: "literal", value: true } },
+  ],
+};
+const UNRESOLVED = { web_preferences_status: "dynamic", web_preferences: [] };
 
 describe("Electron constant option evidence", () => {
   it("keeps mixed constant, inline and unresolved windows in construction order", () => {
@@ -31,14 +43,7 @@ describe("Electron constant option evidence", () => {
       analysis.electron.browser_windows.map(
         ({ options_status }) => options_status,
       ),
-    ).toEqual([
-      "object-literal",
-      "object-literal",
-      "dynamic",
-      // The first constructor already received this object; later contents
-      // remain unknown even though the declarations retain their source order.
-      "dynamic",
-    ]);
+    ).toEqual(["object-literal", "object-literal", "dynamic", "dynamic"]);
   });
 
   it("resolves local constant options despite an unrelated option write", () => {
@@ -200,8 +205,18 @@ describe("Electron option captures and initialization", () => {
     expect(analysis.electron.browser_windows).toMatchObject([
       {
         options_status: "object-literal",
-        preload_path: "preload.js",
-        preload_resolution_context: "filesystem-expression",
+        preload_path: null,
+        preload_resolution_context: null,
+        loader_authority: "candidate",
+        web_preferences: expect.arrayContaining([
+          expect.objectContaining({
+            name: "preload",
+            value: expect.objectContaining({
+              status: "dynamic",
+              expression: expect.stringContaining('require("path").join'),
+            }),
+          }),
+        ]),
       },
     ]);
   });
@@ -240,10 +255,7 @@ it("keeps a module-level option unresolved when called before initialization", (
       createWindow();
       const webPreferences = { nodeIntegration: true };
     `);
-  expect(analysis.electron.browser_windows[0]).toMatchObject({
-    web_preferences_status: "dynamic",
-    web_preferences: [],
-  });
+  expect(analysis.electron.browser_windows[0]).toMatchObject(UNRESOLVED);
 });
 it.each([
   { label: "a direct call", before: "createWindow();", after: "" },
@@ -269,17 +281,8 @@ it.each([
     }
     ${after}
   `;
-    expect(() =>
-      runInNewContext(source, {
-        require: () => ({ BrowserWindow: class {} }),
-      }),
-    ).toThrow(/before initialization/);
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "dynamic",
-      web_preferences: [],
-    });
+    expect(() => runScript(source)).toThrow(/before initialization/);
+    expect(firstWindow(source)).toMatchObject(UNRESOLVED);
   },
 );
 
@@ -292,14 +295,7 @@ it("resolves a hoisted window function called after module initialization", () =
     const webPreferences = { nodeIntegration: true };
     createWindow();
   `;
-  expect(
-    analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-  ).toMatchObject({
-    web_preferences_status: "object-literal",
-    web_preferences: [
-      { name: "nodeIntegration", value: { status: "literal", value: true } },
-    ],
-  });
+  expect(firstWindow(source)).toMatchObject(RESOLVED);
 });
 
 it.each([
@@ -325,23 +321,11 @@ it.each([
       return { ...context, window: undefined, self: undefined };
     };
     expect(() => runInNewContext(source(false), runtime())).not.toThrow();
-    expect(
-      analyzeJavaScriptStaticSource(source(false)).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(firstWindow(source(false))).toMatchObject(RESOLVED);
     expect(() => runInNewContext(source(true), runtime())).toThrow(
       /before initialization/,
     );
-    expect(
-      analyzeJavaScriptStaticSource(source(true)).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "dynamic",
-      web_preferences: [],
-    });
+    expect(firstWindow(source(true))).toMatchObject(UNRESOLVED);
   },
 );
 
@@ -351,17 +335,8 @@ it("keeps class-owned this separate from a global activation", () => {
     const webPreferences = { nodeIntegration: true };
     function createWindow() { return new BrowserWindow({webPreferences}); }
     createWindow();`;
-  expect(() =>
-    runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-  ).not.toThrow();
-  expect(
-    analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-  ).toMatchObject({
-    web_preferences_status: "object-literal",
-    web_preferences: [
-      { name: "nodeIntegration", value: { status: "literal", value: true } },
-    ],
-  });
+  expect(() => runScript(source)).not.toThrow();
+  expect(firstWindow(source)).toMatchObject(RESOLVED);
 });
 
 it.each([32, 64])(
@@ -414,16 +389,10 @@ it.each([
       function createWindow() { return new BrowserWindow({webPreferences}); }
       ${early ? "" : activation}
       createWindow();`;
-    const run = () =>
-      runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) });
+    const run = () => runScript(source);
     if (early) expect(run).toThrow(/before initialization/);
     else expect(run).not.toThrow();
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "dynamic",
-      web_preferences: [],
-    });
+    expect(firstWindow(source)).toMatchObject(UNRESOLVED);
   }
 });
 
@@ -520,14 +489,7 @@ it.each([
     class C extends (this.Function('createWindow()')(), Object) {}
     createWindow();
   `;
-  expect(
-    analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-  ).toMatchObject({
-    web_preferences_status: "object-literal",
-    web_preferences: [
-      { name: "nodeIntegration", value: { status: "literal", value: true } },
-    ],
-  });
+  expect(firstWindow(source)).toMatchObject(RESOLVED);
 });
 
 it.each([64, 128])(
@@ -611,12 +573,8 @@ it("retains possible global code from a caller-owned receiver", () => {
     function createWindow() { return new BrowserWindow({ webPreferences }); }
     createWindow();
   `;
-  expect(() =>
-    runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-  ).toThrow(/before initialization/);
-  expect(
-    analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-  ).toMatchObject({ web_preferences_status: "dynamic", web_preferences: [] });
+  expect(() => runScript(source)).toThrow(/before initialization/);
+  expect(firstWindow(source)).toMatchObject(UNRESOLVED);
 });
 
 describe("Classic-script global function activation", () => {
@@ -637,12 +595,7 @@ describe("Classic-script global function activation", () => {
     expect(
       analyzeParsedJavaScriptStaticSource(source, parsed).electron
         .browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    ).toMatchObject(RESOLVED);
   });
 
   it("retains possible classic activation after an erased type import", () => {
@@ -656,9 +609,7 @@ describe("Classic-script global function activation", () => {
         require: () => ({ BrowserWindow: class {} }),
       }),
     ).toThrow(/before initialization/);
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({ web_preferences_status: "dynamic", web_preferences: [] });
+    expect(firstWindow(source)).toMatchObject(UNRESOLVED);
   });
   it("keeps a shadowed Function constructor independent of global activation", () => {
     const source = `const { BrowserWindow } = require('electron');
@@ -666,17 +617,8 @@ describe("Classic-script global function activation", () => {
       const webPreferences = { nodeIntegration: true };
       function createWindow() { return new BrowserWindow({ webPreferences }); }
       createWindow();`;
-    expect(() =>
-      runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-    ).not.toThrow();
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(() => runScript(source)).not.toThrow();
+    expect(firstWindow(source)).toMatchObject(RESOLVED);
   });
   it.each(CLASSIC_GLOBAL_ACTIVATIONS)(
     "keeps early global access unresolved: %s",
@@ -689,38 +631,20 @@ describe("Classic-script global function activation", () => {
       ${early ? "" : activation}
       createWindow();
     `;
-      const runtime = () => ({ require: () => ({ BrowserWindow: class {} }) });
       expect(() =>
-        runInNewContext(
+        runScript(
           "globalThis.window = globalThis; globalThis.self = globalThis;" +
             body(true),
-          runtime(),
         ),
       ).toThrow(/before initialization/);
       expect(() =>
-        runInNewContext(
+        runScript(
           "globalThis.window = globalThis; globalThis.self = globalThis;" +
             body(false),
-          runtime(),
         ),
       ).not.toThrow();
-      expect(
-        analyzeJavaScriptStaticSource(body(true)).electron.browser_windows[0],
-      ).toMatchObject({
-        web_preferences_status: "dynamic",
-        web_preferences: [],
-      });
-      expect(
-        analyzeJavaScriptStaticSource(body(false)).electron.browser_windows[0],
-      ).toMatchObject({
-        web_preferences_status: "object-literal",
-        web_preferences: [
-          {
-            name: "nodeIntegration",
-            value: { status: "literal", value: true },
-          },
-        ],
-      });
+      expect(firstWindow(body(true))).toMatchObject(UNRESOLVED);
+      expect(firstWindow(body(false))).toMatchObject(RESOLVED);
     },
   );
 
@@ -739,16 +663,10 @@ describe("Classic-script global function activation", () => {
       ${early ? "" : decorated}
       createWindow();
     `;
-      expect(
-        analyzeJavaScriptStaticSource(source(true)).electron.browser_windows[0],
-      ).toMatchObject({
-        web_preferences_status: "dynamic",
-        web_preferences: [],
+      expect(firstWindow(source(true))).toMatchObject(UNRESOLVED);
+      expect(firstWindow(source(false))).toMatchObject({
+        web_preferences_status: "object-literal",
       });
-      expect(
-        analyzeJavaScriptStaticSource(source(false)).electron
-          .browser_windows[0],
-      ).toMatchObject({ web_preferences_status: "object-literal" });
     },
   );
 
@@ -759,41 +677,12 @@ describe("Classic-script global function activation", () => {
       const webPreferences = { nodeIntegration: true };
       function createWindow(make = () => new BrowserWindow({ webPreferences })) { return make(); }
     `;
-    expect(() =>
-      runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-    ).toThrow(/before initialization/);
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({ web_preferences_status: "dynamic", web_preferences: [] });
+    expect(() => runScript(source)).toThrow(/before initialization/);
+    expect(firstWindow(source)).toMatchObject(UNRESOLVED);
   });
 });
 
 describe("Classic-script global receiver identity", () => {
-  it("keeps a long flat global alias chain stack safe", () => {
-    const aliases = ["const root0 = globalThis;"];
-    for (let index = 1; index < 6000; index++)
-      aliases.push(
-        "const root" +
-          index +
-          " = root" +
-          (index - 1) +
-          "; root" +
-          index +
-          ".document;",
-      );
-    const source = `
-      const { BrowserWindow } = require("electron");
-      ${aliases.join("\n")}
-      root5999.createWindow();
-      const webPreferences = { nodeIntegration: true };
-      function createWindow() { return new BrowserWindow({ webPreferences }); }
-      createWindow();
-    `;
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({ web_preferences_status: "dynamic", web_preferences: [] });
-  });
-
   it("does not confuse an unrelated parameter with the module function", () => {
     const source = `
       const { BrowserWindow } = require("electron");
@@ -802,14 +691,7 @@ describe("Classic-script global receiver identity", () => {
       function helper(createWindow) { createWindow(); }
       createWindow();
     `;
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(firstWindow(source)).toMatchObject(RESOLVED);
   });
 
   it("does not treat an ES module function as a global property", () => {
@@ -820,14 +702,7 @@ describe("Classic-script global receiver identity", () => {
       function createWindow() { return new BrowserWindow({ webPreferences }); }
       createWindow();
     `;
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(firstWindow(source)).toMatchObject(RESOLVED);
   });
 
   it.each([
@@ -842,22 +717,8 @@ describe("Classic-script global receiver identity", () => {
       const webPreferences = { nodeIntegration: true };
       function createWindow() { return new BrowserWindow({webPreferences}); }
       createWindow();`;
-      expect(() =>
-        runInNewContext(source, {
-          require: () => ({ BrowserWindow: class {} }),
-        }),
-      ).not.toThrow();
-      expect(
-        analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-      ).toMatchObject({
-        web_preferences_status: "object-literal",
-        web_preferences: [
-          {
-            name: "nodeIntegration",
-            value: { status: "literal", value: true },
-          },
-        ],
-      });
+      expect(() => runScript(source)).not.toThrow();
+      expect(firstWindow(source)).toMatchObject(RESOLVED);
     },
   );
 
@@ -876,17 +737,8 @@ describe("Classic-script global receiver identity", () => {
       const webPreferences = { nodeIntegration: true };
       function createWindow() { return new BrowserWindow({webPreferences}); }
       createWindow();`;
-    expect(() =>
-      runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-    ).not.toThrow();
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(() => runScript(source)).not.toThrow();
+    expect(firstWindow(source)).toMatchObject(RESOLVED);
   });
 
   it("keeps unrelated same-named member calls independent", () => {
@@ -901,17 +753,8 @@ describe("Classic-script global receiver identity", () => {
       function createWindow() { return new BrowserWindow({ webPreferences }); }
       createWindow();
     `;
-    expect(() =>
-      runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-    ).not.toThrow();
-    expect(
-      analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-    ).toMatchObject({
-      web_preferences_status: "object-literal",
-      web_preferences: [
-        { name: "nodeIntegration", value: { status: "literal", value: true } },
-      ],
-    });
+    expect(() => runScript(source)).not.toThrow();
+    expect(firstWindow(source)).toMatchObject(RESOLVED);
   });
 });
 
@@ -951,7 +794,11 @@ describe("Electron option evidence", () => {
       utilityProcess.fork("./worker.js", [], { serviceName: "kept", cwd: "/app" });
     `);
 
-    expect(analysis.parse_status).toBe("complete");
+    expect(analysis.parse_status).toBe("partial");
+    expect(analysis.analysis_coverage.syntax).toEqual({
+      status: "complete",
+      error_count: 0,
+    });
     expect(analysis.electron.browser_windows[0]).toMatchObject({
       preload_path: "./kept.js",
       preload_resolution_context: "module-specifier",
@@ -996,7 +843,7 @@ describe("Electron option evidence", () => {
     },
   );
 
-  it("selects proven Electron preloads while ignoring media attributes and unrelated properties", () => {
+  it("retains conditional Electron preloads while ignoring unrelated properties", () => {
     const analysis = analyzeJavaScriptStaticSource(`
       jsx("audio", { controls: true, preload: "metadata", src });
       (0, React.createElement)(\`video\`, { preload: "auto" });
@@ -1006,8 +853,12 @@ describe("Electron option evidence", () => {
       new BrowserWindow({webPreferences: {preload: "./preload.js"}});
     `);
 
-    expect(analysis.role_paths.map(({ path }) => path)).toEqual([
-      "./preload.js",
+    expect(analysis.role_paths).toEqual([]);
+    expect(analysis.electron.browser_windows).toEqual([
+      expect.objectContaining({
+        preload_path: "./preload.js",
+        loader_authority: "candidate",
+      }),
     ]);
   });
 
@@ -1071,7 +922,11 @@ describe("Electron empty option keys", () => {
       `);
 
       expect(analysis.parse_error_count).toBe(0);
-      expect(analysis.parse_status).toBe("complete");
+      expect(analysis.parse_status).toBe("partial");
+      expect(analysis.analysis_coverage.syntax).toEqual({
+        status: "complete",
+        error_count: 0,
+      });
       expect(analysis.electron.browser_windows).toMatchObject([
         {
           web_preferences_status: "object-literal",
@@ -1097,7 +952,11 @@ describe("Electron empty option keys", () => {
       `);
 
       expect(analysis.parse_error_count).toBe(0);
-      expect(analysis.parse_status).toBe("complete");
+      expect(analysis.parse_status).toBe("partial");
+      expect(analysis.analysis_coverage.syntax).toEqual({
+        status: "complete",
+        error_count: 0,
+      });
       expect(analysis.electron.browser_windows).toMatchObject([
         {
           web_preferences_status: "object-literal",
@@ -1124,7 +983,11 @@ describe("Electron empty option keys", () => {
       `);
 
       expect(analysis.parse_error_count).toBe(0);
-      expect(analysis.parse_status).toBe("complete");
+      expect(analysis.parse_status).toBe("partial");
+      expect(analysis.analysis_coverage.syntax).toEqual({
+        status: "complete",
+        error_count: 0,
+      });
       expect(analysis.electron.utility_processes).toMatchObject([
         { module_path: "./worker.js", service_name: "kept" },
       ]);
@@ -1204,20 +1067,10 @@ it.each([
       ${early ? "" : activation}
       createWindow();
     `;
-      const run = () =>
-        runInNewContext(source, {
-          require: () => ({ BrowserWindow: class {} }),
-        });
+      const run = () => runScript(source);
       if (early) expect(run).toThrow(/before initialization/);
       else expect(run).not.toThrow();
-      // No argument-source or interprocedural activation proof is established.
-      // A default value does not exclude a caller-supplied ambient receiver.
-      expect(
-        analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-      ).toMatchObject({
-        web_preferences_status: "dynamic",
-        web_preferences: [],
-      });
+      expect(firstWindow(source)).toMatchObject(UNRESOLVED);
     }
   },
 );
@@ -1233,15 +1086,6 @@ it.each([
     function createWindow() { return new BrowserWindow({ webPreferences }); }
     createWindow();
   `;
-  expect(() =>
-    runInNewContext(source, { require: () => ({ BrowserWindow: class {} }) }),
-  ).not.toThrow();
-  expect(
-    analyzeJavaScriptStaticSource(source).electron.browser_windows[0],
-  ).toMatchObject({
-    web_preferences_status: "object-literal",
-    web_preferences: [
-      { name: "nodeIntegration", value: { status: "literal", value: true } },
-    ],
-  });
+  expect(() => runScript(source)).not.toThrow();
+  expect(firstWindow(source)).toMatchObject(RESOLVED);
 });

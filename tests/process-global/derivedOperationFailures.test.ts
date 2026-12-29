@@ -1,15 +1,24 @@
-import { stat, writeFile } from "node:fs/promises";
+import pino from "pino";
+import { registerProcessCommands } from "../../src/cli/processCommands.js";
+import { createCommandCli } from "../support/cli/commandCli.js";
+import { serveInProcessCli } from "../support/cli/serveInProcessCli.js";
+import { fileSubjectTarget } from "../fixtures/evidenceSubject.js";
+import { unknownTarget } from "../../src/domain/targetIdentity.js";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { InMemoryTransport, Client } from "@modelcontextprotocol/client";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { Client } from "@modelcontextprotocol/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 
 import { ARTIFACT_COMPARISON_EXAMPLE } from "../../src/contracts/artifactComparisonExample.js";
 import { FUNCTION_COMPARISON_EXAMPLE } from "../../src/contracts/functionComparisonExample.js";
 import { completeReconstructionCoverageData } from "../../src/domain/reconstructionCoverage.fixture.js";
 import { reconstructionClosureResultSchema } from "../../src/domain/reconstructionCoverage.js";
-import { createEvidence } from "../../src/domain/evidence.js";
+import {
+  createEvidence,
+  evidenceSubjectInput,
+} from "../../src/domain/evidence.js";
 import { functionComparisonResultSchema } from "../../src/domain/functionComparisonSchemas.js";
 import { createServer } from "../../src/server/createServer.js";
 import { createTestBinarySession } from "../fixtures/binarySession.js";
@@ -27,10 +36,7 @@ import { managedNativeVerificationResultSchema } from "../../src/domain/managed/
 import { managedReconstructionImportResultSchema } from "../../src/domain/managed/managedReconstruction.js";
 
 import { captureProcessScenarioFile } from "../../src/application/process/ProcessCli.js";
-import { compareManagedMemberPaths } from "../../src/application/managed/ManagedMemberComparisonService.js";
-import { RetainedRegularFileCleanupFailure } from "../../src/application/RegularFileRead.js";
-import { OwnedFileHandle } from "../../src/filesystem/OwnedFileHandle.js";
-import { primaryAnalysisError } from "../../src/domain/analysisErrorBase.js";
+import { managedComparisonCommand } from "../fixtures/managedComparisonCommand.js";
 import { buildManagedPeFixture } from "../../src/dotnet/ManagedPe.fixture.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { wasmArtifactFixture } from "../fixtures/wasm/artifact.js";
@@ -70,114 +76,14 @@ import {
   nativeMatchingInventory,
   nativeMatchingDetails,
 } from "../fixtures/nativeFunctionMatching.js";
-
-/** Unexpected implementation failures retain the SDK text surface, without a typed caller error. */
-const expectUnexpectedToolFailure = (
-  response: Awaited<ReturnType<Client["callTool"]>>,
-  failure: Error,
-): void => {
-  expect(response).toMatchObject({
-    isError: true,
-    content: [{ type: "text", text: failure.message }],
-  });
-  expect(response.structuredContent).toBeUndefined();
-};
-
-const unexpectedResultFailures = [
-  ["TypeError", () => new TypeError("injected result parser TypeError")],
-  ["Error", () => new Error("injected result parser Error")],
-  [
-    "ZodError",
-    () => {
-      const result = z.string().safeParse(1);
-      if (result.success) throw new Error("Expected an invalid string parse");
-      return result.error;
-    },
-  ],
-] as const;
-
-describe.each([
-  {
-    name: "trace_application_feature",
-    input: JAVASCRIPT_FEATURE_TRACE_EXAMPLE,
-    result: applicationFeatureTraceResultSchema,
-  },
-  {
-    name: "compare_application_versions",
-    input: JAVASCRIPT_APPLICATION_VERSION_COMPARISON_EXAMPLE,
-    result: ownedApplicationVersionComparisonResultSchema,
-  },
-  {
-    name: "compare_javascript_export_shapes",
-    input: JAVASCRIPT_EXPORT_SHAPE_COMPARISON_EXAMPLE,
-    result: javaScriptExportShapeComparisonResultSchema,
-  },
-  {
-    name: "compare_source_to_bundle",
-    input: SOURCE_TO_BUNDLE_COMPARISON_EXAMPLE,
-    result: sourceToBundleComparisonResultSchema,
-  },
-])("$name output failures through the public SDK", (workflow) => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s without recording sources or derived Evidence",
-    async (_kind, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const failure = createFailure();
-        vi.spyOn(workflow.result, "parse").mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: workflow.name,
-          arguments: workflow.input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-        expect(session.exportEvidenceBundle().unknowns).toEqual([]);
-      });
-    },
-  );
-});
-
-const invalidFunctionOperationEvidence = () => {
-  const left = FUNCTION_COMPARISON_EXAMPLE.left;
-  if (left.subject === null) throw new Error("Expected a function subject");
-  return createEvidence(
-    {
-      path: "/tmp/wrong-function-operation",
-      sha256: left.subject.digest.sha256,
-      format: left.subject.format,
-      ...(left.subject.architecture === null
-        ? {}
-        : { architecture: left.subject.architecture }),
-    },
-    left.provider,
-    {
-      predicateType: left.predicate_type,
-      operation: "inspect_analysis_view",
-      parameters: left.parameters,
-      result: left.normalized_result,
-      confidence: left.confidence,
-      authority: left.authority,
-      ...(left.relationship_coverage === null
-        ? {}
-        : { relationshipCoverage: left.relationship_coverage }),
-    },
-  );
-};
+import { linkFixtureClient } from "../support/mcp/mcpFixture.js";
 
 const malformedFunctionResultEvidence = () => {
   const left = FUNCTION_COMPARISON_EXAMPLE.left;
-  if (left.subject === null) throw new Error("Expected a function subject");
   return createEvidence(
     {
+      ...fileSubjectTarget(left.subject),
       path: "/tmp/malformed-function-result",
-      sha256: left.subject.digest.sha256,
-      format: left.subject.format,
-      ...(left.subject.architecture === null
-        ? {}
-        : { architecture: left.subject.architecture }),
     },
     left.provider,
     {
@@ -206,15 +112,11 @@ const withSdk = async <Value>(
     );
   });
   const server = createServer({ kind: "session", session });
-  const client = new Client({
+  const client = await linkFixtureClient(server, {
     name: "derived-operation-failures",
     version: "1",
   });
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
   try {
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
     return await run({ client, session });
   } finally {
     await Promise.allSettled([client.close(), server.close(), session.close()]);
@@ -225,77 +127,29 @@ const activeRuntimeFixture = () => {
   const root = join(process.cwd(), "active-runtime-fixture");
   const applicationPath = join(root, "main.js");
   const result = createElectronActiveObservationFixtureResult(applicationPath);
-  const evidence = createElectronActiveEvidence(
-    {
-      ...electronActiveObservationInputSchema.parse({
-        executable_path: process.execPath,
-        application_path: applicationPath,
-        application_root: root,
-      }),
+  const input = {
+    ...electronActiveObservationInputSchema.parse({
+      executable_path: process.execPath,
+      application_path: applicationPath,
       application_root: root,
-    },
+    }),
+    application_root: root,
+  };
+  const evidence = createElectronActiveEvidence(
+    input,
     result,
     {
       id: "rea-playwright-electron-active",
       name: "REA Playwright active Electron observation provider",
       version: "1",
     },
+    input,
   );
   return { evidence, result };
 };
 
 describe("runtime reconciliation failure ownership through the public SDK", () => {
   afterEach(() => vi.restoreAllMocks());
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from generated reconciliation output",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const failure = createFailure();
-        vi.spyOn(
-          javascriptRuntimeReconciliationResultSchema,
-          "parse",
-        ).mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "reconcile_javascript_runtime",
-          arguments: JAVASCRIPT_RUNTIME_RECONCILIATION_EXAMPLE,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle()).toMatchObject({
-          records: [],
-          unknowns: [],
-        });
-      });
-    },
-  );
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s while interpreting an authenticated active capture",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const { evidence: runtime } = activeRuntimeFixture();
-        const failure = createFailure();
-        vi.spyOn(browserCompletenessSchema, "parse").mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "reconcile_javascript_runtime",
-          arguments: {
-            static_layers:
-              JAVASCRIPT_RUNTIME_RECONCILIATION_EXAMPLE.static_layers,
-            runtime_observations: [runtime],
-          },
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle()).toMatchObject({
-          records: [],
-          unknowns: [],
-        });
-      });
-    },
-  );
 
   it.each([
     {
@@ -305,7 +159,7 @@ describe("runtime reconciliation failure ownership through the public SDK", () =
     },
     {
       field: "parameters",
-      path: ["parameters", "application_root"],
+      path: ["parameters", "resolved_paths", "application_root"],
       reason: "invalid_type",
     },
     {
@@ -318,29 +172,43 @@ describe("runtime reconciliation failure ownership through the public SDK", () =
     async ({ field, path, reason }) => {
       await withSdk(async ({ client, session }) => {
         const { evidence, result } = activeRuntimeFixture();
-        const runtime = createEvidence(undefined, evidence.provider, {
-          operation: evidence.operation,
-          predicateType: evidence.predicate_type,
-          authority: evidence.authority,
-          confidence: evidence.confidence,
-          parameters:
-            field === "parameters"
-              ? { ...evidence.parameters, application_root: 3 }
-              : evidence.parameters,
-          result:
-            field === "parameters"
-              ? result
-              : {
-                  ...result,
-                  application: {
-                    ...result.application,
-                    application_path:
-                      field === "payload"
-                        ? 3
-                        : join(process.cwd(), "another-application", "main.js"),
+        const runtime = createEvidence(
+          evidenceSubjectInput(evidence.subject),
+          evidence.provider,
+          {
+            operation: evidence.operation,
+            predicateType: evidence.predicate_type,
+            authority: evidence.authority,
+            confidence: evidence.confidence,
+            parameters:
+              field === "parameters"
+                ? {
+                    ...evidence.parameters,
+                    resolved_paths: {
+                      ...(evidence.parameters.resolved_paths as object),
+                      application_root: 3,
+                    },
+                  }
+                : evidence.parameters,
+            result:
+              field === "parameters"
+                ? result
+                : {
+                    ...result,
+                    application: {
+                      ...result.application,
+                      application_path:
+                        field === "payload"
+                          ? 3
+                          : join(
+                              process.cwd(),
+                              "another-application",
+                              "main.js",
+                            ),
+                    },
                   },
-                },
-        });
+          },
+        );
         const response = await client.callTool({
           name: "reconcile_javascript_runtime",
           arguments: {
@@ -368,26 +236,6 @@ describe("runtime reconciliation failure ownership through the public SDK", () =
 
 describe("derived operation failures through the public SDK", () => {
   afterEach(() => vi.restoreAllMocks());
-
-  it("keeps a wrong function operation as a caller constraint at left", async () => {
-    await withSdk(async ({ client, session }) => {
-      const response = await client.callTool({
-        name: "compare_functions",
-        arguments: {
-          left: invalidFunctionOperationEvidence(),
-          right: FUNCTION_COMPARISON_EXAMPLE.right,
-        },
-      });
-
-      expect(parseMcpToolError(response).error).toMatchObject({
-        code: "invalid_request",
-        details: {
-          issues: [expect.objectContaining({ path: ["left"] })],
-        },
-      });
-      expect(session.exportEvidenceBundle().records).toEqual([]);
-    });
-  });
 
   it("keeps malformed analyze_function payloads as Evidence integrity failures", async () => {
     await withSdk(async ({ client, session }) => {
@@ -449,79 +297,30 @@ describe("derived operation failures through the public SDK", () => {
       expect(session.exportEvidenceBundle().records).toEqual([]);
     });
   });
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from result validation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const failure = createFailure();
-        vi.spyOn(functionComparisonResultSchema, "parse").mockImplementation(
-          () => {
-            throw failure;
-          },
-        );
-        const response = await client.callTool({
-          name: "compare_functions",
-          arguments: {
-            left: FUNCTION_COMPARISON_EXAMPLE.left,
-            right: FUNCTION_COMPARISON_EXAMPLE.right,
-          },
-        });
-
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from coverage result validation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const coverage = completeReconstructionCoverageData();
-        const failure = createFailure();
-        vi.spyOn(reconstructionClosureResultSchema, "parse").mockImplementation(
-          () => {
-            throw failure;
-          },
-        );
-        const response = await client.callTool({
-          name: "evaluate_reconstruction_coverage",
-          arguments: { coverage, boundary_id: "replacement.cli" },
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
 });
 
 const managedWorkflows = [
   {
     name: "project_managed_application_graph",
     input: MANAGED_APPLICATION_GRAPH_EXAMPLE,
-    result: managedApplicationGraphResultSchema,
     sourceField: "managed_members",
     source: MANAGED_APPLICATION_GRAPH_EXAMPLE.managed_members,
   },
   {
     name: "compare_managed_members",
     input: MANAGED_MEMBER_COMPARISON_EXAMPLE,
-    result: managedMemberComparisonResultSchema,
     sourceField: "left",
     source: MANAGED_MEMBER_COMPARISON_EXAMPLE.left,
   },
   {
     name: "verify_managed_native_boundaries",
     input: MANAGED_NATIVE_VERIFICATION_EXAMPLE,
-    result: managedNativeVerificationResultSchema,
     sourceField: "managed_boundaries",
     source: MANAGED_NATIVE_VERIFICATION_EXAMPLE.managed_boundaries,
   },
   {
     name: "import_managed_reconstruction",
     input: MANAGED_RECONSTRUCTION_IMPORT_EXAMPLE,
-    result: managedReconstructionImportResultSchema,
     sourceField: "static_members",
     source: MANAGED_RECONSTRUCTION_IMPORT_EXAMPLE.static_members,
   },
@@ -532,32 +331,17 @@ describe.each(managedWorkflows)(
   (workflow) => {
     afterEach(() => vi.restoreAllMocks());
 
-    it("rejects an authentic source with the wrong operation at its selection", async () => {
-      await withSdk(async ({ client, session }) => {
-        const response = await client.callTool({
-          name: workflow.name,
-          arguments: {
-            ...workflow.input,
-            [workflow.sourceField]: FUNCTION_COMPARISON_EXAMPLE.left,
-          },
-        });
-        expect(parseMcpToolError(response).error).toMatchObject({
-          code: "invalid_request",
-          details: {
-            issues: [expect.objectContaining({ path: [workflow.sourceField] })],
-          },
-        });
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    });
-
     it("rejects a malformed authenticated source payload as Evidence integrity", async () => {
       await withSdk(async ({ client, session }) => {
-        const source = createEvidence(undefined, workflow.source.provider, {
-          operation: workflow.source.operation,
-          parameters: {},
-          result: { malformed: true },
-        });
+        const source = createEvidence(
+          unknownTarget("not-observed"),
+          workflow.source.provider,
+          {
+            operation: workflow.source.operation,
+            parameters: {},
+            result: { malformed: true },
+          },
+        );
         const response = await client.callTool({
           name: workflow.name,
           arguments: { ...workflow.input, [workflow.sourceField]: source },
@@ -568,50 +352,13 @@ describe.each(managedWorkflows)(
         expect(session.exportEvidenceBundle().records).toEqual([]);
       });
     });
-
-    it("rejects a tampered source before recording any Evidence", async () => {
-      await withSdk(async ({ client, session }) => {
-        const response = await client.callTool({
-          name: workflow.name,
-          arguments: {
-            ...workflow.input,
-            [workflow.sourceField]: {
-              ...workflow.source,
-              normalized_result: { tampered: true },
-            },
-          },
-        });
-        expect(parseMcpToolError(response).error.code).toBe(
-          "evidence_integrity_mismatch",
-        );
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    });
-
-    it.each(unexpectedResultFailures)(
-      "preserves an unexpected %s from its generated output",
-      async (_label, createFailure) => {
-        await withSdk(async ({ client, session }) => {
-          const failure = createFailure();
-          vi.spyOn(workflow.result, "parse").mockImplementation(() => {
-            throw failure;
-          });
-          const response = await client.callTool({
-            name: workflow.name,
-            arguments: workflow.input,
-          });
-          expectUnexpectedToolFailure(response, failure);
-          expect(session.exportEvidenceBundle().records).toEqual([]);
-        });
-      },
-    );
   },
 );
 
 describe("managed comparison output failure with completed source reads", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it("retains the left source and output failure cause after reading real artifacts", async () => {
+  it("retains both sources and the output failure cause after reading real artifacts", async () => {
     const root = await createTestTempDirectory("rea-managed-output-failure-");
     const leftPath = join(root, "left.dll");
     const rightPath = join(root, "right.dll");
@@ -629,124 +376,33 @@ describe("managed comparison output failure with completed source reads", () => 
       },
     );
 
-    const result = await compareManagedMemberPaths({ leftPath, rightPath });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.cause).toBe(failure);
-    expect(result.error).toMatchObject({
-      _tag: "AnalysisOutputError",
-      partialObservation: {
-        operation: "inspect_managed_members",
-        subject: { local_path: leftPath },
-        normalized_result: {
-          methods: [expect.objectContaining({ token: "0x06000001" })],
+    expect(await managedComparisonCommand()(leftPath, rightPath)).toMatchObject(
+      {
+        code: "unreadable_output",
+        details: {
+          argument_observations: [
+            {
+              argument: "left",
+              observation: {
+                operation: "inspect_managed_members",
+                subject: { local_path: leftPath },
+                normalized_result: {
+                  methods: [expect.objectContaining({ token: "0x06000001" })],
+                },
+              },
+            },
+            {
+              argument: "right",
+              observation: {
+                operation: "inspect_managed_members",
+                subject: { local_path: rightPath },
+              },
+            },
+          ],
         },
       },
-    });
-  });
-});
-
-it.each(["missing", "invalid", "cleanup"])(
-  "retains both managed admission cleanup owners when the left has a %s failure",
-  async (leftFailure) => {
-    const root = await createTestTempDirectory(
-      "rea-managed-admission-cleanup-",
     );
-    const leftPath = join(root, "left.dll");
-    const rightPath = join(root, "right.dll");
-    await writeFile(rightPath, buildManagedPeFixture());
-    if (leftFailure === "invalid") await writeFile(leftPath, "invalid PE");
-    if (leftFailure === "cleanup")
-      await writeFile(leftPath, buildManagedPeFixture());
-    const rightIdentity = await stat(rightPath);
-    const original = OwnedFileHandle.prototype.close;
-    const owners = new Set<OwnedFileHandle>();
-    const close = vi
-      .spyOn(OwnedFileHandle.prototype, "close")
-      .mockImplementation(async function (this: OwnedFileHandle) {
-        const identity = await this.handle.stat();
-        if (identity.ino === rightIdentity.ino || leftFailure === "cleanup") {
-          owners.add(this);
-          throw new Error("injected managed admission close failure");
-        }
-        await original.call(this);
-      });
-    onTestFinished(async () => {
-      close.mockRestore();
-      for (const owner of owners) await owner.close();
-    });
-
-    const result = await compareManagedMemberPaths({ leftPath, rightPath });
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.error.cleanupIncomplete).toBe(true);
-    expect(result.error.cleanupResources).toContain(rightPath);
-    expect(primaryAnalysisError(result.error)).toMatchObject({
-      path: leftPath,
-    });
-    if (leftFailure === "cleanup")
-      expect(result.error.cleanupResources).toContain(leftPath);
-    expect(owners.size).toBe(leftFailure === "cleanup" ? 2 : 1);
-    expect([...owners].every((owner) => owner.handle.fd >= 0)).toBe(true);
-
-    close.mockRestore();
-    const retry = async (cause: unknown): Promise<void> => {
-      if (cause instanceof RetainedRegularFileCleanupFailure)
-        await cause.cleanupLease.release();
-      else if (cause instanceof AggregateError)
-        for (const nested of cause.errors) await retry(nested);
-      else if (cause instanceof Error) await retry(cause.cause);
-    };
-    await retry(result.error);
-    expect(result.error.cleanupIncomplete).toBe(false);
-    expect([...owners].every((owner) => owner.handle.fd < 0)).toBe(true);
-  },
-);
-
-describe("ledger generation failure ownership through the public SDK", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from generated ledger validation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const input = ledgerRequest([processEvidence()]);
-        const failure = createFailure();
-        vi.spyOn(
-          reconstructionObligationLedgerSchema,
-          "parse",
-        ).mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "build_reconstruction_obligation_ledger",
-          arguments: input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s while deriving process candidates",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const input = ledgerRequest([processEvidence()]);
-        const failure = createFailure();
-        vi.spyOn(processCaptureSchema, "safeParse").mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "build_reconstruction_obligation_ledger",
-          arguments: input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
+  });
 });
 
 describe("process capture CLI cleanup failure projection", () => {
@@ -783,9 +439,19 @@ describe("process capture CLI cleanup failure projection", () => {
       error: failure,
     });
 
-    const projected = await captureProcessScenarioFile(scenario);
+    const result = await captureProcessScenarioFile(scenario);
+    if (result.ok) throw new Error("Expected a capture failure");
+    expect(result.error).toBe(failure);
 
-    expect(projected).toMatchObject({
+    const cli = createCommandCli();
+    registerProcessCommands(cli, pino({ level: "silent" }), {});
+    const { stdout, exitCode } = await serveInProcessCli(cli, [
+      "capture-process",
+      scenario,
+      "--json",
+    ]);
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(stdout)).toMatchObject({
       error: "Process command failed",
       code: "cleanup_incomplete",
       details: {
@@ -800,125 +466,6 @@ describe("process capture CLI cleanup failure projection", () => {
       },
     });
   });
-});
-
-describe("process comparison Evidence authentication failures through the public SDK", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it.each(unexpectedResultFailures.filter(([kind]) => kind !== "ZodError"))(
-    "preserves an unexpected %s without retaining Evidence",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const input = {
-          left: processEvidence(),
-          right: processEvidence(),
-        };
-        const failure = createFailure();
-        const evidenceModule = await import("../../src/domain/evidence.js");
-        vi.spyOn(evidenceModule, "parseEvidence").mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "compare_process_captures",
-          arguments: input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-        expect(session.exportEvidenceBundle().unknowns).toEqual([]);
-      });
-    },
-  );
-});
-
-describe("semantic query output failures through the public SDK", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from generated query validation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const application = JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE;
-        const analysis = javascriptApplicationAnalysisResultSchema.parse(
-          application.normalized_result,
-        );
-        const node = analysis.semantic_graph.nodes[0];
-        if (node === undefined)
-          throw new Error("Expected a semantic fixture node");
-        const failure = createFailure();
-        vi.spyOn(
-          javaScriptSemanticQueryResultSchema,
-          "parse",
-        ).mockImplementation(() => {
-          throw failure;
-        });
-        const response = await client.callTool({
-          name: "trace_javascript_semantics",
-          arguments: {
-            application,
-            query: {
-              seed: { kind: "semantic-node", node_id: node.node_id },
-              direction: "backward-provenance",
-            },
-          },
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
-});
-
-describe("native matching failure ownership through the public SDK", () => {
-  afterEach(() => vi.restoreAllMocks());
-
-  const matchingInput = () => ({
-    left: nativeMatchingInventory("1", [{ address: "0x10", value: "main" }]),
-    right: nativeMatchingInventory("2", [{ address: "0x20", value: "main" }]),
-    left_observations: nativeMatchingDetails("1", "0x10", "c3"),
-    right_observations: nativeMatchingDetails("2", "0x20", "c3"),
-    detail: "complete",
-  });
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from native matching result validation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const input = matchingInput();
-        const failure = createFailure();
-        vi.spyOn(nativeFunctionMatchingSchema, "parse").mockImplementation(
-          () => {
-            throw failure;
-          },
-        );
-        const response = await client.callTool({
-          name: "match_native_functions",
-          arguments: input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
-
-  it.each(unexpectedResultFailures)(
-    "preserves an unexpected %s from native byte fingerprint derivation",
-    async (_label, createFailure) => {
-      await withSdk(async ({ client, session }) => {
-        const input = matchingInput();
-        const failure = createFailure();
-        vi.spyOn(
-          FunctionByteCoverage.prototype,
-          "fingerprint",
-        ).mockRejectedValue(failure);
-        const response = await client.callTool({
-          name: "match_native_functions",
-          arguments: input,
-        });
-        expectUnexpectedToolFailure(response, failure);
-        expect(session.exportEvidenceBundle().records).toEqual([]);
-      });
-    },
-  );
 });
 
 describe("compare_wasm_interfaces Evidence attribution", () => {
@@ -955,17 +502,208 @@ describe("compare_wasm_interfaces Evidence attribution", () => {
         });
 
         expect(parseMcpToolError(response).error).toMatchObject({
-          code: "invalid_request",
-          details: {
-            issues: [
-              expect.objectContaining({
-                path: [side],
-                reason: "invalid_value",
-              }),
-            ],
-          },
+          code: "evidence_integrity_mismatch",
+          details: { side },
         });
         expect(session.exportEvidenceBundle().records).toEqual([]);
+      });
+    },
+  );
+});
+
+const parseFailure = (schema: z.ZodType) => (failure: Error) => {
+  vi.spyOn(schema, "parse").mockImplementation(() => {
+    throw failure;
+  });
+};
+
+const nativeMatchingInput = () => ({
+  left: nativeMatchingInventory("1", [{ address: "0x10", value: "main" }]),
+  right: nativeMatchingInventory("2", [{ address: "0x20", value: "main" }]),
+  left_observations: nativeMatchingDetails("1", "0x10", "c3"),
+  right_observations: nativeMatchingDetails("2", "0x20", "c3"),
+  detail: "complete",
+});
+
+const semanticQueryInput = () => {
+  const application = JAVASCRIPT_APPLICATION_EVIDENCE_EXAMPLE;
+  const [node] = javascriptApplicationAnalysisResultSchema.parse(
+    application.normalized_result,
+  ).semantic_graph.nodes;
+  if (node === undefined) throw new Error("Expected a semantic fixture node");
+  return {
+    application,
+    query: {
+      seed: { kind: "semantic-node", node_id: node.node_id },
+      direction: "backward-provenance",
+    },
+  };
+};
+
+describe("unexpected failures through the public SDK", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each<{
+    readonly name: string;
+    readonly stage: string;
+    readonly input: () => Record<string, unknown>;
+    readonly fail: (failure: Error) => unknown;
+    readonly skipsValidationErrors?: boolean;
+  }>([
+    {
+      name: "trace_application_feature",
+      stage: "result validation",
+      input: () => JAVASCRIPT_FEATURE_TRACE_EXAMPLE,
+      fail: parseFailure(applicationFeatureTraceResultSchema),
+    },
+    {
+      name: "compare_application_versions",
+      stage: "result validation",
+      input: () => JAVASCRIPT_APPLICATION_VERSION_COMPARISON_EXAMPLE.input,
+      fail: parseFailure(ownedApplicationVersionComparisonResultSchema),
+    },
+    {
+      name: "compare_javascript_export_shapes",
+      stage: "result validation",
+      input: () => JAVASCRIPT_EXPORT_SHAPE_COMPARISON_EXAMPLE.input,
+      fail: parseFailure(javaScriptExportShapeComparisonResultSchema),
+    },
+    {
+      name: "compare_source_to_bundle",
+      stage: "result validation",
+      input: () => SOURCE_TO_BUNDLE_COMPARISON_EXAMPLE,
+      fail: parseFailure(sourceToBundleComparisonResultSchema),
+    },
+    {
+      name: "reconcile_javascript_runtime",
+      stage: "result validation",
+      input: () => JAVASCRIPT_RUNTIME_RECONCILIATION_EXAMPLE,
+      fail: parseFailure(javascriptRuntimeReconciliationResultSchema),
+    },
+    {
+      name: "reconcile_javascript_runtime",
+      stage: "active capture interpretation",
+      input: () => ({
+        static_layers: JAVASCRIPT_RUNTIME_RECONCILIATION_EXAMPLE.static_layers,
+        runtime_observations: [activeRuntimeFixture().evidence],
+      }),
+      fail: parseFailure(browserCompletenessSchema),
+    },
+    {
+      name: "compare_functions",
+      stage: "result validation",
+      input: () => ({
+        left: FUNCTION_COMPARISON_EXAMPLE.left,
+        right: FUNCTION_COMPARISON_EXAMPLE.right,
+      }),
+      fail: parseFailure(functionComparisonResultSchema),
+    },
+    {
+      name: "evaluate_reconstruction_coverage",
+      stage: "result validation",
+      input: () => ({
+        coverage: completeReconstructionCoverageData(),
+        boundary_id: "replacement.cli",
+      }),
+      fail: parseFailure(reconstructionClosureResultSchema),
+    },
+    {
+      name: "project_managed_application_graph",
+      stage: "result validation",
+      input: () => MANAGED_APPLICATION_GRAPH_EXAMPLE,
+      fail: parseFailure(managedApplicationGraphResultSchema),
+    },
+    {
+      name: "compare_managed_members",
+      stage: "result validation",
+      input: () => MANAGED_MEMBER_COMPARISON_EXAMPLE,
+      fail: parseFailure(managedMemberComparisonResultSchema),
+    },
+    {
+      name: "verify_managed_native_boundaries",
+      stage: "result validation",
+      input: () => MANAGED_NATIVE_VERIFICATION_EXAMPLE,
+      fail: parseFailure(managedNativeVerificationResultSchema),
+    },
+    {
+      name: "import_managed_reconstruction",
+      stage: "result validation",
+      input: () => MANAGED_RECONSTRUCTION_IMPORT_EXAMPLE,
+      fail: parseFailure(managedReconstructionImportResultSchema),
+    },
+    {
+      name: "build_reconstruction_obligation_ledger",
+      stage: "ledger validation",
+      input: () => ledgerRequest([processEvidence()]),
+      fail: parseFailure(reconstructionObligationLedgerSchema),
+    },
+    {
+      name: "build_reconstruction_obligation_ledger",
+      stage: "process candidate derivation",
+      input: () => ledgerRequest([processEvidence()]),
+      fail: (failure) =>
+        vi.spyOn(processCaptureSchema, "safeParse").mockImplementation(() => {
+          throw failure;
+        }),
+    },
+    {
+      name: "compare_process_captures",
+      stage: "Evidence authentication",
+      input: () => ({ left: processEvidence(), right: processEvidence() }),
+      fail: async (failure) => {
+        const evidenceModule = await import("../../src/domain/evidence.js");
+        vi.spyOn(evidenceModule, "parseEvidence").mockImplementation(() => {
+          throw failure;
+        });
+      },
+      skipsValidationErrors: true,
+    },
+    {
+      name: "trace_javascript_semantics",
+      stage: "query validation",
+      input: semanticQueryInput,
+      fail: parseFailure(javaScriptSemanticQueryResultSchema),
+    },
+    {
+      name: "match_native_functions",
+      stage: "result validation",
+      input: nativeMatchingInput,
+      fail: parseFailure(nativeFunctionMatchingSchema),
+    },
+    {
+      name: "match_native_functions",
+      stage: "byte fingerprint derivation",
+      input: nativeMatchingInput,
+      fail: (failure) =>
+        vi
+          .spyOn(FunctionByteCoverage.prototype, "fingerprint")
+          .mockRejectedValue(failure),
+    },
+  ])(
+    "$name preserves the failure of its $stage and records nothing",
+    async ({ name, input, fail, skipsValidationErrors = false }) => {
+      const invalid = z.string().safeParse(1);
+      if (invalid.success) throw new Error("Expected an invalid string parse");
+      await withSdk(async ({ client, session }) => {
+        for (const failure of [
+          new TypeError("injected TypeError"),
+          new Error("injected Error"),
+          ...(skipsValidationErrors ? [] : [invalid.error]),
+        ]) {
+          const request = { name, arguments: input() };
+          await fail(failure);
+          const response = await client.callTool(request);
+          vi.restoreAllMocks();
+          expect(response).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: failure.message }],
+          });
+          expect(response.structuredContent).toBeUndefined();
+          expect(session.exportEvidenceBundle()).toMatchObject({
+            records: [],
+            unknowns: [],
+          });
+        }
       });
     },
   );

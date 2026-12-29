@@ -1,30 +1,30 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
 
 import { expect, it, vi } from "vitest";
+import { closedAfterTest } from "../../tests/support/closedAfterTest.js";
 
 import { NodeCaptureAdapter } from "../browser/history/NodeCaptureAdapter.js";
 import { HistoricalCaptureDecoder } from "../browser/history/HistoricalCaptureDecoder.js";
 import { decodeHarCapture } from "../browser/history/HarCapture.js";
-import { historicalCaptureFailure } from "../browser/history/CaptureFailures.js";
 import { ConfigurationError } from "../domain/configurationErrors.js";
 import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
 import { inspectWebNetworkCaptureInputSchema } from "../domain/webNetworkCapture.js";
-import { OwnedCommandFailure } from "../process/OwnedCommand.js";
+import { v8HeapExhaustionFailure } from "../../tests/fixtures/providerProcess.js";
 import { createWebNetworkCaptureService } from "../composition/webNetworkCaptures.js";
-import { createCli } from "../cli.js";
 import { historicalHar } from "../../tests/fixtures/historicalHar.js";
 import { parseEnvironment } from "./environment.js";
 import { parseConfig } from "./parseConfig.js";
 import {
   CAPTURE_DECODER_OLD_GENERATION_SETTING,
-  captureDecoderHeapConstraint,
-  captureDecoderHeapRecovery,
   DEFAULT_CAPTURE_DECODER_HEAP,
   parseCaptureDecoderHeap,
 } from "./captureDecoderHeap.js";
-import { MAXIMUM_CAPTURE_DECODER_OLD_GENERATION_MIB } from "../domain/analysisResourceLimits.js";
+import {
+  CAPTURE_DECODER_SEMI_SPACE_MIB,
+  MAXIMUM_CAPTURE_DECODER_OLD_GENERATION_MIB,
+} from "../domain/analysisResourceLimits.js";
 
 const configured = (oldGenerationMiB: number) =>
   ({ oldGenerationMiB, source: "setting" }) as const;
@@ -32,23 +32,10 @@ const configured = (oldGenerationMiB: number) =>
 const heapExhaustion = () => {
   const stderr =
     "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\n";
-  return new OwnedCommandFailure("process", "Decoder failed", {
-    stdout: { text: "", bytes: 0, observedBytes: 0 },
-    stderr: {
-      text: stderr,
-      bytes: Buffer.byteLength(stderr),
-      observedBytes: Buffer.byteLength(stderr),
-    },
-    exitCode: null,
-    signal: "SIGABRT",
-  });
+  return v8HeapExhaustionFailure("Decoder failed", stderr);
 };
 
 it("keeps the 192 MiB decoder heap when the setting is unset", async () => {
-  expect(parseCaptureDecoderHeap(undefined)).toEqual({
-    ok: true,
-    value: DEFAULT_CAPTURE_DECODER_HEAP,
-  });
   const parsed = parseConfig({});
   if (!parsed.ok) throw new Error("unset heap was rejected");
   expect(new NodeCaptureAdapter("har", {}).heap).toEqual(
@@ -62,10 +49,6 @@ it("keeps the 192 MiB decoder heap when the setting is unset", async () => {
 });
 
 it("uses a valid REA_CAPTURE_DECODER_OLD_GENERATION_MIB override", async () => {
-  expect(parseCaptureDecoderHeap("256")).toEqual({
-    ok: true,
-    value: configured(256),
-  });
   expect(
     parseCaptureDecoderHeap(String(MAXIMUM_CAPTURE_DECODER_OLD_GENERATION_MIB)),
   ).toEqual({
@@ -80,42 +63,6 @@ it("uses a valid REA_CAPTURE_DECODER_OLD_GENERATION_MIB override", async () => {
   const command = await adapter.command("/owned/request.json");
   expect(command.arguments).toContain("--max-old-space-size=256");
   expect(command.arguments).toContain("--max-semi-space-size=8");
-  const input = inspectWebNetworkCaptureInputSchema.parse({
-    capture_path: "/selected/input.har",
-    format: "har",
-  });
-  const projected = projectAnalysisError(
-    historicalCaptureFailure(
-      input,
-      heapExhaustion(),
-      "decoder",
-      undefined,
-      configured(256),
-    ),
-  );
-  expect(projected).toMatchObject({
-    code: "resource_constraint",
-    details: { resource: "memory" },
-  });
-  expect(projected.remediation.action).toContain(
-    captureDecoderHeapRecovery(configured(256)),
-  );
-  if (process.versions.bun === undefined)
-    expect(projected.details).toMatchObject({
-      limit: {
-        setting: "capture.decoder_old_generation_mib",
-        effective_value: 256,
-        source: "setting",
-        unit: "MiB",
-        applies_at: "next_worker",
-        agent_editable: true,
-        rea_restart_required: false,
-      },
-      reported_limits: {
-        old_generation_heap_mib: 256,
-        old_generation_heap_source: "setting",
-      },
-    });
 });
 
 it("keeps a parsed heap instead of reading the adapter environment again", async () => {
@@ -125,7 +72,7 @@ it("keeps a parsed heap instead of reading the adapter environment again", async
     { REA_CAPTURE_DECODER_OLD_GENERATION_MIB: "512" },
     heap,
   );
-  expect(adapter.heap).toBe(heap);
+  expect(adapter.heap).toEqual(heap);
   const command = await adapter.command("/owned/request.json");
   expect(command.arguments).toContain("--max-old-space-size=256");
   expect(command.arguments).not.toContain("--max-old-space-size=512");
@@ -138,7 +85,7 @@ it("reports the heap the selected adapter launches when decoder environment diff
   const other = new NodeCaptureAdapter("saz", {
     REA_CAPTURE_DECODER_OLD_GENERATION_MIB: "512",
   });
-  const root = await mkdtemp(join(tmpdir(), "rea-capture-heap-report-"));
+  const root = await createTestTempDirectory("rea-capture-heap-report-");
   const capturePath = join(root, "input.har");
   const text = JSON.stringify(historicalHar());
   await writeFile(capturePath, text);
@@ -146,9 +93,18 @@ it("reports the heap the selected adapter launches when decoder environment diff
     capture_path: capturePath,
     format: "har",
   });
-  const decoder = new HistoricalCaptureDecoder([launched, other], {});
-  try {
-    vi.spyOn(launched, "command").mockImplementation(async (requestPath) => {
+  const decoder = closedAfterTest(
+    new HistoricalCaptureDecoder(
+      [launched, other],
+      process.platform === "win32" && process.env.SystemRoot !== undefined
+        ? { SystemRoot: process.env.SystemRoot }
+        : {},
+    ),
+  );
+
+  const command = vi
+    .spyOn(launched, "command")
+    .mockImplementation(async (requestPath) => {
       const runtimePath = join(requestPath, "..");
       await writeFile(
         join(runtimePath, "reply.json"),
@@ -159,52 +115,58 @@ it("reports the heap the selected adapter launches when decoder environment diff
         arguments: ["-e", "process.exit(0)"],
       };
     });
-    const reported = await decoder.inspect(input);
-    if (!reported.ok)
-      throw new Error(projectAnalysisError(reported.error).message);
-    const limitations = reported.value.limitations.join("\n");
-    expect(limitations).toContain(captureDecoderHeapRecovery(launched.heap));
+  const reported = await decoder.inspect(input);
+  if (!reported.ok)
+    throw new Error(projectAnalysisError(reported.error).message);
+  const limitations = reported.value.limitations.join("\n");
+  expect(limitations).toMatch(
+    /REA_CAPTURE_DECODER_OLD_GENERATION_MIB.*256 MiB.*source setting/iu,
+  );
 
-    vi.spyOn(launched, "command").mockRejectedValue(heapExhaustion());
-    const exhausted = await decoder.inspect(input);
-    if (exhausted.ok) throw new Error("Heap exhaustion must fail inspection");
-    const projected = projectAnalysisError(exhausted.error);
-    expect(projected.code).toBe("resource_constraint");
-    expect(projected.remediation.action).toContain(
-      captureDecoderHeapRecovery(launched.heap),
-    );
-    if (process.versions.bun === undefined)
-      expect(projected.details).toMatchObject({
-        limit: {
-          setting: "capture.decoder_old_generation_mib",
-          effective_value: 256,
-          source: "setting",
-        },
-        reported_limits: {
-          old_generation_heap_mib: 256,
-          old_generation_heap_source: "setting",
-        },
-      });
-  } finally {
-    await decoder.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-it("registers CLI commands when the capture decoder heap setting is invalid", async () => {
-  const cli = createCli({
-    REA_LOG_LEVEL: "silent",
-    REA_CAPTURE_DECODER_OLD_GENERATION_MIB: "7",
+  command.mockRejectedValue(heapExhaustion());
+  const exhausted = await decoder.inspect(input);
+  if (exhausted.ok) throw new Error("Heap exhaustion must fail inspection");
+  const projected = projectAnalysisError(exhausted.error);
+  expect(projected).toMatchObject({
+    code: "resource_constraint",
+    details: { resource: "memory" },
   });
-  let text = "";
-  await cli.serve(["inspect-web-network-capture", "--help"], {
-    env: {},
-    exit: () => undefined,
-    stdout: (chunk: string) => {
-      text += chunk;
-    },
-  });
-  expect(text).toContain("inspect-web-network-capture");
+  expect(projected.remediation.action).toContain(
+    "REA_CAPTURE_DECODER_OLD_GENERATION_MIB",
+  );
+  expect(projected.remediation.action).toContain("--max-old-space-size=256");
+  expect(projected.remediation.action).toContain("update_analysis_settings");
+  expect(projected.remediation.action).toContain("launch seed");
+  expect(projected.remediation.action).toContain(
+    "capture.decoder_old_generation_mib",
+  );
+  expect(projected.remediation.action).toMatch(
+    /removes inherited NODE_OPTIONS/iu,
+  );
+  expect(projected.remediation.action).toMatch(/Bun.*V8 flags are ignored/iu);
+  expect(projected.remediation.action).toMatch(/Windows.*512 MiB reserve/iu);
+  expect(projected.remediation.action).toMatch(
+    /Other Bun hosts enforce no decoder heap limit/iu,
+  );
+  if (process.versions.bun === undefined)
+    expect(projected.details).toMatchObject({
+      limit: {
+        setting: "capture.decoder_old_generation_mib",
+        effective_value: 256,
+        source: "setting",
+        unit: "MiB",
+        applies_at: "next_worker",
+        agent_editable: true,
+        update_mode: "runtime",
+        pending_restart: false,
+        minimum: CAPTURE_DECODER_SEMI_SPACE_MIB,
+        maximum: MAXIMUM_CAPTURE_DECODER_OLD_GENERATION_MIB,
+      },
+      reported_limits: {
+        old_generation_heap_mib: 256,
+        old_generation_heap_source: "setting",
+      },
+    });
 });
 
 it.each([
@@ -223,45 +185,29 @@ it.each([
   const parsed = parseCaptureDecoderHeap(value);
   if (parsed.ok) throw new Error(`Accepted ${JSON.stringify(value)}`);
   expect(parsed.error).toBeInstanceOf(ConfigurationError);
+  expect(parsed.error.message).toContain(
+    CAPTURE_DECODER_OLD_GENERATION_SETTING,
+  );
+  expect(parsed.error.message).toMatch(/decimal integer/i);
+  expect(parsed.error.message).toMatch(/8 to 16384 MiB/i);
+  expect(parsed.error.message).toMatch(/default.*192 MiB/i);
+  expect(parsed.error.message).toMatch(/semi-space.*abort.*Node.*startup/i);
   expect(parsed.error.settings).toEqual([
     {
       setting: CAPTURE_DECODER_OLD_GENERATION_SETTING,
-      constraint: captureDecoderHeapConstraint,
+      constraint: parsed.error.message,
     },
   ]);
-  expect(parsed.error.message).toBe(captureDecoderHeapConstraint);
-  const startup = parseEnvironment({
-    REA_CAPTURE_DECODER_OLD_GENERATION_MIB: value,
-  });
-  if (startup.ok) throw new Error(`Startup accepted ${JSON.stringify(value)}`);
-  expect(startup.error.settings).toContainEqual({
-    setting: CAPTURE_DECODER_OLD_GENERATION_SETTING,
-    constraint: captureDecoderHeapConstraint,
-  });
-  const config = parseConfig({
-    REA_CAPTURE_DECODER_OLD_GENERATION_MIB: value,
-  });
-  if (config.ok)
-    throw new Error(`parseConfig accepted ${JSON.stringify(value)}`);
-  expect(projectAnalysisError(config.error)).toMatchObject({
-    code: "configuration_invalid",
-    message: expect.stringContaining("REA_CAPTURE_DECODER_OLD_GENERATION_MIB"),
-  });
-  expect(
-    () =>
-      new NodeCaptureAdapter("har", {
-        REA_CAPTURE_DECODER_OLD_GENERATION_MIB: value,
-      }),
-  ).toThrow(ConfigurationError);
-  expect(
-    () =>
-      new HistoricalCaptureDecoder([], {
-        REA_CAPTURE_DECODER_OLD_GENERATION_MIB: value,
-      }),
-  ).toThrow(ConfigurationError);
-  expect(() =>
-    createWebNetworkCaptureService({
-      REA_CAPTURE_DECODER_OLD_GENERATION_MIB: value,
-    }),
-  ).toThrow(ConfigurationError);
+  const environment = { [CAPTURE_DECODER_OLD_GENERATION_SETTING]: value };
+  expect(parseEnvironment(environment).ok).toBe(true);
+  expect(parseConfig(environment).ok).toBe(true);
+  expect(() => new NodeCaptureAdapter("har", environment)).toThrow(
+    ConfigurationError,
+  );
+  expect(() => new HistoricalCaptureDecoder([], environment)).toThrow(
+    ConfigurationError,
+  );
+  expect(() => createWebNetworkCaptureService(environment)).toThrow(
+    ConfigurationError,
+  );
 });

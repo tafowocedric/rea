@@ -1,10 +1,9 @@
-import { Client } from "@modelcontextprotocol/client";
-import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { expect } from "vitest";
-import { toolContract } from "../../../src/contracts/toolContracts.js";
+import { JAVASCRIPT_APPLICATION_CONTRACT } from "../../../src/contracts/javascript/javascriptApplicationContract.js";
 import { javascriptApplicationAnalysisResultSchema } from "../../../src/domain/javascript/javascriptApplicationAnalysis.js";
+import { connectLocalToolsMcp } from "../../fixtures/localToolsMcp.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 
@@ -23,7 +22,6 @@ cliTest(
       max_semantic_unknowns: 3,
       max_semantic_unknowns_per_file: 2,
     };
-    const contract = toolContract("analyze_javascript_application");
     const output = await cli.run({
       arguments: [
         "analyze-javascript-application",
@@ -41,7 +39,9 @@ cliTest(
       ],
     });
     expect(output.exitCode).toBe(0);
-    const evidence = contract.outputSchema.parse(output.json);
+    const evidence = JAVASCRIPT_APPLICATION_CONTRACT.outputSchema.parse(
+      output.json,
+    );
     expect(evidence.parameters).toMatchObject(options);
     const result = javascriptApplicationAnalysisResultSchema.parse(
       evidence.normalized_result,
@@ -52,41 +52,27 @@ cliTest(
       truncated: true,
       omitted_nodes: 0,
     });
+    const controls = result.semantic_graph.coverage.controls ?? [];
+    expect(controls.length).toBeGreaterThan(0);
+    for (const control of controls)
+      expect(control.parameter).toMatch(/^max_semantic_unknowns/u);
     expect(
       result.semantic_graph.coverage.omitted_unknown_occurrences!.reduce(
         (sum, row) => sum + row.occurrences,
         0,
       ),
     ).toBe(29);
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [resolve("scripts/rea.mjs"), "mcp"],
-      cwd: process.cwd(),
-      env: { PATH: process.env.PATH ?? "", REA_LOG_LEVEL: "silent" },
-      stderr: "pipe",
+    const { client } = await connectLocalToolsMcp();
+    const response = await client.callTool({
+      name: JAVASCRIPT_APPLICATION_CONTRACT.name,
+      arguments: { input_path: root, detail: "complete", ...options },
     });
-    const client = new Client({
-      name: "unknown-capacity-regression",
-      version: "1",
-    });
-    try {
-      await client.connect(transport);
-      const response = await client.callTool({
-        name: contract.name,
-        arguments: { input_path: root, detail: "complete", ...options },
-      });
-      expect(response.isError, JSON.stringify(response)).not.toBe(true);
-      const mcp = contract.outputSchema.parse(response.structuredContent);
-      expect(mcp.parameters).toEqual(evidence.parameters);
-      expect(mcp.evidence_id).toBe(evidence.evidence_id);
-      expect(mcp.normalized_result).toEqual(evidence.normalized_result);
-    } finally {
-      try {
-        await client.close();
-      } finally {
-        await transport.close();
-      }
-    }
+    expect(response.isError, JSON.stringify(response)).not.toBe(true);
+    const mcp = JAVASCRIPT_APPLICATION_CONTRACT.outputSchema.parse(
+      response.structuredContent,
+    );
+    expect(mcp.parameters).toEqual(evidence.parameters);
+    expect(mcp.evidence_id).toBe(evidence.evidence_id);
+    expect(mcp.normalized_result).toEqual(evidence.normalized_result);
   },
-  30_000,
 );

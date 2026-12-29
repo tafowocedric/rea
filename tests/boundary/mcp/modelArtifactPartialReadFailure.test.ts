@@ -1,18 +1,31 @@
-import { open, rm, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, vi } from "vitest";
-import { parseEvidence } from "../../../src/domain/evidence.js";
+import { expect } from "vitest";
+import { parseEvidence, type Evidence } from "../../../src/domain/evidence.js";
 import { ModelArtifactService } from "../../../src/application/model/ModelArtifactService.js";
 import { ModelArtifactProvider } from "../../../src/model/ModelArtifactProvider.js";
+import type { EvidenceWriter } from "../../../src/application/investigation/InvestigationRecordPort.js";
 import { InvestigationRecords } from "../../../src/application/investigation/InvestigationRecords.js";
 import { EvidenceMcpServer } from "../../../src/server/EvidenceMcpServer.js";
-import { registerModelArtifactTools } from "../../../src/server/registerModelArtifactTools.js";
+import { registerServiceTools } from "../../../src/server/serviceToolBindings.js";
 import { createToolResultDelivery } from "../../../src/server/toolResult.js";
 import { silentLogger } from "../../../src/logger.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
 import { ggufFixture, safetensorsFixture } from "../../fixtures/model/model.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { mcpTest } from "../../support/mcp/mcpFixture.js";
+import { interceptFileHandles } from "../../support/interceptFileHandles.js";
+
+const registerModelArtifact = (
+  server: EvidenceMcpServer,
+  service: ModelArtifactService,
+  recordEvidence: EvidenceWriter["recordEvidence"] | undefined,
+) =>
+  registerServiceTools(
+    server,
+    { modelArtifact: service },
+    { logger: silentLogger, recordEvidence },
+  );
 
 const interruptedFixture = (fullHash: boolean) => {
   const seed = ggufFixture();
@@ -71,42 +84,20 @@ mcpTest.for([
         4 +
         4 +
         8;
-    const sample = await open(path, "r");
-    const prototype = Object.getPrototypeOf(sample) as {
-      read: (
-        buffer: Buffer,
-        offset: number,
-        length: number,
-        position: number,
-      ) => Promise<{ bytesRead: number }>;
-    };
-    await sample.close();
-    const originalRead = prototype.read;
     const denied = Object.assign(new Error("controlled MCP read failure"), {
       code: "EACCES",
     });
     let observedArrayChunk = false;
-    const readSpy = vi
-      .spyOn(prototype, "read")
-      .mockImplementation(async function (
-        this: unknown,
-        buffer: Buffer,
-        offset: number,
-        length: number,
-        position: number,
-      ) {
-        if (observedArrayChunk && position > arrayStart) throw denied;
-        const result = await originalRead.call(
-          this,
-          buffer,
-          offset,
-          length,
-          position,
-        );
+    const readSpy = interceptFileHandles(
+      "read",
+      async ({ args: [buffer, offset, length, position], run }) => {
+        if (observedArrayChunk && Number(position) > arrayStart) throw denied;
+        const result = await run(buffer, offset, length, position);
         if (position === arrayStart && result.bytesRead > 0)
           observedArrayChunk = true;
         return result;
-      });
+      },
+    );
     const provider = new ModelArtifactProvider();
     const server = new EvidenceMcpServer(
       { name: "model-partial-test", version: "1" },
@@ -115,12 +106,11 @@ mcpTest.for([
       createToolResultDelivery(undefined),
     );
     const records = new InvestigationRecords();
-    registerModelArtifactTools(
-      server,
-      new ModelArtifactService(provider),
-      silentLogger,
-      retained ? (evidence) => records.recordEvidence(evidence) : undefined,
-    );
+    const service = new ModelArtifactService(provider);
+    const recordEvidence = retained
+      ? (evidence: Evidence) => records.recordEvidence(evidence)
+      : undefined;
+    registerModelArtifact(server, service, recordEvidence);
     const client = await mcp.connect(server);
     try {
       const response = await client.callTool({
@@ -192,7 +182,6 @@ mcpTest.for([
     } finally {
       readSpy.mockRestore();
       await provider.close();
-      await rm(root, { recursive: true, force: true });
     }
   },
 );

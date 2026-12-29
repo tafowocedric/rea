@@ -10,10 +10,9 @@ import { ManagedStaticProvider } from "../../../../src/dotnet/ManagedStaticProvi
 import { RegularFileCleanupFailure } from "../../../../src/filesystem/OwnedRegularFile.js";
 import { OwnedFileHandle } from "../../../../src/filesystem/OwnedFileHandle.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
+import { interceptFileHandles } from "../../../support/interceptFileHandles.js";
 
 it.each([
-  { denyClose: false, reasonKind: "plain" },
-  { denyClose: true, reasonKind: "plain" },
   { denyClose: false, reasonKind: "filesystem" },
   { denyClose: true, reasonKind: "filesystem" },
   { denyClose: false, reasonKind: "cleanup" },
@@ -25,7 +24,7 @@ it.each([
     const path = join(directory, "fixture.exe");
     await writeFile(
       path,
-      Buffer.concat([buildManagedPeFixture(), Buffer.alloc(512 * 1024)]),
+      Buffer.concat([buildManagedPeFixture(), Buffer.alloc(64 * 1024 + 1)]),
     );
     const parsed = await parseBinaryTarget(path);
     if (!parsed.ok) throw parsed.error;
@@ -34,9 +33,7 @@ it.each([
     if (!initial.ok) throw initial.error;
 
     const admitted = await open(path, "r");
-    const prototype = Object.getPrototypeOf(admitted) as FileHandle;
     await admitted.close();
-    const originalRead = prototype.read;
     const controller = new AbortController();
     const reason =
       reasonKind === "cleanup"
@@ -50,31 +47,29 @@ it.each([
           })
         : Object.assign(
             new Error("cancel after actual managed source bytes arrive"),
-            reasonKind === "filesystem" ? { code: "EACCES" } : {},
+            { code: "EACCES" },
           );
     let cancelledHandle: FileHandle | undefined;
     let readCount = 0;
     let permitClose = !denyClose;
     const deniedHandles: FileHandle[] = [];
     let restoreClose: (() => void) | undefined;
-    const read = vi.spyOn(prototype, "read").mockImplementation(async function (
-      this: FileHandle,
-      ...args
-    ) {
+    const read = interceptFileHandles("read", async ({ handle, args, run }) => {
       readCount += 1;
-      const result: Awaited<ReturnType<FileHandle["read"]>> =
-        await Reflect.apply(originalRead, this, args);
+      const result = await run(...args);
       if (result.bytesRead > 0 && cancelledHandle === undefined) {
-        cancelledHandle = this;
+        cancelledHandle = handle;
         if (denyClose) {
-          const originalClose = this.close.bind(this);
-          const close = vi.spyOn(this, "close").mockImplementation(async () => {
-            if (!permitClose) {
-              deniedHandles.push(this);
-              throw new Error("fixture managed descriptor close denied");
-            }
-            await originalClose();
-          });
+          const originalClose = handle.close.bind(handle);
+          const close = vi
+            .spyOn(handle, "close")
+            .mockImplementation(async () => {
+              if (!permitClose) {
+                deniedHandles.push(handle);
+                throw new Error("fixture managed descriptor close denied");
+              }
+              await originalClose();
+            });
           restoreClose = () => close.mockRestore();
         }
         controller.abort(reason);
@@ -88,6 +83,7 @@ it.each([
         { signal: controller.signal },
       );
       expect(cancelledHandle).toBeDefined();
+      expect(readCount).toBe(1);
       if (cancelled.ok) throw new Error("Cancelled managed hashing succeeded");
       if (denyClose) {
         expect(projectAnalysisError(cancelled.error)).toMatchObject({
@@ -143,21 +139,14 @@ it("preserves an independent read failure when cancellation races with it", asyn
   const client = new ManagedStaticProvider().createClient(parsed.value);
   const initial = await client.execute("inspect_managed_artifact", {});
   if (!initial.ok) throw initial.error;
-  const admitted = await open(path, "r");
-  const prototype = Object.getPrototypeOf(admitted) as FileHandle;
-  await admitted.close();
-  const originalRead = prototype.read;
   const controller = new AbortController();
   const failure = Object.assign(new Error("fixture source read failure"), {
     code: "EACCES",
   });
   let failedHandle: FileHandle | undefined;
-  const read = vi.spyOn(prototype, "read").mockImplementation(async function (
-    this: FileHandle,
-    ...args
-  ) {
-    await Reflect.apply(originalRead, this, args);
-    failedHandle = this;
+  const read = interceptFileHandles("read", async ({ handle, args, run }) => {
+    await run(...args);
+    failedHandle = handle;
     controller.abort(new Error("independent cancellation"));
     throw failure;
   });

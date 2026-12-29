@@ -1,45 +1,39 @@
-import { accessSync, constants, statSync } from "node:fs";
-
 import {
   ConfigurationError,
   type ConfigurationSettingIssue,
 } from "../domain/configurationErrors.js";
 import { err, ok, type Result } from "../domain/result.js";
-import { parseEnvironment } from "./environment.js";
+import {
+  inspectAnalysisSettingSeeds,
+  launchAnalysisSetting,
+} from "./analysisSettings.js";
+import type { AnalysisSettingId } from "../domain/analysisSettings.js";
+import {
+  analysisSettingDefinition,
+  analysisSettingIds,
+} from "../domain/analysisSettingDefinitions.js";
+import { parseRuntimeEnvironment } from "./environment.js";
 import { providerStartupTimeoutSchema } from "./providerStartupTimeout.js";
-import { homeDirectoryFromEnvironment } from "./homeDirectory.js";
+import {
+  DEFAULT_GHIDRA_STARTUP_TIMEOUT_MS,
+  DEFAULT_HOPPER_CALLER_SCAN_BUDGET_MS,
+  DEFAULT_HOPPER_STARTUP_TIMEOUT_MS,
+} from "../domain/analysisResourceLimits.js";
 import { DEFAULT_BRIDGE_MAX_REQUEST } from "./bridgeMaxRequestBytes.js";
+import { DEFAULT_BRIDGE_MAX_REPLY } from "./bridgeMaxReplyBytes.js";
+import {
+  inspectGhidraCancelGrace,
+  parseGhidraCancelGrace,
+} from "./ghidraCancelGrace.js";
+import {
+  inspectGhidraCheckpointSaveWait,
+  parseGhidraCheckpointSaveWait,
+} from "./ghidraCheckpointSaveWait.js";
 import { hopperCallerScanBudgetFromEnvironment } from "./hopperCallerScanBudget.js";
 import { DEFAULT_REGEX_MATCHING_DEADLINE } from "./regexMatchingDeadline.js";
 import { DEFAULT_REGEX_WORKER_HEAP_REQUEST } from "./regexWorkerHeapRequest.js";
+import { DEFAULT_MCP_TOOLS_LIST_PAGE_BUDGET } from "./mcpToolsListPageBudget.js";
 import type { AppConfig } from "./types.js";
-import { hopperLauncherDiscovery } from "../application/HopperLauncherDiscovery.js";
-import { localMacHopperRenamedLauncherCandidates } from "../application/MacHopperPaths.js";
-const executableAvailable = (path: string): boolean => {
-  try {
-    accessSync(path, constants.X_OK);
-    return statSync(path).isFile();
-  } catch {
-    return false;
-  }
-};
-
-export const defaultHopperLauncherPath = (
-  platform: NodeJS.Platform,
-  homeDirectory: string,
-  executable: (path: string) => boolean = executableAvailable,
-): string => {
-  const discovery = hopperLauncherDiscovery(platform, homeDirectory);
-  for (const candidate of discovery.candidates)
-    if (executable(candidate)) return candidate;
-  if (discovery.probesMacApplicationBundles)
-    for (const candidate of localMacHopperRenamedLauncherCandidates(
-      homeDirectory,
-    ))
-      if (executable(candidate)) return candidate;
-  return discovery.fallback;
-};
-
 /**
  * Environment native analysis admits. JEB validates its own settings during
  * optional provider composition; that setting must not block unrelated
@@ -56,32 +50,75 @@ const nativeAnalysisEnvironment = (
   return appEnvironment;
 };
 
-/** Native admission issues and an explicitly configured timeout's independent facts. */
 export interface NativeAnalysisConfigurationInspection {
   readonly issues: readonly ConfigurationSettingIssue[];
+  readonly rejectedSettings?: ReadonlySet<string>;
+  readonly unavailableProviders?: ReadonlySet<string>;
   readonly configuredHopperStartupTimeout?: Result<number, ConfigurationError>;
 }
 
-/** Inspect native admission without probing launchers or losing mixed-invalid diagnostics. */
 export const inspectNativeAnalysisConfiguration = (
   environment: Readonly<Record<string, string | undefined>>,
 ): NativeAnalysisConfigurationInspection => {
-  const parsed = parseEnvironment(nativeAnalysisEnvironment(environment));
-  const issues = parsed.ok ? [] : parsed.error.settings;
+  const runtime = nativeAnalysisEnvironment(environment);
+  const parsed = parseRuntimeEnvironment(runtime);
+  const seeds = inspectAnalysisSettingSeeds(runtime);
+  const grace = inspectGhidraCancelGrace(runtime);
+  const saveWait = inspectGhidraCheckpointSaveWait(runtime);
+  const unavailableProviders = new Set(
+    parsed.ok ? Object.keys(parsed.value.providerFailures) : [],
+  );
+  if (
+    grace.length > 0 ||
+    (saveWait.length > 0 &&
+      parsed.ok &&
+      parsed.value.environment.REA_GHIDRA_CHECKPOINT_DIR !== undefined)
+  )
+    unavailableProviders.add("ghidra");
+  if (seeds.length > 0) {
+    for (const id of analysisSettingIds) {
+      const entry = analysisSettingDefinition(id);
+      if (
+        entry.appliesAt === "next_startup" &&
+        seeds.some((issue) => issue.setting === entry.environment)
+      )
+        unavailableProviders.add(entry.provider);
+    }
+  }
+  const inspection: NativeAnalysisConfigurationInspection = {
+    issues: [
+      ...(parsed.ok
+        ? Object.values(parsed.value.providerFailures).flatMap(
+            (failure) => failure.settings,
+          )
+        : parsed.error.settings),
+      ...seeds,
+      ...grace,
+      ...saveWait,
+    ],
+    ...(parsed.ok
+      ? {}
+      : {
+          rejectedSettings: new Set(
+            parsed.error.settings.map((issue) => issue.setting),
+          ),
+        }),
+    ...(unavailableProviders.size === 0 ? {} : { unavailableProviders }),
+  };
   const configuredTimeout = environment.REA_HOPPER_STARTUP_TIMEOUT_MS;
-  if (configuredTimeout === undefined) return { issues };
-  if (parsed.ok)
+  if (configuredTimeout === undefined) return inspection;
+  const admitted = launchAnalysisSetting(
+    "hopper.startup_timeout_ms",
+    environment,
+  );
+  if (parsed.ok && admitted.ok && admitted.value.value !== null)
     return {
-      issues,
-      configuredHopperStartupTimeout: ok(
-        parsed.value.REA_HOPPER_STARTUP_TIMEOUT_MS,
-      ),
+      ...inspection,
+      configuredHopperStartupTimeout: ok(admitted.value.value),
     };
-  // Another setting may reject the aggregate before this supplied timeout's
-  // facts are available. Its dedicated diagnostic still uses the same schema.
   const timeout = providerStartupTimeoutSchema.safeParse(configuredTimeout);
   return {
-    issues,
+    ...inspection,
     configuredHopperStartupTimeout: timeout.success
       ? ok(timeout.data)
       : err(
@@ -96,13 +133,40 @@ export const inspectNativeAnalysisConfiguration = (
   };
 };
 
-/** Parse provider configuration and runtime prerequisites at the composition root. */
 export const parseConfig = (
   environment: Readonly<Record<string, string | undefined>>,
 ): Result<AppConfig, ConfigurationError> => {
-  const parsed = parseEnvironment(nativeAnalysisEnvironment(environment));
+  const parsed = parseRuntimeEnvironment(
+    nativeAnalysisEnvironment(environment),
+  );
   if (!parsed.ok) return parsed;
-  const env = parsed.value;
+  const { environment: env, providerFailures } = parsed.value;
+  const invalidRuntimeSeeds: Partial<
+    Record<AnalysisSettingId, ConfigurationError>
+  > = {};
+  const admitted = (id: AnalysisSettingId): number | null | undefined => {
+    const result = launchAnalysisSetting(id, environment);
+    if (result.ok) return result.value.value;
+    invalidRuntimeSeeds[id] = result.error;
+    return undefined;
+  };
+  const ghidraStartup = admitted("ghidra.startup_timeout_ms");
+  const hopperStartup = admitted("hopper.startup_timeout_ms");
+  const decompileTimeout = admitted("ghidra.decompile_timeout_seconds");
+  const decompilePayload = admitted("ghidra.decompile_max_payload_mib");
+  const valueFlowOperations = admitted("ghidra.value_flow_max_operations");
+  const valueFlowInputs = admitted(
+    "ghidra.value_flow_max_inputs_per_operation",
+  );
+  const valueFlowEdges = admitted("ghidra.value_flow_max_edges");
+  const instructionSearchBudget = admitted(
+    "ghidra.instruction_search_max_instructions",
+  );
+  const callerScan = admitted("hopper.caller_scan_budget_ms");
+  const bridgeBytes = admitted("bridge.max_request_bytes");
+  const bridgeReplyBytes = admitted("bridge.max_reply_bytes");
+  const regexDeadline = admitted("regex.matching_deadline_ms");
+  const regexHeap = admitted("regex.worker_heap_request_mib");
   return ok({
     ...(env.REA_MCP_TOOL_FAMILIES === undefined
       ? {}
@@ -113,9 +177,15 @@ export const parseConfig = (
     ...(env.REA_MCP_MAX_INPUT_ELEMENTS === undefined
       ? {}
       : { mcpMaxInputElements: env.REA_MCP_MAX_INPUT_ELEMENTS }),
-    ...(env.REA_MCP_INPUT_SCHEMA_PROFILE === undefined
+    ...(env.REA_MCP_TOOLS_LIST_PAGE_BYTES === undefined
       ? {}
-      : { mcpInputSchemaProfile: env.REA_MCP_INPUT_SCHEMA_PROFILE }),
+      : {
+          mcpToolsListPageBudget: {
+            ...DEFAULT_MCP_TOOLS_LIST_PAGE_BUDGET,
+            bytes: env.REA_MCP_TOOLS_LIST_PAGE_BYTES,
+            source: "setting",
+          },
+        }),
     ...(env.REA_MCP_OUTPUT_SCHEMA_PROFILE === undefined
       ? {}
       : { mcpOutputSchemaProfile: env.REA_MCP_OUTPUT_SCHEMA_PROFILE }),
@@ -126,6 +196,18 @@ export const parseConfig = (
     ...(env.REA_IDA_MCP_CONFIG === undefined
       ? {}
       : { idaMcpConfigPath: env.REA_IDA_MCP_CONFIG }),
+    ...(providerFailures.ida === undefined
+      ? {}
+      : { idaConfigurationFailure: providerFailures.ida }),
+    ...(env.REA_BINARY_NINJA_MCP_CONFIG === undefined
+      ? {}
+      : { binaryNinjaMcpConfigPath: env.REA_BINARY_NINJA_MCP_CONFIG }),
+    ...(providerFailures["binary-ninja"] === undefined
+      ? {}
+      : { binaryNinjaConfigurationFailure: providerFailures["binary-ninja"] }),
+    ...(providerFailures.ghidra === undefined
+      ? {}
+      : { ghidraConfigurationFailure: providerFailures.ghidra }),
     ...(env.REA_GHIDRA_PROJECT_PATH === undefined
       ? {}
       : {
@@ -140,14 +222,33 @@ export const parseConfig = (
     ...(env.REA_GHIDRA_CHECKPOINT_DIR === undefined
       ? {}
       : { ghidraCheckpointDirectory: env.REA_GHIDRA_CHECKPOINT_DIR }),
+    ghidraCheckpointSaveWait: parseGhidraCheckpointSaveWait(
+      environment.REA_GHIDRA_CHECKPOINT_SAVE_WAIT_MS,
+    ),
     ghidraJavaHome: env.JAVA_HOME,
-    ghidraStartupTimeoutMs: env.REA_GHIDRA_STARTUP_TIMEOUT_MS,
-    ...(env.REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS === undefined
+    ghidraStartupTimeoutMs: ghidraStartup ?? DEFAULT_GHIDRA_STARTUP_TIMEOUT_MS,
+    ghidraCancelGrace: parseGhidraCancelGrace(
+      environment.REA_GHIDRA_CANCEL_GRACE_MS,
+    ),
+    ...(decompilePayload === undefined || decompilePayload === null
       ? {}
-      : {
-          ghidraDecompileTimeoutSeconds:
-            env.REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS,
-        }),
+      : { ghidraDecompileMaxPayloadMiB: decompilePayload }),
+    ...(valueFlowOperations === undefined || valueFlowOperations === null
+      ? {}
+      : { ghidraValueFlowMaxOperations: valueFlowOperations }),
+    ...(valueFlowInputs === undefined || valueFlowInputs === null
+      ? {}
+      : { ghidraValueFlowMaxInputsPerOperation: valueFlowInputs }),
+    ...(valueFlowEdges === undefined || valueFlowEdges === null
+      ? {}
+      : { ghidraValueFlowMaxEdges: valueFlowEdges }),
+    ...(instructionSearchBudget === undefined ||
+    instructionSearchBudget === null
+      ? {}
+      : { ghidraInstructionSearchMaxInstructions: instructionSearchBudget }),
+    ...(decompileTimeout === undefined || decompileTimeout === null
+      ? {}
+      : { ghidraDecompileTimeoutSeconds: decompileTimeout }),
     ...(env.REA_GHIDRA_LANGUAGE_ID === undefined
       ? {}
       : {
@@ -161,23 +262,32 @@ export const parseConfig = (
     ...(env.REA_GHIDRA_SEED_FILE === undefined
       ? {}
       : { ghidraSeedFile: env.REA_GHIDRA_SEED_FILE }),
+    ...(env.REA_GHIDRA_DIAGNOSTICS_DIR === undefined
+      ? {}
+      : { ghidraDiagnosticsDir: env.REA_GHIDRA_DIAGNOSTICS_DIR }),
     ...(env.REA_GHIDRA_DISABLED_ANALYZERS === undefined
       ? {}
       : { ghidraDisabledAnalyzers: env.REA_GHIDRA_DISABLED_ANALYZERS }),
+    ...(env.REA_GHIDRA_ANALYZER_OPTIONS === undefined
+      ? {}
+      : { ghidraAnalyzerOptions: env.REA_GHIDRA_ANALYZER_OPTIONS }),
     ...(env.REA_GHIDRA_NATIVEAOT_JAR === undefined
       ? {}
       : { ghidraNativeAotJar: env.REA_GHIDRA_NATIVEAOT_JAR }),
     ilspyCmdPath: env.REA_ILSPY_CMD_PATH,
-    hopperLauncherPath:
-      env.HOPPER_LAUNCHER_PATH ??
-      defaultHopperLauncherPath(
-        process.platform,
-        homeDirectoryFromEnvironment(environment, process.platform),
-      ),
-    hopperStartupTimeoutMs: env.REA_HOPPER_STARTUP_TIMEOUT_MS,
+    hopperLauncherPath: env.HOPPER_LAUNCHER_PATH,
+    hopperStartupTimeoutMs: hopperStartup ?? DEFAULT_HOPPER_STARTUP_TIMEOUT_MS,
+    hopperStartupTimeoutSource:
+      environment.REA_HOPPER_STARTUP_TIMEOUT_MS === undefined ||
+      hopperStartup === undefined
+        ? "default"
+        : "setting",
     hopperCallerScanBudget: hopperCallerScanBudgetFromEnvironment(
-      environment.REA_HOPPER_CALLER_SCAN_BUDGET_MS,
-      env.REA_HOPPER_CALLER_SCAN_BUDGET_MS,
+      callerScan === undefined ||
+        environment.REA_HOPPER_CALLER_SCAN_BUDGET_MS === undefined
+        ? undefined
+        : environment.REA_HOPPER_CALLER_SCAN_BUDGET_MS,
+      callerScan ?? DEFAULT_HOPPER_CALLER_SCAN_BUDGET_MS,
     ),
     hopperTargetPath: env.HOPPER_TARGET_PATH,
     hopperTargetKind: env.HOPPER_TARGET_KIND,
@@ -187,25 +297,41 @@ export const parseConfig = (
       secretPatterns: env.referenceSecretPatterns,
     },
     bridgeMaxRequestBytes:
-      env.REA_BRIDGE_MAX_REQUEST_BYTES === undefined
+      bridgeBytes === undefined ||
+      bridgeBytes === null ||
+      environment.REA_BRIDGE_MAX_REQUEST_BYTES === undefined
         ? DEFAULT_BRIDGE_MAX_REQUEST
         : {
-            maximumBytes: env.REA_BRIDGE_MAX_REQUEST_BYTES,
+            maximumBytes: bridgeBytes,
+            source: "setting",
+          },
+    bridgeMaxReplyBytes:
+      bridgeReplyBytes === undefined ||
+      bridgeReplyBytes === null ||
+      environment.REA_BRIDGE_MAX_REPLY_BYTES === undefined
+        ? DEFAULT_BRIDGE_MAX_REPLY
+        : {
+            maximumBytes: bridgeReplyBytes,
             source: "setting",
           },
     regexMatchingDeadline:
-      env.REA_REGEX_MATCHING_DEADLINE_MS === undefined
+      regexDeadline === undefined ||
+      regexDeadline === null ||
+      environment.REA_REGEX_MATCHING_DEADLINE_MS === undefined
         ? DEFAULT_REGEX_MATCHING_DEADLINE
         : {
-            deadlineMs: env.REA_REGEX_MATCHING_DEADLINE_MS,
+            deadlineMs: regexDeadline,
             source: "setting",
           },
     regexWorkerHeapRequest:
-      env.REA_REGEX_WORKER_HEAP_REQUEST_MIB === undefined
+      regexHeap === undefined ||
+      regexHeap === null ||
+      environment.REA_REGEX_WORKER_HEAP_REQUEST_MIB === undefined
         ? DEFAULT_REGEX_WORKER_HEAP_REQUEST
         : {
-            heapMiB: env.REA_REGEX_WORKER_HEAP_REQUEST_MIB,
+            heapMiB: regexHeap,
             source: "setting",
           },
+    invalidRuntimeSeeds,
   });
 };

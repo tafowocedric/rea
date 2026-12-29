@@ -2,29 +2,34 @@ import { createHash } from "node:crypto";
 import { lstat, open, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
-
-import { AdbProvider } from "../../../../src/adb/AdbProvider.js";
 import {
-  execFileBytes,
-  execFileOutput,
-} from "../../../../src/process/ExecFileOutput.js";
+  adbDouble,
+  unstoppedAdbCommand,
+} from "../../../support/adb/adbProcessDouble.js";
+
+import {
+  AdbProvider,
+  type AdbProviderOptions,
+} from "../../../../src/adb/AdbProvider.js";
 import { parseEvidence } from "../../../../src/domain/evidence.js";
+import { primaryAnalysisError } from "../../../../src/domain/analysisErrorBase.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 import { PrivateRuntimeRoot } from "../../../../src/process/PrivateRuntimeRoot.js";
 import { AdbInputSnapshotFailure } from "../../../../src/adb/AdbInputSnapshot.js";
 import { AnalysisOutputError } from "../../../../src/domain/analysisErrorCore.js";
 import { OwnedFileHandle } from "../../../../src/filesystem/OwnedFileHandle.js";
+import { interceptFileCloses } from "../../../support/interceptFileCloses.js";
 
-vi.mock(
-  "../../../../src/process/ExecFileOutput.js",
-  async (importOriginal) => ({
-    ...(await importOriginal<
-      typeof import("../../../../src/process/ExecFileOutput.js")
-    >()),
-    execFileBytes: vi.fn(),
-    execFileOutput: vi.fn(),
-  }),
-);
+vi.mock("../../../../src/adb/AdbProcess.js", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../../../src/adb/AdbProcess.js")
+  >()),
+  runAdbProcess: (await import("../../../support/adb/adbProcessDouble.js"))
+    .runAdbProcessDouble,
+}));
+vi.mock("../../../../src/adb/AdbServer.js", () => ({
+  startAdbServer: async () => ({ ok: true, value: undefined }),
+}));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
@@ -34,9 +39,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
 });
 
-afterEach(() => vi.restoreAllMocks());
+const actualFs =
+  await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
 
-const fixture = async () => {
+afterEach(() => {
+  vi.mocked(open).mockImplementation(actualFs.open);
+  vi.mocked(rm).mockImplementation(actualFs.rm);
+  vi.restoreAllMocks();
+});
+
+const fixture = async (
+  createRuntimeRoot?: AdbProviderOptions["createRuntimeRoot"],
+) => {
   const root = await createTestTempDirectory("rea-adb-input-owner-");
   const binary = join(root, "adb");
   const source = join(root, "payload.bin");
@@ -49,26 +63,17 @@ const fixture = async () => {
   const output = (stdout: string) => ({
     stdout,
     stderr: "",
-    stdoutBytes: Buffer.byteLength(stdout),
-    stderrBytes: 0,
   });
-  vi.mocked(execFileOutput).mockImplementation(async (_binary, args) => {
+  adbDouble.version.mockImplementation(async (args) => {
     if (args[0] === "version")
       return output(
         `Android Debug Bridge version 1.0.41\nVersion 34.0.5-stub\nInstalled as ${binary}\n`,
       );
     throw new Error(`Unexpected ADB fixture command: ${JSON.stringify(args)}`);
   });
-  vi.mocked(execFileBytes).mockImplementation(async (_binary, args) => {
+  adbDouble.device.mockImplementation(async (args) => {
     if (args[2] === "shell" && args[3] === "test" && args[5] === devicePath) {
-      if (args[4] === "-d")
-        throw Object.assign(new Error("Selected destination is a file"), {
-          code: 1,
-          stdout: "",
-          stderr: "",
-          signal: null,
-          killed: false,
-        });
+      if (args[4] === "-d") return { exitCode: 1 };
       if (args[4] === "-e")
         return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
     }
@@ -96,7 +101,10 @@ const fixture = async () => {
     }
     throw new Error(`Unexpected ADB fixture command: ${JSON.stringify(args)}`);
   });
-  const provider = new AdbProvider({ environment: { REA_ADB_PATH: binary } });
+  const provider = new AdbProvider({
+    environment: { REA_ADB_PATH: binary },
+    ...(createRuntimeRoot === undefined ? {} : { createRuntimeRoot }),
+  });
   onTestFinished(() => provider.close());
   return {
     root,
@@ -117,21 +125,21 @@ const fixture = async () => {
 };
 
 test("retains failed snapshot cleanup ownership and retries it on close", async () => {
-  const f = await fixture();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
-  vi.mocked(rm).mockImplementationOnce(async (path, options) => {
-    if (basename(String(path)).startsWith("rea-adb-input-"))
-      throw new Error("snapshot cleanup denied");
-    return actualFs.rm(path, options);
+  let closeAttempts = 0;
+  const f = await fixture(async (options) => {
+    const root = await PrivateRuntimeRoot.create(options);
+    return {
+      path: root.path,
+      close: async () => {
+        if (++closeAttempts === 1) throw new Error("snapshot cleanup denied");
+        await root.close();
+      },
+    };
   });
 
   const result = await f.provider.execute(f.request);
-  expect(result.ok).toBe(false);
   if (result.ok) throw new Error("expected snapshot cleanup failure");
-  expect(result.error.cleanupResources).toContain(dirname(f.snapshotPath()));
+  expect(result.error.cleanupResources).toEqual([dirname(f.snapshotPath())]);
   const evidence = parseEvidence(result.error.partialObservation);
   expect(evidence).toMatchObject({
     provider: { id: "adb" },
@@ -156,10 +164,6 @@ test("retains failed snapshot cleanup ownership and retries it on close", async 
 
 test("closes retained snapshot handles before removing their runtime root", async () => {
   const f = await fixture();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
   let runtimePath = "";
   let snapshotHandleOpen = false;
   const closeAttempts = new Map<string, number>();
@@ -184,7 +188,7 @@ test("closes retained snapshot handles before removing their runtime root", asyn
     const handle = await originalOpen(...args);
     const path = String(args[0]);
     const isSource = path === f.source;
-    const isSnapshot = path.startsWith(`${runtimePath}/`);
+    const isSnapshot = dirname(path) === runtimePath;
     if (!isSource && !isSnapshot) return handle;
     if (isSnapshot) snapshotHandleOpen = true;
     return new Proxy(handle, {
@@ -209,8 +213,6 @@ test("closes retained snapshot handles before removing their runtime root", asyn
   expect(closeAttempts.get(join(runtimePath, "payload.bin"))).toBe(2);
   expect(rootClosedWithHandleOpen).toBe(false);
   if (!result.ok) {
-    // Both close owners failed in the snapshot boundary and recovered in the
-    // immediate runtime-root drain. Their old cleanup flags must not survive.
     expect(result.error.cleanupIncomplete).toBe(false);
     expect(result.error.cleanupResources).toEqual([]);
     expect(result.error.cause).toBeDefined();
@@ -220,10 +222,6 @@ test("closes retained snapshot handles before removing their runtime root", asyn
 
 test("retries the same retained snapshot owner before removing its root", async () => {
   const f = await fixture();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
   const runtime = await PrivateRuntimeRoot.create({
     prefix: "rea-adb-persistent-order-",
   });
@@ -237,22 +235,19 @@ test("retries the same retained snapshot owner before removing its root", async 
   let retainedSourceOwner: OwnedFileHandle | undefined;
   const sourceOwnerAttempts: OwnedFileHandle[] = [];
   const destinationOwnerAttempts: OwnedFileHandle[] = [];
-  const originalOwnerClose = OwnedFileHandle.prototype.close;
-  const ownerClose = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(async function (this: OwnedFileHandle) {
-      if (this.handle === rawHandles.get(f.source)) {
-        retainedSourceOwner ??= this;
-        sourceOwnerAttempts.push(this);
-        if (sourceCloseDenials > 0) {
-          sourceCloseDenials -= 1;
-          throw new Error("controlled persistent snapshot close fault");
-        }
-      } else if (this.handle === rawHandles.get(snapshotPath)) {
-        destinationOwnerAttempts.push(this);
+  const ownerClose = interceptFileCloses(async ({ owner, close }) => {
+    if (owner.handle === rawHandles.get(f.source)) {
+      retainedSourceOwner ??= owner;
+      sourceOwnerAttempts.push(owner);
+      if (sourceCloseDenials > 0) {
+        sourceCloseDenials -= 1;
+        throw new Error("controlled persistent snapshot close fault");
       }
-      return originalOwnerClose.call(this);
-    });
+    } else if (owner.handle === rawHandles.get(snapshotPath)) {
+      destinationOwnerAttempts.push(owner);
+    }
+    return close();
+  });
   vi.mocked(open).mockImplementation(async (...args) => {
     const path = String(args[0]);
     const handle = await actualFs.open(...args);
@@ -331,10 +326,6 @@ test.each([
   "preserves the $label chain when immediate snapshot cleanup recovers",
   async ({ cancel, tag }) => {
     const f = await fixture();
-    const actualFs =
-      await vi.importActual<typeof import("node:fs/promises")>(
-        "node:fs/promises",
-      );
     const controller = new AbortController();
     let sourceCloseAttempts = 0;
     vi.mocked(open).mockImplementation(async (...args) => {
@@ -359,7 +350,6 @@ test.each([
     const result = await f.provider.execute(f.request, {
       signal: controller.signal,
     });
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("expected snapshot operation failure");
     expect(result.error._tag).toBe(tag);
     expect(result.error.cleanupIncomplete).toBe(false);
@@ -379,218 +369,13 @@ test.each([
   },
 );
 
-test.each([
-  { cancelDuringClose: false, failRead: false, failClose: true },
-  { cancelDuringClose: true, failRead: false, failClose: true },
-  { cancelDuringClose: false, failRead: true, failClose: true },
-  { cancelDuringClose: true, failRead: false, failClose: false },
-])(
-  "pull preserves the digest outcome through descriptor finalization (%#)",
-  async ({ cancelDuringClose, failRead, failClose }) => {
-    const f = await fixture();
-    const controller = new AbortController();
-    const reason = new Error("caller cancelled during digest close");
-    const actualFs =
-      await vi.importActual<typeof import("node:fs/promises")>(
-        "node:fs/promises",
-      );
-    const outputDirectory = join(f.root, "pull-output");
-    const localPath = join(outputDirectory, "remote.bin");
-    const pulledBytes = Buffer.from("device bytes");
-    let closeAttempts = 0;
-    vi.mocked(execFileBytes).mockImplementation(async (_binary, args) => {
-      if (args[2] === "pull") {
-        await actualFs.writeFile(args[4]!, pulledBytes);
-      }
-      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
-    });
-    vi.mocked(open).mockImplementation(async (path, ...args) => {
-      const handle = await actualFs.open(path, ...args);
-      if (String(path) === localPath) {
-        if (failRead)
-          handle.read = (async () => {
-            throw new Error("controlled digest read failure");
-          }) as typeof handle.read;
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          closeAttempts += 1;
-          if (closeAttempts === 1 && failClose) {
-            if (cancelDuringClose) controller.abort(reason);
-            throw new Error("controlled descriptor close");
-          }
-          await close();
-          if (closeAttempts === 1 && cancelDuringClose)
-            controller.abort(reason);
-        };
-      }
-      return handle;
-    });
-
-    const result = await f.provider.execute(
-      {
-        operation: "pull_adb_file",
-        input: {
-          serial: "device",
-          device_path: "/data/local/tmp/remote.bin",
-          output_directory: outputDirectory,
-        },
-      },
-      cancelDuringClose ? { signal: controller.signal } : undefined,
-    );
-    expect(result.ok).toBe(false);
-    if (result.ok) throw new Error("expected retained digest cleanup failure");
-    expect(result.error._tag).toBe(
-      cancelDuringClose ? "AnalysisCancelledError" : "ProviderAdapterError",
-    );
-    expect(result.error.cleanupIncomplete).toBe(failClose);
-    if (failClose)
-      expect(result.error.cleanupResources).toContain(
-        `${localPath} (ADB digest handle)`,
-      );
-    else {
-      expect(result.error.cleanupResources).toEqual([]);
-      expect(result.error.cause).toBe(reason);
-    }
-    expect(result.error.partialObservation).toMatchObject({
-      provider_id: "adb",
-      operation: "pull_adb_file",
-      result: {
-        local_path: localPath,
-        device_path: "/data/local/tmp/remote.bin",
-        ...(failRead
-          ? { digest_status: "unknown" }
-          : {
-              bytes: pulledBytes.byteLength,
-              sha256: createHash("sha256").update(pulledBytes).digest("hex"),
-            }),
-      },
-    });
-    expect(Buffer.compare(await readFile(localPath), pulledBytes)).toBe(0);
-    const originatingError = result.error;
-    await f.provider.close();
-    expect(closeAttempts).toBe(failClose ? 2 : 1);
-    expect(originatingError.cleanupIncomplete).toBe(false);
-  },
-);
-
-test.each([false, true])(
-  "package pull retains digests through close or cancellation (%s)",
-  async (cancelDuringClose) => {
-    const f = await fixture();
-    const actualFs =
-      await vi.importActual<typeof import("node:fs/promises")>(
-        "node:fs/promises",
-      );
-    const outputDirectory = join(f.root, "package-output");
-    const packageDirectory = join(outputDirectory, "com.example.app");
-    const splitPath = join(packageDirectory, "split.apk");
-    const baseBytes = Buffer.from("base apk");
-    const splitBytes = Buffer.from("split apk");
-    const controller = new AbortController();
-    const reason = new Error("caller cancelled after split digest close");
-    let closeAttempts = 0;
-    const version = `Android Debug Bridge version 1.0.41\nVersion 34.0.5-stub\nInstalled as ${f.root}/adb\n`;
-    vi.mocked(execFileOutput).mockImplementation(async (_binary, args) => {
-      if (args[0] === "version")
-        return {
-          stdout: version,
-          stderr: "",
-          stdoutBytes: Buffer.byteLength(version),
-          stderrBytes: 0,
-        };
-      return { stdout: "", stderr: "", stdoutBytes: 0, stderrBytes: 0 };
-    });
-    vi.mocked(execFileBytes).mockImplementation(async (_binary, args) => {
-      if (args.includes("path"))
-        return {
-          stdout: Buffer.from(
-            "package:/data/app/com.example.app/base.apk\npackage:/data/app/com.example.app/split.apk\n",
-          ),
-          stderr: Buffer.alloc(0),
-        };
-      if (args[2] === "pull")
-        await actualFs.writeFile(
-          args[4]!,
-          args[3]!.endsWith("base.apk") ? baseBytes : splitBytes,
-        );
-      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
-    });
-    vi.mocked(open).mockImplementation(async (path, ...args) => {
-      const handle = await actualFs.open(path, ...args);
-      if (String(path) === splitPath) {
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          closeAttempts += 1;
-          if (closeAttempts === 1 && !cancelDuringClose)
-            throw new Error("controlled descriptor close");
-          await close();
-          if (closeAttempts === 1 && cancelDuringClose)
-            controller.abort(reason);
-        };
-      }
-      return handle;
-    });
-
-    const result = await f.provider.execute(
-      {
-        operation: "pull_adb_package",
-        input: {
-          serial: "device",
-          package: "com.example.app",
-          output_directory: outputDirectory,
-        },
-      },
-      cancelDuringClose ? { signal: controller.signal } : undefined,
-    );
-    expect(result.ok).toBe(false);
-    if (result.ok)
-      throw new Error("expected retained package digest cleanup failure");
-    expect(result.error.cleanupIncomplete).toBe(!cancelDuringClose);
-    if (cancelDuringClose) {
-      expect(result.error._tag).toBe("AnalysisCancelledError");
-      expect(result.error.cause).toBe(reason);
-      expect(result.error.cleanupResources).toEqual([]);
-    }
-    expect(result.error.partialObservation).toMatchObject({
-      provider_id: "adb",
-      operation: "pull_adb_package",
-      result: {
-        coverage: "partial",
-        artifacts: [
-          {
-            local_path: join(packageDirectory, "base.apk"),
-            bytes: baseBytes.byteLength,
-            sha256: createHash("sha256").update(baseBytes).digest("hex"),
-          },
-          {
-            local_path: splitPath,
-            bytes: splitBytes.byteLength,
-            sha256: createHash("sha256").update(splitBytes).digest("hex"),
-          },
-        ],
-        failures: [
-          {
-            stage: "digest",
-            device_path: "/data/app/com.example.app/split.apk",
-          },
-        ],
-      },
-    });
-    await f.provider.close();
-    expect(closeAttempts).toBe(cancelDuringClose ? 1 : 2);
-  },
-);
-
 test("resolves package-directory cleanup on the originating pull error", async () => {
   const f = await fixture();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
   const outputDirectory = join(f.root, "package-cleanup-output");
   const packageDirectory = join(outputDirectory, "com.example.app");
   let removeAttempts = 0;
-  vi.mocked(execFileBytes).mockImplementation(async (_binary, args) => {
+  adbDouble.device.mockImplementation(async (args) => {
+    if (args[2] === "shell" && args[3] === "test") return { exitCode: 1 };
     if (args.includes("path"))
       return {
         stdout: Buffer.from("package:/data/app/com.example.app/base.apk\n"),
@@ -613,7 +398,6 @@ test("resolves package-directory cleanup on the originating pull error", async (
       output_directory: outputDirectory,
     },
   });
-  expect(result.ok).toBe(false);
   if (result.ok) throw new Error("expected pull and cleanup failure");
   expect(result.error.cleanupIncomplete).toBe(true);
   expect(result.error.cleanupResources).toContain(packageDirectory);
@@ -634,27 +418,30 @@ test("resolves package-directory cleanup on the originating pull error", async (
 test.each([false, true])(
   "preserves cancellation and push receipt during final snapshot cleanup (cleanup failure: %s)",
   async (failCleanup) => {
-    const f = await fixture();
     const controller = new AbortController();
     const abortReason = new Error("caller stopped after snapshot cleanup");
-    const actualFs =
-      await vi.importActual<typeof import("node:fs/promises")>(
-        "node:fs/promises",
-      );
-    vi.mocked(rm).mockImplementationOnce(async (path, options) => {
-      if (basename(String(path)).startsWith("rea-adb-input-")) {
-        controller.abort(abortReason);
-        if (failCleanup) throw new Error("snapshot cleanup denied");
-      }
-      return actualFs.rm(path, options);
+    let closeAttempts = 0;
+    const f = await fixture(async (options) => {
+      const root = await PrivateRuntimeRoot.create(options);
+      return {
+        path: root.path,
+        close: async () => {
+          if (++closeAttempts === 1) {
+            controller.abort(abortReason);
+            if (failCleanup) throw new Error("snapshot cleanup denied");
+          }
+          await root.close();
+        },
+      };
     });
 
     const result = await f.provider.execute(f.request, {
       signal: controller.signal,
     });
-    expect(result.ok).toBe(false);
     if (result.ok) throw new Error("expected cancellation");
-    expect(result.error._tag).toBe("AnalysisCancelledError");
+    expect(primaryAnalysisError(result.error)._tag).toBe(
+      "AnalysisCancelledError",
+    );
     if (failCleanup) {
       expect(result.error.cause).toBeInstanceOf(AggregateError);
       const causes = (result.error.cause as AggregateError).errors as [
@@ -695,10 +482,6 @@ test.each([false, true])(
 test("cancels after the input snapshot copy and before contacting the device", async () => {
   const f = await fixture();
   const controller = new AbortController();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
   vi.mocked(open).mockImplementation(async (path, ...args) => {
     const handle = await actualFs.open(path, ...args);
     if (
@@ -717,20 +500,18 @@ test("cancels after the input snapshot copy and before contacting the device", a
   const result = await f.provider.execute(f.request, {
     signal: controller.signal,
   });
-  expect(result.ok).toBe(false);
   if (result.ok) throw new Error("expected cancellation");
-  expect(result.error._tag).toBe("AnalysisCancelledError");
-  expect(execFileOutput).toHaveBeenCalledTimes(1);
+  expect(primaryAnalysisError(result.error)._tag).toBe(
+    "AnalysisCancelledError",
+  );
+  expect(adbDouble.version).toHaveBeenCalledTimes(1);
+  expect(adbDouble.device).not.toHaveBeenCalled();
   expect(await readFile(f.source, "utf8")).toBe("immutable payload");
   await f.provider.close();
 });
 
 test("reports input snapshot capacity failures before contacting the device", async () => {
   const f = await fixture();
-  const actualFs =
-    await vi.importActual<typeof import("node:fs/promises")>(
-      "node:fs/promises",
-    );
   const capacityFailure = Object.assign(new Error("no space left"), {
     code: "ENOSPC",
   });
@@ -744,10 +525,192 @@ test("reports input snapshot capacity failures before contacting the device", as
   });
 
   const result = await f.provider.execute(f.request);
-  expect(result.ok).toBe(false);
   if (result.ok) throw new Error("expected snapshot capacity failure");
   expect(result.error._tag).toBe("AnalysisOutputError");
   expect(result.error.cause).toBe(capacityFailure);
-  expect(execFileOutput).toHaveBeenCalledTimes(1);
+  expect(adbDouble.version).toHaveBeenCalledTimes(1);
+  expect(adbDouble.device).not.toHaveBeenCalled();
   await f.provider.close();
+});
+
+test("retains the push input workspace until unfinished command cleanup succeeds and preserves sha256sum cleanup failure", async () => {
+  const f = await fixture();
+  let rootRemovedWithCommandUnstopped = false;
+  const runtime = await PrivateRuntimeRoot.create({
+    prefix: "rea-adb-cmd-root-",
+  });
+  const command = unstoppedAdbCommand("sha256sum");
+
+  const baseDevice = adbDouble.device.getMockImplementation()!;
+  adbDouble.device.mockImplementation(async (args) => {
+    if (args[2] === "shell" && args[3] === "sha256sum") {
+      throw command.finishedWith(`${f.digest}  /data/local/tmp/payload.bin\n`);
+    }
+    return baseDevice(args);
+  });
+
+  const provider = new AdbProvider({
+    environment: { REA_ADB_PATH: join(f.root, "adb") },
+    createRuntimeRoot: async () => ({
+      path: runtime.path,
+      close: async () => {
+        if (!command.isStoppable()) {
+          rootRemovedWithCommandUnstopped = true;
+          throw new Error(
+            "runtime root removed before command cleanup succeeded",
+          );
+        }
+        await runtime.close();
+      },
+    }),
+  });
+  onTestFinished(async () => {
+    command.allowStop();
+    await provider.close();
+  });
+
+  const result = await provider.execute(f.request);
+  if (result.ok) throw new Error("expected sha256sum command cleanup failure");
+  expect(result.error.cleanupIncomplete).toBe(true);
+  expect(result.error.cleanupResources).toEqual(
+    expect.arrayContaining([runtime.path, ...command.resources]),
+  );
+  expect(command.stopAttempts()).toBe(1);
+  expect(rootRemovedWithCommandUnstopped).toBe(false);
+  await expect(lstat(runtime.path)).resolves.toBeDefined();
+  const evidence = parseEvidence(result.error.partialObservation);
+  expect(evidence.normalized_result).toMatchObject({
+    local_path: f.source,
+    device_path: "/data/local/tmp/payload.bin",
+    bytes: 17,
+    sha256: f.digest,
+    device_sha256: null,
+    device_digest_source: "unavailable",
+  });
+
+  const blocked = await provider.execute({
+    operation: "list_adb_devices",
+    input: {},
+  });
+  expect(blocked.ok).toBe(false);
+  if (!blocked.ok) expect(blocked.error.cleanupIncomplete).toBe(true);
+  expect(command.stopAttempts()).toBe(2);
+  await expect(lstat(runtime.path)).resolves.toBeDefined();
+
+  command.allowStop();
+  await provider.close();
+  expect(command.stopAttempts()).toBe(3);
+  expect(result.error.cleanupIncomplete).toBe(false);
+  await expect(lstat(runtime.path)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+test("stops package pulls when a split pull leaves incomplete command cleanup", async () => {
+  const f = await fixture();
+  let secondPullAttempted = false;
+  const command = unstoppedAdbCommand("pull");
+
+  adbDouble.device.mockImplementation(async (args) => {
+    if (args[2] === "shell" && args[3] === "test") return { exitCode: 1 };
+    if (args[2] === "shell" && args[3] === "pm" && args[4] === "path") {
+      return {
+        stdout: Buffer.from(
+          "package:/data/app/x/base.apk\npackage:/data/app/x/split_config.apk\n",
+        ),
+        stderr: Buffer.alloc(0),
+      };
+    }
+    if (args[2] === "pull" && args[3] === "/data/app/x/base.apk") {
+      await writeFile(args[4]!, "base apk bytes");
+      throw command.finishedWith("1 file pulled.\n");
+    }
+    if (args[2] === "pull") {
+      secondPullAttempted = true;
+      return { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    }
+    throw new Error(`Unexpected ADB command: ${JSON.stringify(args)}`);
+  });
+
+  onTestFinished(async () => {
+    command.allowStop();
+    await f.provider.close();
+  });
+
+  const outputDirectory = join(f.root, "pulls");
+  const result = await f.provider.execute({
+    operation: "pull_adb_package",
+    input: {
+      serial: "device",
+      package: "com.example",
+      output_directory: outputDirectory,
+    },
+  });
+  if (result.ok) throw new Error("expected pull cleanup failure");
+  expect(secondPullAttempted).toBe(false);
+  expect(result.error.cleanupIncomplete).toBe(true);
+  expect(result.error.cleanupResources).toEqual(
+    expect.arrayContaining([...command.resources]),
+  );
+
+  command.allowStop();
+  await f.provider.close();
+  expect(result.error.cleanupIncomplete).toBe(false);
+});
+
+test("retains the install APK workspace until unfinished command cleanup succeeds", async () => {
+  const f = await fixture();
+  let rootRemovedWithCommandUnstopped = false;
+  const runtime = await PrivateRuntimeRoot.create({
+    prefix: "rea-adb-apk-root-",
+  });
+  const command = unstoppedAdbCommand("install");
+
+  adbDouble.device.mockImplementation(async (args) => {
+    if (args[2] === "install") {
+      throw command.finishedWith("Success\n");
+    }
+    throw new Error(`Unexpected ADB command: ${JSON.stringify(args)}`);
+  });
+
+  const provider = new AdbProvider({
+    environment: { REA_ADB_PATH: join(f.root, "adb") },
+    createRuntimeRoot: async () => ({
+      path: runtime.path,
+      close: async () => {
+        if (!command.isStoppable()) {
+          rootRemovedWithCommandUnstopped = true;
+          throw new Error(
+            "runtime root removed before install command cleanup succeeded",
+          );
+        }
+        await runtime.close();
+      },
+    }),
+  });
+  onTestFinished(async () => {
+    command.allowStop();
+    await provider.close();
+  });
+
+  const result = await provider.execute({
+    operation: "install_adb_package",
+    input: {
+      serial: "device",
+      apk_path: f.source,
+      replace: true,
+    },
+  });
+  if (result.ok) throw new Error("expected install command cleanup failure");
+  expect(result.error.cleanupIncomplete).toBe(true);
+  expect(result.error.cleanupResources).toEqual(
+    expect.arrayContaining([runtime.path, ...command.resources]),
+  );
+  expect(command.stopAttempts()).toBe(1);
+  expect(rootRemovedWithCommandUnstopped).toBe(false);
+  await expect(lstat(runtime.path)).resolves.toBeDefined();
+
+  command.allowStop();
+  await provider.close();
+  expect(command.stopAttempts()).toBe(2);
+  expect(result.error.cleanupIncomplete).toBe(false);
+  await expect(lstat(runtime.path)).rejects.toMatchObject({ code: "ENOENT" });
 });

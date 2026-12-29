@@ -1,132 +1,196 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 
 import { createTestTempDirectory } from "../../tests/fixtures/temporaryDirectory.js";
-import {
-  linuxCgroupDirectory,
-  parseLinuxCgroup2Mounts,
-  parseLinuxCgroupMemoryMax,
-  parseLinuxCgroupOomKills,
-  parseLinuxCgroupV2Path,
-  readLinuxCgroupMemoryState,
-} from "./LinuxCgroupMemory.js";
+import { readLinuxCgroupMemoryState } from "./LinuxCgroupMemory.js";
+import { OwnedFileHandle } from "../filesystem/OwnedFileHandle.js";
+import { RegularFileCleanupFailure } from "../filesystem/OwnedRegularFile.js";
+
+it("retains a failed kernel file close for the caller to retry", async () => {
+  const directory = await createTestTempDirectory("rea-cgroup-retained-");
+  const path = join(directory, "cgroup");
+  await writeFile(path, "0::/jobs/rea\n");
+  const failure = new Error("close denied");
+  const close = vi
+    .spyOn(OwnedFileHandle.prototype, "close")
+    .mockRejectedValueOnce(failure);
+  let retained: OwnedFileHandle | undefined;
+  try {
+    await expect(
+      readLinuxCgroupMemoryState({
+        platform: "linux",
+        procCgroupPath: path,
+        retainFailedClose: (_path, owner) => {
+          retained = owner;
+        },
+      }),
+    ).resolves.toBeUndefined();
+    expect(retained).toBeDefined();
+    await retained?.close();
+    close.mockRejectedValueOnce(failure);
+    let unretained: unknown;
+    try {
+      await readLinuxCgroupMemoryState({
+        platform: "linux",
+        procCgroupPath: path,
+      });
+    } catch (cause: unknown) {
+      unretained = cause;
+    }
+    expect(unretained).toBeInstanceOf(RegularFileCleanupFailure);
+    if (unretained instanceof RegularFileCleanupFailure)
+      await unretained.owner.close();
+  } finally {
+    close.mockRestore();
+    await retained?.close();
+  }
+});
 
 const events = (oomKill: number) =>
   `low 0\nhigh 0\nmax 772\noom 3\noom_kill ${String(oomKill)}\noom_group_kill 0\n`;
 
-it("reads the cgroup v2 row and ignores v1 controller rows", () => {
-  expect(
-    parseLinuxCgroupV2Path(
-      "12:memory:/docker/abc\n0::/system.slice/rea.service\n",
-    ),
-  ).toBe("/system.slice/rea.service");
-  expect(parseLinuxCgroupV2Path("0::/\n")).toBe("/");
-});
-
-it.each([
-  "12:memory:/docker/abc\n",
-  "0::/a\n0::/b\n",
-  "0::relative\n",
-  "0::/a/../b\n",
-])("does not infer a cgroup v2 path from %j", (value) => {
-  expect(parseLinuxCgroupV2Path(value)).toBeUndefined();
-});
-
-it("reads oom_kill without confusing it with oom or oom_group_kill", () => {
-  expect(parseLinuxCgroupOomKills(events(1))).toBe(1);
-  expect(parseLinuxCgroupOomKills("oom 3\noom_group_kill 2\n")).toBeUndefined();
-  expect(parseLinuxCgroupOomKills("oom_kill 1\noom_kill 2\n")).toBeUndefined();
-  expect(
-    parseLinuxCgroupOomKills("oom_kill 9007199254740992\n"),
-  ).toBeUndefined();
-});
-
-it("reads a byte limit and the unlimited token", () => {
-  expect(parseLinuxCgroupMemoryMax("3221225472\n")).toBe(3_221_225_472);
-  expect(parseLinuxCgroupMemoryMax("max\n")).toBe("max");
-  expect(parseLinuxCgroupMemoryMax("3g\n")).toBeUndefined();
-});
-
 const mountInfoRow = (root: string, mountPoint: string, type = "cgroup2") =>
   `35 24 0:30 ${root} ${mountPoint} rw,nosuid,nodev,noexec,relatime shared:9 - ${type} cgroup2 rw,nsdelegate`;
 
-it("lists cgroup2 mounts and decodes escaped paths", () => {
-  const mounts = parseLinuxCgroup2Mounts(
-    [
-      "22 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw",
-      mountInfoRow("/jobs", "/sys/fs/cgroup"),
-      mountInfoRow("/", "/mnt/cgroup\\040root"),
-      "40 24 0:31 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory",
-    ].join("\n"),
-  );
-  expect(mounts).toEqual([
-    { root: "/jobs", mountPoint: "/sys/fs/cgroup" },
-    { root: "/", mountPoint: "/mnt/cgroup root" },
-  ]);
+const procPaths = (root: string) => ({
+  platform: "linux" as const,
+  procCgroupPath: join(root, "proc-self-cgroup"),
+  procMountInfoPath: join(root, "proc-self-mountinfo"),
 });
 
-it("joins a cgroup path from the root of the mount that exposes it", () => {
-  const full = { root: "/", mountPoint: "/mnt/full" };
-  const subtree = { root: "/jobs", mountPoint: "/sys/fs/cgroup" };
-  expect(linuxCgroupDirectory([subtree], "/jobs/rea")).toBe(
-    "/sys/fs/cgroup/rea",
-  );
-  expect(linuxCgroupDirectory([subtree], "/jobs")).toBe("/sys/fs/cgroup");
-  expect(linuxCgroupDirectory([full, subtree], "/jobs/rea")).toBe(
-    "/sys/fs/cgroup/rea",
-  );
-  expect(linuxCgroupDirectory([full], "/jobs/rea")).toBe("/mnt/full/jobs/rea");
-  expect(linuxCgroupDirectory([subtree], "/jobsite/rea")).toBeUndefined();
-  expect(linuxCgroupDirectory([], "/rea")).toBeUndefined();
-});
-
-/** A cgroup2 mount whose root is `/jobs`, holding this process's group `/jobs/rea`. */
 const cgroupTree = async (
   files: Readonly<Record<string, string>>,
   membership = "0::/jobs/rea\n",
+  mountRoot = "/jobs",
 ) => {
   const root = await createTestTempDirectory("rea-cgroup-");
   const mountPoint = join(root, "cgroup");
   await mkdir(join(mountPoint, "rea"), { recursive: true });
   for (const [name, text] of Object.entries(files))
     await writeFile(join(mountPoint, "rea", name), text);
-  const procCgroupPath = join(root, "proc-self-cgroup");
-  await writeFile(procCgroupPath, membership);
-  const procMountInfoPath = join(root, "proc-self-mountinfo");
-  await writeFile(procMountInfoPath, `${mountInfoRow("/jobs", mountPoint)}\n`);
-  return { platform: "linux" as const, procCgroupPath, procMountInfoPath };
+  const options = procPaths(root);
+  await writeFile(options.procCgroupPath, membership);
+  await writeFile(
+    options.procMountInfoPath,
+    mountInfoRow(mountRoot, mountPoint),
+  );
+  return options;
 };
 
-it("reads the process's own group below a subtree cgroup2 mount", async () => {
-  const options = await cgroupTree({
-    "memory.events": events(1),
-    "memory.max": "3221225472\n",
-  });
-  await expect(readLinuxCgroupMemoryState(options)).resolves.toEqual({
+it.each([
+  { membership: "12:memory:/jobs/rea\n", mountRoot: "/jobs" },
+  { membership: "0::/jobs/rea\n0::/jobs/rea\n", mountRoot: "/jobs" },
+  { membership: "0::jobs/rea\n", mountRoot: "jobs" },
+  { membership: "0::/jobs/rea/../rea\n", mountRoot: "/jobs" },
+])(
+  "rejects invalid cgroup membership $membership",
+  async ({ membership, mountRoot }) => {
+    const options = await cgroupTree(
+      { "memory.events": events(1) },
+      membership,
+      mountRoot,
+    );
+    await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
+  },
+);
+
+it("selects the v2 membership among v1 rows", async () => {
+  const options = await cgroupTree(
+    { "memory.events": events(1) },
+    "12:memory:/docker/abc\n0::/jobs/rea\n",
+  );
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
     path: "/jobs/rea",
     oomKills: 1,
-    memoryMax: 3_221_225_472,
   });
 });
 
-it("keeps an unlimited group apart from an unreadable limit", async () => {
-  const unlimited = await cgroupTree({
-    "memory.events": events(0),
-    "memory.max": "max\n",
-  });
-  await expect(readLinuxCgroupMemoryState(unlimited)).resolves.toMatchObject({
-    memoryMax: "max",
-  });
-  const unreadable = await cgroupTree({ "memory.events": events(0) });
-  await expect(readLinuxCgroupMemoryState(unreadable)).resolves.toEqual({
+it.each([
+  "oom 3\noom_group_kill 2\n",
+  "oom_kill 1\noom_kill 2\n",
+  "oom_kill 9007199254740992\n",
+])("rejects a missing, duplicated, or unsafe kill count: %j", async (value) => {
+  const options = await cgroupTree({ "memory.events": value });
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
+});
+
+it("selects the closest covering cgroup2 mount and decodes escaped mount paths", async () => {
+  const root = await createTestTempDirectory("rea-cgroup-mounts-");
+  const full = join(root, "full");
+  const subtree = join(root, "cgroup root");
+  await mkdir(join(full, "jobs", "rea"), { recursive: true });
+  await mkdir(join(subtree, "rea"), { recursive: true });
+  await writeFile(join(full, "jobs", "rea", "memory.events"), events(9));
+  await writeFile(join(subtree, "rea", "memory.events"), events(1));
+  const options = procPaths(root);
+  const { procCgroupPath, procMountInfoPath } = options;
+  await writeFile(procCgroupPath, "0::/jobs/rea\n");
+  await writeFile(
+    procMountInfoPath,
+    [
+      mountInfoRow("/", full),
+      mountInfoRow("/jobs", subtree.replaceAll(" ", "\\040")),
+      mountInfoRow("/jobs/rea", join(root, "ignored"), "cgroup"),
+    ].join("\n"),
+  );
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
     path: "/jobs/rea",
-    oomKills: 0,
-    memoryMax: null,
+    oomKills: 1,
   });
+
+  await writeFile(join(subtree, "memory.events"), events(2));
+  await writeFile(procCgroupPath, "0::/jobs\n");
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
+    path: "/jobs",
+    oomKills: 2,
+  });
+
+  await writeFile(procMountInfoPath, mountInfoRow("/", full));
+  await writeFile(procCgroupPath, "0::/jobs/rea\n");
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
+    path: "/jobs/rea",
+    oomKills: 9,
+  });
+
+  await writeFile(join(full, "memory.events"), events(3));
+  await writeFile(procCgroupPath, "0::/\n");
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
+    path: "/",
+    oomKills: 3,
+  });
+
+  await writeFile(procMountInfoPath, mountInfoRow("/jobs", full));
+  await mkdir(join(full, ".2", "rea"), { recursive: true });
+  await writeFile(join(full, ".2", "rea", "memory.events"), events(5));
+  await writeFile(procCgroupPath, "0::/jobs2/rea\n");
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
+  await writeFile(procCgroupPath, "0::/jobs\n");
+  await writeFile(procMountInfoPath, "");
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
 });
 
-it("is unavailable without memory.events, a covering mount, cgroup v2, or Linux", async () => {
+it.each([
+  ["3221225472\n", 3_221_225_472],
+  ["max\n", "max"],
+  ["3g\n", null],
+  [undefined, null],
+] as const)(
+  "reads memory.max %j under a subtree mount",
+  async (token, memoryMax) => {
+    const options = await cgroupTree({
+      "memory.events": events(0),
+      ...(token === undefined ? {} : { "memory.max": token }),
+    });
+    await expect(readLinuxCgroupMemoryState(options)).resolves.toEqual({
+      path: "/jobs/rea",
+      oomKills: 0,
+      memoryMax,
+    });
+  },
+);
+
+it("is unavailable without memory.events or Linux", async () => {
   const noEvents = await cgroupTree({ "memory.max": "max\n" });
   await expect(readLinuxCgroupMemoryState(noEvents)).resolves.toBeUndefined();
   const outside = await cgroupTree(
@@ -134,13 +198,61 @@ it("is unavailable without memory.events, a covering mount, cgroup v2, or Linux"
     "0::/system.slice/rea.service\n",
   );
   await expect(readLinuxCgroupMemoryState(outside)).resolves.toBeUndefined();
-  const v1 = await cgroupTree(
-    { "memory.events": events(0) },
-    "4:memory:/jobs/rea\n",
-  );
-  await expect(readLinuxCgroupMemoryState(v1)).resolves.toBeUndefined();
   const linux = await cgroupTree({ "memory.events": events(0) });
   await expect(
     readLinuxCgroupMemoryState({ ...linux, platform: "darwin" }),
   ).resolves.toBeUndefined();
+});
+
+it("does not alias an undecodable cgroup path to a real replacement-character directory", async () => {
+  const root = await createTestTempDirectory("rea-cgroup-non-utf8-");
+  const group = join(root, "group-�");
+  const options = procPaths(root);
+  const { procCgroupPath, procMountInfoPath } = options;
+  await mkdir(group);
+  await writeFile(join(group, "memory.events"), events(12));
+  await writeFile(procMountInfoPath, mountInfoRow("/", root));
+  const membership = "0::/group-�\n";
+  await writeFile(procCgroupPath, membership);
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
+    path: "/group-�",
+    oomKills: 12,
+  });
+  await writeFile(
+    procCgroupPath,
+    Buffer.concat([
+      Buffer.from("0::/group-"),
+      Buffer.from([0xff]),
+      Buffer.from("\n"),
+    ]),
+  );
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
+});
+
+it("uses valid cgroup mounts alongside unrelated non-UTF-8 mount records", async () => {
+  const root = await createTestTempDirectory("rea-cgroup-mount-encoding-");
+  const mount = join(root, "mount-�");
+  const options = procPaths(root);
+  const { procCgroupPath, procMountInfoPath } = options;
+  await mkdir(mount);
+  await writeFile(join(mount, "memory.events"), events(3));
+  await writeFile(procCgroupPath, "0::/\n");
+  const valid = mountInfoRow("/", mount);
+  const byte = Buffer.from([0xff]);
+  const invalidRow = (row: string) => {
+    const [prefix, suffix] = row.split("�");
+    return Buffer.concat([Buffer.from(prefix!), byte, Buffer.from(suffix!)]);
+  };
+  await writeFile(
+    procMountInfoPath,
+    Buffer.concat([
+      invalidRow(mountInfoRow("/", "/other-�", "ext4")),
+      Buffer.from(`\n${valid}\n`),
+    ]),
+  );
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toMatchObject({
+    oomKills: 3,
+  });
+  await writeFile(procMountInfoPath, invalidRow(valid));
+  await expect(readLinuxCgroupMemoryState(options)).resolves.toBeUndefined();
 });

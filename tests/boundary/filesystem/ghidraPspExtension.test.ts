@@ -1,9 +1,10 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { AnalysisProviderRegistry } from "../../../src/application/binary/AnalysisProviderRegistry.js";
 import { composeBinarySession } from "../../../src/application/binary/BinarySessionComposition.js";
 import { createHash } from "node:crypto";
 import type { Dir } from "node:fs";
 import { GhidraClient } from "../../../src/ghidra/GhidraClient.js";
-import { ArtifactResourceScope } from "../../../src/artifacts/ArtifactResourceScope.js";
+import { ArtifactResourceScope } from "../../../src/resources/ArtifactResourceScope.js";
 import { ok as javaProbeOk } from "../../../src/domain/result.js";
 import type { GhidraJavaObservation } from "../../../src/ghidra/GhidraJavaProbe.js";
 import {
@@ -26,8 +27,15 @@ import type {
 } from "../../../src/domain/binaryTargetTypes.js";
 import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver.js";
 import { GhidraProvider } from "../../../src/ghidra/GhidraProvider.js";
-import { ghidraProcessorUnsupportedReason } from "../../../src/ghidra/GhidraPspProfile.js";
+import { ghidraProcessorUnsupportedReason } from "../../../src/ghidra/GhidraProcessorAdmission.js";
 import { inspectGhidraPspExtension } from "../../../src/ghidra/GhidraPspExtension.js";
+import {
+  SUPPORTED_GHIDRA_JAVA_MAJOR,
+  SUPPORTED_GHIDRA_VERSION,
+} from "../../../src/ghidra/GhidraReleasePolicy.js";
+
+const INSTALL_VERSION = SUPPORTED_GHIDRA_VERSION;
+const INSTALL_JAVA_MAJOR = SUPPORTED_GHIDRA_JAVA_MAJOR;
 import {
   GhidraHeadlessLauncher,
   ghidraHeadlessArguments,
@@ -40,13 +48,12 @@ const controls = vi.hoisted(() => ({
 }));
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const { withObservedOpens } =
+    await import("../../fixtures/descriptorCloseFailure.js");
   return {
-    ...actual,
-    open: async (...args: Parameters<typeof actual.open>) => {
-      const handle = await actual.open(...args);
-      controls.file?.(handle, String(args[0]));
-      return handle;
-    },
+    ...withObservedOpens(actual, {
+      opened: (path, handle) => controls.file?.(handle, String(path)),
+    }),
     opendir: async (...args: Parameters<typeof actual.opendir>) => {
       const handle = await actual.opendir(...args);
       controls.directory?.(handle);
@@ -60,9 +67,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-// Synthetic installation files exercise the filesystem/profile boundary, not
-// Allegrex execution. Only the optional real CLI/MCP lane proves tool behavior.
-// Independently inspected with PSPDEV v20261001 / GNU readelf 2.44.
+const inspectExtension = (root: string) =>
+  inspectGhidraPspExtension(root, INSTALL_VERSION, new ArtifactResourceScope());
+
 const pspAbiFlags: MipsAbiFlags = {
   version: 0,
   isaLevel: 2,
@@ -95,15 +102,16 @@ const target = {
 const host: GhidraInstallationHost = {
   platform: "linux",
   architecture: "x64",
-  readText: () => "application.version=12.1.3\napplication.java.min=21\n",
+  readText: () =>
+    `application.version=${INSTALL_VERSION}\napplication.java.min=${String(INSTALL_JAVA_MAJOR)}\n`,
   executable: () => true,
   probeJava: () =>
     javaProbeOk<GhidraJavaObservation>({
       osArch: "amd64",
       osName: "Linux",
-      version: "21.0.12",
-      major: 21,
-      home: "/jdk-21",
+      version: `${String(INSTALL_JAVA_MAJOR)}.0.1`,
+      major: INSTALL_JAVA_MAJOR,
+      home: "/jdk-25",
       bits: 64,
       runtime: "jdk",
     }),
@@ -113,7 +121,7 @@ async function installation() {
   const root = join(directory, "Ghidra", "Extensions", "ghidra-allegrex");
   const contents = {
     "Module.manifest": "",
-    "extension.properties": "name=ghidra-allegrex\nversion=12.1.3\n",
+    "extension.properties": `name=ghidra-allegrex\nversion=${INSTALL_VERSION}\n`,
     "data/languages/allegrex.ldefs": "synthetic language definition",
     "data/languages/allegrex.sla": "synthetic compiled processor",
     "data/languages/allegrex.pspec": "synthetic processor specification",
@@ -180,7 +188,7 @@ describe.skipIf(process.platform === "win32")(
         language_id: "Allegrex:LE:32:default",
         compiler_spec_id: "default",
         loader: "PspElfLoader",
-        mips_support_lane: "psp-elf32-exec-eabi32-allegrex-v2",
+        mips_support_lane: "psp-elf32-exec-eabi32-allegrex",
         mips_elf: {
           elf_class: 32,
           byte_order: "little",
@@ -203,7 +211,7 @@ describe.skipIf(process.platform === "win32")(
         psp_extension: {
           id: "ghidra-allegrex",
           root,
-          ghidra_version: "12.1.3",
+          ghidra_version: INSTALL_VERSION,
           sha256: expect.stringMatching(/^[a-f0-9]{64}$/u),
         },
       });
@@ -221,17 +229,13 @@ describe.skipIf(process.platform === "win32")(
 
     it("fails before starting a provider after resolved extension bytes change", async () => {
       const { directory, root } = await installation();
-      const extension = await inspectGhidraPspExtension(
-        root,
-        "12.1.3",
-        new ArtifactResourceScope(),
-      );
+      const extension = await inspectExtension(root);
       await writeFile(join(root, "lib/extension.jar"), "changed loader");
       const spawn = vi.fn();
       const launcher = new GhidraHeadlessLauncher({
         environment: {},
         analyzeHeadlessPath: join(directory, "support/analyzeHeadless"),
-        configurationDirectoryName: "ghidra_12.1.3_PUBLIC",
+        configurationDirectoryName: `ghidra_${INSTALL_VERSION}_PUBLIC`,
         javaHome: "/jdk-21",
         bridgeScriptPath: "/packaged/ReaGhidraBridge.java",
         pspExtension: extension,
@@ -246,7 +250,7 @@ describe.skipIf(process.platform === "win32")(
           runId: "00000000-0000-4000-8000-000000000001",
           targetPath: target.path,
           targetSha256: target.sha256,
-          providerVersion: "12.1.3",
+          providerVersion: INSTALL_VERSION,
           profileDigest: "b".repeat(64),
         },
         { resourceScope: new ArtifactResourceScope() },
@@ -267,7 +271,6 @@ describe.skipIf(process.platform === "win32")(
       if (!before.ok) throw before.error;
       await rename(root, `${root}-removed`);
       const missing = await provider.resolveAnalysisProfile(target);
-      expect(missing.ok).toBe(false);
       if (missing.ok) throw new Error("Missing installation was accepted");
       expect(missing.error.message).toContain("PSP_EXTENSION_UNAVAILABLE");
     });
@@ -294,17 +297,11 @@ describe.skipIf(process.platform === "win32")(
       async (properties, code, parserCode) => {
         const { root } = await installation();
         await writeFile(join(root, "extension.properties"), properties);
-        await expect(
-          inspectGhidraPspExtension(
-            root,
-            "12.1.3",
-            new ArtifactResourceScope(),
-          ),
-        ).rejects.toMatchObject({
+        await expect(inspectExtension(root)).rejects.toMatchObject({
           diagnostics: {
             code,
             ...(parserCode === undefined
-              ? { ghidra_version: "12.1.3" }
+              ? { ghidra_version: INSTALL_VERSION }
               : { parser_code: parserCode }),
           },
         });
@@ -317,9 +314,7 @@ describe.skipIf(process.platform === "win32")(
         join(root, "Module.manifest"),
         join(root, "Module.manifest.uninstalled"),
       );
-      await expect(
-        inspectGhidraPspExtension(root, "12.1.3", new ArtifactResourceScope()),
-      ).rejects.toMatchObject({
+      await expect(inspectExtension(root)).rejects.toMatchObject({
         diagnostics: {
           code: "component_missing",
           component: "Module.manifest",
@@ -332,9 +327,7 @@ describe.skipIf(process.platform === "win32")(
       const path = join(root, "lib/extension.jar");
       await rename(path, join(directory, "external.jar"));
       await symlink(join(directory, "external.jar"), path);
-      await expect(
-        inspectGhidraPspExtension(root, "12.1.3", new ArtifactResourceScope()),
-      ).rejects.toMatchObject({
+      await expect(inspectExtension(root)).rejects.toMatchObject({
         diagnostics: { code: "entry_kind", relative: "lib/extension.jar" },
       });
     });
@@ -342,9 +335,7 @@ describe.skipIf(process.platform === "win32")(
     it("bounds sparse extension input before reading or allocating its declared extent", async () => {
       const { root } = await installation();
       await truncate(join(root, "lib/extension.jar"), 64 * 1024 * 1024 + 1);
-      await expect(
-        inspectGhidraPspExtension(root, "12.1.3", new ArtifactResourceScope()),
-      ).rejects.toMatchObject({
+      await expect(inspectExtension(root)).rejects.toMatchObject({
         diagnostics: {
           code: "bytes_exceed_limit",
           max_bytes: 64 * 1024 * 1024,
@@ -370,13 +361,7 @@ describe.skipIf(process.platform === "win32")(
             ),
           );
         }
-        await expect(
-          inspectGhidraPspExtension(
-            root,
-            "12.1.3",
-            new ArtifactResourceScope(),
-          ),
-        ).rejects.toMatchObject({
+        await expect(inspectExtension(root)).rejects.toMatchObject({
           diagnostics: { code: "inventory_exceeds_limit", max_entries: 1024 },
         });
       },
@@ -392,7 +377,6 @@ describe.skipIf(process.platform === "win32")(
       const result = await provider.resolveAnalysisProfile(target, {
         signal: AbortSignal.abort(),
       });
-      expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Cancellation was ignored");
       expect(result.error._tag).toBe("AnalysisCancelledError");
     });
@@ -431,9 +415,8 @@ describe.skipIf(process.platform === "win32")(
           "unsupported",
         );
         const result = await provider.resolveAnalysisProfile(altered);
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Invalid target was admitted");
-        expect(result.error._tag).toBe("AnalysisUnsupportedTargetError");
+        expect(result.error._tag).toBe("AnalysisTargetFailureError");
       },
     );
 
@@ -449,10 +432,6 @@ describe.skipIf(process.platform === "win32")(
   },
 );
 
-/**
- * A PSPSDK-shaped ELF32 whose PT_MIPS_ABIFLAGS record matches the PSP profile.
- * Optionally declare a section-header table beyond the captured file.
- */
 const pspElfBytes = ({ sectionHeadersBeyondEof = false } = {}): Buffer => {
   const abiOffset = 8192;
   const bytes = Buffer.alloc(abiOffset + 24);
@@ -466,15 +445,14 @@ const pspElfBytes = ({ sectionHeadersBeyondEof = false } = {}): Buffer => {
   bytes.writeUInt16LE(32, 42);
   bytes.writeUInt16LE(1, 44);
   if (sectionHeadersBeyondEof) {
-    bytes.writeUInt32LE(bytes.length + 64, 32); // e_shoff
-    bytes.writeUInt16LE(40, 46); // e_shentsize
-    bytes.writeUInt16LE(2, 48); // e_shnum
+    bytes.writeUInt32LE(bytes.length + 64, 32);
+    bytes.writeUInt16LE(40, 46);
+    bytes.writeUInt16LE(2, 48);
   }
   bytes.writeUInt32LE(0x70000003, 52);
   bytes.writeUInt32LE(abiOffset, 56);
   bytes.writeUInt32LE(24, 68);
   bytes.writeUInt32LE(24, 72);
-  // GNU readelf -x .MIPS.abiflags, not bytes generated by REA.
   bytes.set(
     Buffer.from("000002000101000200000000000000000100000000000000", "hex"),
     abiOffset,
@@ -559,9 +537,8 @@ describe.skipIf(process.platform === "win32")(
           "unsupported",
         );
         const result = await provider.resolveAnalysisProfile(altered);
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Invalid ABI was admitted");
-        expect(result.error._tag).toBe("AnalysisUnsupportedTargetError");
+        expect(result.error._tag).toBe("AnalysisTargetFailureError");
         expect(result.error.message).toContain(
           "separate MIPS ABI flags record",
         );
@@ -585,9 +562,8 @@ describe.skipIf(process.platform === "win32")(
           },
         };
         const result = await provider.resolveAnalysisProfile(altered);
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Missing ABI was inferred");
-        expect(result.error._tag).toBe("AnalysisUnsupportedTargetError");
+        expect(result.error._tag).toBe("AnalysisTargetFailureError");
         expect(result.error.message).toContain(
           "inspected separate MIPS ABI flags record",
         );
@@ -686,36 +662,27 @@ describe.skipIf(process.platform === "win32")(
     it.each([
       {
         form: "escaped key and value with colon separator",
-        properties: "n\\u0061me : ghidra-allegrex\nver\\u0073ion=12.1.3\n",
+        properties: `n\\u0061me : ghidra-allegrex\nver\\u0073ion=${INSTALL_VERSION}\n`,
       },
       {
         form: "continued key and value lines",
-        properties: "name=ghidra-\\\n allegrex\nversion=12.1.\\\n 3\n",
+        properties: `name=ghidra-\\\n allegrex\nversion=${INSTALL_VERSION.slice(0, -1)}\\\n ${INSTALL_VERSION.slice(-1)}\n`,
       },
       {
         form: "duplicate keys use the last value",
-        properties:
-          "name=wrong\nname=ghidra-allegrex\nversion=12.1.4\nversion=12.1.3\n",
+        properties: `name=wrong\nname=ghidra-allegrex\nversion=12.1.4\nversion=${INSTALL_VERSION}\n`,
       },
     ])(
       "accepts Java Properties $form and hashes raw bytes",
       async ({ properties }) => {
         const { root } = await installation();
-        const canonical = await inspectGhidraPspExtension(
-          root,
-          "12.1.3",
-          new ArtifactResourceScope(),
-        );
+        const canonical = await inspectExtension(root);
         const latin1Properties = Buffer.from(
           `${properties}author=caf\u00e9\n`,
           "latin1",
         );
         await writeFile(join(root, "extension.properties"), latin1Properties);
-        const extension = await inspectGhidraPspExtension(
-          root,
-          "12.1.3",
-          new ArtifactResourceScope(),
-        );
+        const extension = await inspectExtension(root);
         expect(extension.id).toBe("ghidra-allegrex");
         expect(extension.sha256).not.toBe(canonical.sha256);
       },
@@ -751,7 +718,6 @@ describe.skipIf(process.platform === "win32")(
           const result = await provider.resolveAnalysisProfile(target, {
             signal: controller.signal,
           });
-          expect(result.ok).toBe(false);
           if (result.ok) throw new Error("Failed read admitted");
           expect(result.error._tag).toBe("AnalysisCapabilityUnavailableError");
           expect(result.error.message).toContain(readFailure.message);
@@ -791,7 +757,6 @@ describe.skipIf(process.platform === "win32")(
           const result = await provider.resolveAnalysisProfile(target, {
             signal: controller.signal,
           });
-          expect(result.ok).toBe(false);
           if (result.ok) throw new Error("Cancelled inspection admitted");
           expect(result.error._tag).toBe("AnalysisCancelledError");
           expect(result.error.cause).toBe(reason);
@@ -825,7 +790,6 @@ describe.skipIf(process.platform === "win32")(
       const result = await provider.resolveAnalysisProfile(target, {
         signal: controller.signal,
       });
-      expect(result.ok).toBe(false);
       if (result.ok) throw new Error("Failed directory admitted");
       expect(result.error._tag).toBe("AnalysisCapabilityUnavailableError");
       expect(result.error.message).toContain(readFailure.message);
@@ -846,11 +810,7 @@ describe.skipIf(process.platform === "win32")(
   () => {
     it("keeps the launch inspection failure through client finalization and retries its exact descriptor", async () => {
       const { directory, root } = await installation();
-      const extension = await inspectGhidraPspExtension(
-        root,
-        "12.1.3",
-        new ArtifactResourceScope(),
-      );
+      const extension = await inspectExtension(root);
       const controller = new AbortController();
       const readFailure = new Error(
         "controlled launch inspection read failure",
@@ -874,7 +834,7 @@ describe.skipIf(process.platform === "win32")(
       const launcher = new GhidraHeadlessLauncher({
         environment: {},
         analyzeHeadlessPath: join(directory, "support/analyzeHeadless"),
-        configurationDirectoryName: "ghidra_12.1.3_PUBLIC",
+        configurationDirectoryName: `ghidra_${INSTALL_VERSION}_PUBLIC`,
         bridgeScriptPath: "/packaged/ReaGhidraBridge.java",
         pspExtension: extension,
         spawnProcess: spawn,
@@ -887,12 +847,11 @@ describe.skipIf(process.platform === "win32")(
         targetSha256: createHash("sha256")
           .update("synthetic target")
           .digest("hex"),
-        providerVersion: "12.1.3",
+        providerVersion: INSTALL_VERSION,
         profileDigest: "b".repeat(64),
       });
       try {
         const result = await client.start(controller.signal);
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Failed PSP inspection started");
         expect(result.error.kind).toBe("start");
         expect(result.error.cleanupFailure?.cleanupIncomplete).toBe(true);
@@ -900,7 +859,7 @@ describe.skipIf(process.platform === "win32")(
           "Ghidra headless launch failed",
         );
         expect(spawn).not.toHaveBeenCalled();
-        expect(closes).toBe(2); // Inspection close, then client rollback.
+        expect(closes).toBe(2);
         allowClose = true;
         await client.close();
         expect(closes).toBe(3);
@@ -938,11 +897,7 @@ describe.skipIf(process.platform === "win32")(
         hash.update(JSON.stringify([path, bytes.length]));
         hash.update(bytes);
       }
-      const extension = await inspectGhidraPspExtension(
-        root,
-        "12.1.3",
-        new ArtifactResourceScope(),
-      );
+      const extension = await inspectExtension(root);
       expect(extension.sha256).toBe(hash.digest("hex"));
     });
 
@@ -970,7 +925,6 @@ describe.skipIf(process.platform === "win32")(
           });
         };
         const result = await provider.resolveAnalysisProfile(target);
-        expect(result.ok).toBe(false);
         if (result.ok) throw new Error("Changed file admitted");
         expect(result.error).toMatchObject({
           diagnostics: {
@@ -989,14 +943,8 @@ describe.skipIf(process.platform === "win32")(
 
     it("joins active final close before provider cleanup retries the same descriptor", async () => {
       const { root, provider } = await installation();
-      let markClosing: (() => void) | undefined;
-      let releaseClose: (() => void) | undefined;
-      const closing = new Promise<void>((resolve) => {
-        markClosing = resolve;
-      });
-      const finishClose = new Promise<void>((resolve) => {
-        releaseClose = resolve;
-      });
+      const closing = createDeferred<void>();
+      const finishClose = createDeferred<void>();
       let closes = 0;
       controls.file = (handle, path) => {
         if (path !== join(root, "Module.manifest")) return;
@@ -1005,15 +953,15 @@ describe.skipIf(process.platform === "win32")(
         vi.spyOn(handle, "close").mockImplementation(async () => {
           closes++;
           if (closes === 1) {
-            markClosing?.();
-            await finishClose;
+            closing.resolve();
+            await finishClose.promise;
             throw new Error("controlled active close rejection");
           }
           await close();
         });
       };
       const inspecting = provider.resolveAnalysisProfile(target);
-      await closing;
+      await closing.promise;
       let cleanupSettled = false;
       const cleaning = provider.closeOwnedResources().then((result) => {
         cleanupSettled = true;
@@ -1023,7 +971,7 @@ describe.skipIf(process.platform === "win32")(
         await Promise.resolve();
         expect(cleanupSettled).toBe(false);
         expect(closes).toBe(1);
-        releaseClose?.();
+        finishClose.resolve();
         const result = await inspecting;
         expect(result.ok).toBe(false);
         expect((await cleaning).ok).toBe(true);
@@ -1032,7 +980,7 @@ describe.skipIf(process.platform === "win32")(
         expect(closes).toBe(2);
         expect(provider.hasPendingOwnedResources()).toBe(false);
       } finally {
-        releaseClose?.();
+        finishClose.resolve();
         await cleaning;
         await provider.closeOwnedResources();
       }
@@ -1089,7 +1037,6 @@ describe.skipIf(process.platform === "win32")(
                   providerId: "ghidra",
                   signal: controller.signal,
                 });
-          expect(result.ok).toBe(false);
           if (result.ok) throw new Error("Failed profile admitted");
           expect(result.error._tag).toBe("AnalysisCapabilityUnavailableError");
           expect(result.error.message).toContain(readFailure.message);

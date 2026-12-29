@@ -4,11 +4,10 @@ import {
   withoutPackageRunnerIdentity,
 } from "./application/ClientRegistrationIdentity.js";
 import { UpdateCommandRunner } from "./application/UpdateCommandRunner.js";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createTestTempDirectory } from "../tests/fixtures/temporaryDirectory.js";
 
 import { createDoctorHostFixture } from "./application/Doctor.fixture.js";
 import * as macHopperInstaller from "./application/MacHopper.js";
@@ -47,7 +46,7 @@ it.each([undefined, "/caller/tools with spaces/ilspycmd"])(
 );
 
 it("plans setup and uninstall against selected home and client overrides", async () => {
-  const root = await mkdtemp(join(tmpdir(), "rea-selected-setup-"));
+  const root = await createTestTempDirectory("rea-selected-setup-");
   const environment = {
     HOME: join(root, "selected-home"),
     USERPROFILE: join(root, "selected-home"),
@@ -57,50 +56,47 @@ it("plans setup and uninstall against selected home and client overrides", async
   vi.stubEnv("HOME", join(root, "ambient-home"));
   vi.stubEnv("CODEX_HOME", join(root, "ambient-codex"));
   vi.stubEnv("npm_command", "other");
-  try {
-    const doctor = createDoctorHostFixture({ homeDirectory: environment.HOME });
-    const host = systemSetupHost(doctor, environment);
-    const result = await runSetup(
-      {
-        ...options(false),
-        dryRun: true,
-        clientIds: ["codex"],
-        installSkill: true,
-      },
-      host,
-    );
-    expect(result.status).toBe("planned");
-    expect(result.plannedActions).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: "configure_client:codex",
-          target: join(environment.CODEX_HOME, "config.toml"),
-        }),
-        expect.objectContaining({
-          id: "install_skill",
-          target: join(
-            environment.HOME,
-            ".agents/skills",
-            PRODUCT_IDENTITY.skillName,
-          ),
-        }),
-      ]),
-    );
-    expect(host.registrationCommand).toEqual(
-      currentClientRegistrationCommand({ platform: "win32", environment }),
-    );
-    const clients = await systemUninstallHost(
-      environment.HOME,
-      undefined,
-      environment,
-    ).clients();
-    expect(clients.find(({ name }) => name === "codex")?.configPath).toBe(
-      join(environment.CODEX_HOME, "config.toml"),
-    );
-    expect(JSON.stringify(result)).not.toContain("ambient-");
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+  const doctor = createDoctorHostFixture({ homeDirectory: environment.HOME });
+  const host = systemSetupHost(doctor, environment);
+  const result = await runSetup(
+    {
+      ...options(false),
+      dryRun: true,
+      clientIds: ["codex"],
+      installSkill: true,
+    },
+    host,
+  );
+  expect(result.status).toBe("planned");
+  expect(result.plannedActions).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: "configure_client:codex",
+        target: join(environment.CODEX_HOME, "config.toml"),
+      }),
+      expect.objectContaining({
+        id: "install_skill",
+        target: join(
+          environment.HOME,
+          ".agents/skills",
+          PRODUCT_IDENTITY.skillName,
+        ),
+      }),
+    ]),
+  );
+  expect(host.registrationCommand).toEqual(
+    currentClientRegistrationCommand({ platform: "win32", environment }),
+  );
+  const clients = await systemUninstallHost(
+    environment.HOME,
+    undefined,
+    environment,
+    doctor.platform,
+  ).clients();
+  expect(clients.find(({ name }) => name === "codex")?.configPath).toBe(
+    join(environment.CODEX_HOME, "config.toml"),
+  );
+  expect(JSON.stringify(result)).not.toContain("ambient-");
 });
 
 it("composes provider diagnostics from selected configuration rather than ambient configuration", async () => {
@@ -110,7 +106,7 @@ it("composes provider diagnostics from selected configuration rather than ambien
     GHIDRA_INSTALL_DIR: "/selected/ghidra",
     REA_IDA_MCP_CONFIG: "/selected/ida.json",
   });
-  const inspections = await host.providerInspections?.();
+  const inspections = await host.providerInspections?.([]);
   expect(inspections?.find(({ id }) => id === "ghidra")?.configured).toBe(true);
   expect(JSON.stringify(inspections)).toContain("/selected/ghidra");
   expect(JSON.stringify(inspections)).toContain("/selected/ida.json");
@@ -141,13 +137,16 @@ it("includes the macOS Hopper installer diagnostic in setup remediation", async 
     if (result.status !== "failed") throw new Error("expected setup failure");
     expect(result.remediation).not.toContain("\u001b");
   } finally {
-    await host.close?.();
-    install.mockRestore();
+    try {
+      await host.close?.();
+    } finally {
+      install.mockRestore();
+    }
   }
 });
 
 it("preserves a validated selected JEB endpoint in setup registrations without claiming live readiness", async () => {
-  const root = await mkdtemp(join(tmpdir(), "rea-jeb-setup-"));
+  const root = await createTestTempDirectory("rea-jeb-setup-");
   const endpoint = "http://127.0.0.1:8425/mcp/";
   const ambientEndpoint = "http://127.0.0.1:8426/mcp";
   vi.stubEnv("REA_JEB_MCP_URL", ambientEndpoint);
@@ -182,7 +181,49 @@ it("preserves a validated selected JEB endpoint in setup registrations without c
     );
   } finally {
     vi.unstubAllEnvs();
-    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("forwards selected REA_GHIDRA_DIAGNOSTICS_DIR into setup registrations instead of ambient environment", async () => {
+  const root = await createTestTempDirectory("rea-ghidra-diagnostics-setup-");
+  const diagnosticsDir = join(root, "diagnostics");
+  const ambientDiagnosticsDir = join(root, "ambient-diagnostics");
+  vi.stubEnv("REA_GHIDRA_DIAGNOSTICS_DIR", ambientDiagnosticsDir);
+  try {
+    const environment = {
+      HOME: root,
+      USERPROFILE: root,
+      CODEX_HOME: join(root, "codex"),
+      REA_GHIDRA_DIAGNOSTICS_DIR: diagnosticsDir,
+    };
+    const doctorHost = createSystemDoctorHost(environment);
+    const setupHost = systemSetupHost(doctorHost, environment);
+    try {
+      const state = await setupHost.initialSetupState();
+      expect(state.providerEnvironment).toHaveProperty(
+        "REA_GHIDRA_DIAGNOSTICS_DIR",
+        diagnosticsDir,
+      );
+      const planned = await runSetup(
+        {
+          ...options(false),
+          dryRun: true,
+          clientIds: ["codex"],
+          installSkill: false,
+        },
+        setupHost,
+      );
+      expect(planned.status).toBe("planned");
+      const serialized = JSON.stringify(planned.plannedActions);
+      expect(serialized).toContain(JSON.stringify(diagnosticsDir).slice(1, -1));
+      expect(serialized).not.toContain(
+        JSON.stringify(ambientDiagnosticsDir).slice(1, -1),
+      );
+    } finally {
+      await setupHost.close?.();
+    }
+  } finally {
+    vi.unstubAllEnvs();
   }
 });
 
@@ -193,8 +234,9 @@ it.each([
       REA_ANALYSIS_PROVIDER: "auto",
       REA_BRIDGE_MAX_REQUEST_BYTES: "33554432",
       REA_GHIDRA_STARTUP_TIMEOUT_MS: "2700000",
+      REA_GHIDRA_DIAGNOSTICS_DIR: "/tmp/ghidra-diagnostics",
       REA_HOPPER_STARTUP_TIMEOUT_MS: "120000",
-      REA_MCP_INPUT_SCHEMA_PROFILE: "full",
+      REA_MCP_INPUT_SCHEMA_PROFILE: "compact",
       REA_MCP_TOOL_CATALOG_PROFILE: "hot-cold",
       REA_CAPTURE_DECODER_OLD_GENERATION_MIB: "256",
       REA_REGEX_MATCHING_DEADLINE_MS: "10000",
@@ -221,7 +263,6 @@ it.each([
   async ({ environment, providerConfigured, installHopper }) => {
     const doctorHost = createDoctorHostFixture({
       platform: "darwin",
-      validTarget: () => Promise.resolve(false),
       executable: () => Promise.resolve(false),
     });
     const setupHost = systemSetupHost(doctorHost, {
@@ -237,8 +278,9 @@ it.each([
           REA_ANALYSIS_PROVIDER: "auto",
           REA_BRIDGE_MAX_REQUEST_BYTES: "33554432",
           REA_GHIDRA_STARTUP_TIMEOUT_MS: "2700000",
+          REA_GHIDRA_DIAGNOSTICS_DIR: "/tmp/ghidra-diagnostics",
           REA_HOPPER_STARTUP_TIMEOUT_MS: "120000",
-          REA_MCP_INPUT_SCHEMA_PROFILE: "full",
+          REA_MCP_INPUT_SCHEMA_PROFILE: "compact",
           REA_MCP_TOOL_CATALOG_PROFILE: "hot-cold",
           REA_CAPTURE_DECODER_OLD_GENERATION_MIB: "256",
           REA_REGEX_MATCHING_DEADLINE_MS: "10000",
@@ -263,6 +305,9 @@ it.each([
         );
         expect(initial.providerEnvironment).not.toHaveProperty(
           "REA_MCP_INITIALIZE_BUDGET_MS",
+        );
+        expect(initial.providerEnvironment).not.toHaveProperty(
+          "REA_GHIDRA_DIAGNOSTICS_DIR",
         );
       }
       const discovery = await discoverSetupState({
@@ -298,7 +343,6 @@ it.each([
 ] as const)(
   "registers the $runner launcher from a Windows CLI environment snapshot",
   ({ userAgent, runner }) => {
-    // The CLI snapshot canonicalizes Windows variable names to upper case.
     const environment = snapshotEnvironment(
       { npm_command: "exec", npm_config_user_agent: userAgent },
       "win32",
@@ -332,9 +376,6 @@ it.each([
 ] as const)(
   "installs Linux Hopper from the selected doctor host's $architecture classification",
   async ({ architecture, hopperSetupSupported, code, downloads }) => {
-    // Installation must follow the doctor host's facts, never the ambient
-    // os-release and process.arch. A refused download keeps the supported case
-    // from writing or invoking a package manager.
     const fetch = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValue(new Response(null, { status: 403 }));

@@ -5,14 +5,14 @@ import { join } from "node:path";
 
 import { afterEach, expect, it as test, onTestFinished, vi } from "vitest";
 
+import { createDeferred } from "../../../fixtures/deferred.js";
 import { inspectKunaInstallationOwned as inspectKunaInstallation } from "./kunaResourceScope.js";
 import { KunaProjectCache } from "../../../../src/kuna/KunaProjectCache.js";
 import type { KunaExportStatus } from "../../../../src/kuna/KunaProjectExport.js";
 import { createTestTempDirectory } from "../../../fixtures/temporaryDirectory.js";
 import { fakeKunaCalls, writeFakeKuna } from "./fakeKuna.js";
+import { withKunaProjectDeadline } from "./kunaProjectRequest.js";
 
-// Reproduce concurrent eviction's shared directory snapshot while retaining
-// real exports, publication, hashing and file removal underneath it.
 const listing = vi.hoisted(() => ({
   directory: "",
   names: [] as string[],
@@ -60,14 +60,6 @@ afterEach(() => {
 
 const it = test.skipIf(process.platform === "win32");
 
-const barrier = () => {
-  let release = () => {};
-  const promise = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  return { promise, release };
-};
-
 const fixture = async (maxBytes = 64 * 1024 ** 2) => {
   const root = await createTestTempDirectory("rea-kuna-concurrency-");
   const kuna = await writeFakeKuna(root, {
@@ -108,34 +100,29 @@ it.each([true, false])(
       await vi.importActual<typeof import("node:fs/promises")>(
         "node:fs/promises",
       );
-    let releaseListing = () => {};
-    const gate = new Promise<void>((resolve) => {
-      releaseListing = resolve;
-    });
+    const gate = createDeferred<void>();
     listing.directory = join(cacheRoot, "projects");
-    listing.gate = gate;
+    listing.gate = gate.promise;
     const releases: (() => void)[] = [];
     const inputs = await Promise.all([request("first"), request("second")]);
     const builds = inputs.map(async (input) => {
-      const result = await cache.build(input);
+      const result = await cache.build(withKunaProjectDeadline(input));
       if (!result.ok) throw result.error;
       if (pin) releases.push(cache.pin(result.value.key));
       return result.value;
     });
     onTestFinished(async () => {
-      releaseListing();
+      gate.resolve();
       await Promise.allSettled(builds);
       for (const release of releases) release();
       const closed = await cache.close();
       if (!closed.ok) throw closed.error;
     });
     await expect
-      .poll(() => actual.readdir(listing.directory).catch(() => []), {
-        timeout: 10_000,
-      })
+      .poll(() => actual.readdir(listing.directory).catch(() => []))
       .toHaveLength(2);
     listing.names = await actual.readdir(listing.directory);
-    releaseListing();
+    gate.resolve();
     const projects = await Promise.all(builds);
     if (!pin) {
       expect(await cache.close()).toEqual({ ok: true, value: null });
@@ -158,13 +145,15 @@ it.each(["decompiling", "sealing"] as const)(
   async (phase) => {
     const { kuna, cache, request, cacheRoot } = await fixture();
     const input = await request("program");
-    const result = await cache.build({
-      ...input,
-      onStatus: (status) => {
-        if (status.phase === phase)
-          appendFileSync(kuna, "\n// installation replaced\n");
-      },
-    });
+    const result = await cache.build(
+      withKunaProjectDeadline({
+        ...input,
+        onStatus: (status) => {
+          if (status.phase === phase)
+            appendFileSync(kuna, "\n// installation replaced\n");
+        },
+      }),
+    );
     expect(result).toMatchObject({
       ok: false,
       error: {
@@ -186,10 +175,10 @@ it("protects a cache request that arrives after an eviction snapshot starts", as
       "node:fs/promises",
     );
   const firstInput = await request("first");
-  const first = await cache.build(firstInput);
+  const first = await cache.build(withKunaProjectDeadline(firstInput));
   if (!first.ok) throw first.error;
-  const snapshot = barrier();
-  const touch = barrier();
+  const snapshot = createDeferred<void>();
+  const touch = createDeferred<void>();
   listing.directory = join(cacheRoot, "projects");
   listing.gate = snapshot.promise;
   listing.touchPath = join(listing.directory, first.value.key);
@@ -201,23 +190,25 @@ it("protects a cache request that arrives after an eviction snapshot starts", as
     releases.push(cache.pin(result.value.key));
     return result.value;
   };
-  const second = pinResult(cache.build(await request("second")));
+  const second = pinResult(
+    cache.build(withKunaProjectDeadline(await request("second"))),
+  );
   let warm: ReturnType<typeof pinResult> | undefined;
   onTestFinished(async () => {
-    snapshot.release();
-    touch.release();
+    snapshot.resolve();
+    touch.resolve();
     await Promise.allSettled(warm === undefined ? [second] : [second, warm]);
     for (const release of releases) release();
     const closed = await cache.close();
     if (!closed.ok) throw closed.error;
   });
   await expect.poll(() => listing.arrived).toBe(1);
-  warm = pinResult(cache.build(firstInput));
+  warm = pinResult(cache.build(withKunaProjectDeadline(firstInput)));
   await expect.poll(() => listing.touched).toBe(true);
   listing.names = await actual.readdir(listing.directory);
-  snapshot.release();
+  snapshot.resolve();
   await second;
-  touch.release();
+  touch.resolve();
   const reused = await warm;
   expect(
     await readFile(
@@ -231,13 +222,18 @@ it("keeps a shared progress callback registered for the remaining waiter", async
   const { kuna, cache, request } = await fixture();
   const input = await request("program");
   const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
+  });
   const statuses: KunaExportStatus[] = [];
   const onStatus = (status: KunaExportStatus) => {
     statuses.push(status);
     if (status.phase === "decompiling") controller.abort();
   };
-  const first = cache.build({ ...input, signal: controller.signal, onStatus });
-  const second = cache.build({ ...input, onStatus });
+  const first = cache.build(
+    withKunaProjectDeadline({ ...input, signal: controller.signal, onStatus }),
+  );
+  const second = cache.build(withKunaProjectDeadline({ ...input, onStatus }));
   expect(await first).toMatchObject({
     ok: false,
     error: { _tag: "AnalysisCancelledError" },
@@ -256,13 +252,15 @@ it("keeps a shared progress callback registered for the remaining waiter", async
 it("lets a joining request cancel from the status replayed to it", async () => {
   const { cache, request } = await fixture();
   const input = await request("program");
-  const decompiling = barrier();
-  const first = cache.build({
-    ...input,
-    onStatus: (status) => {
-      if (status.phase === "decompiling") decompiling.release();
-    },
-  });
+  const decompiling = createDeferred<void>();
+  const first = cache.build(
+    withKunaProjectDeadline({
+      ...input,
+      onStatus: (status) => {
+        if (status.phase === "decompiling") decompiling.resolve();
+      },
+    }),
+  );
   let firstSettled = false;
   void first.then(() => {
     firstSettled = true;
@@ -270,21 +268,25 @@ it("lets a joining request cancel from the status replayed to it", async () => {
   await decompiling.promise;
 
   const leaving = new AbortController();
-  const replayed: KunaExportStatus[] = [];
-  const second = await cache.build({
-    ...input,
-    signal: leaving.signal,
-    onStatus: (status) => {
-      replayed.push(status);
-      leaving.abort();
-    },
+  leaving.signal.addEventListener("abort", (event) => {
+    event.stopImmediatePropagation();
   });
+  const replayed: KunaExportStatus[] = [];
+  const second = await cache.build(
+    withKunaProjectDeadline({
+      ...input,
+      signal: leaving.signal,
+      onStatus: (status) => {
+        replayed.push(status);
+        leaving.abort();
+      },
+    }),
+  );
   expect(replayed.map(({ phase }) => phase)).toEqual(["decompiling"]);
   expect(second).toMatchObject({
     ok: false,
     error: { _tag: "AnalysisCancelledError" },
   });
-  // The second request left without waiting for, or stopping, the first.
   expect(firstSettled).toBe(false);
   expect((await first).ok).toBe(true);
   expect(await cache.close()).toEqual({ ok: true, value: null });

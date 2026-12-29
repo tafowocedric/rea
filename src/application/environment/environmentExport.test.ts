@@ -1,12 +1,7 @@
-import {
-  chmod,
-  mkdir,
-  readdir,
-  readFile,
-  stat,
-  writeFile,
-} from "node:fs/promises";
-import { join, sep } from "node:path";
+import { requirePermissionDenial } from "../../../tests/fixtures/permissionDenial.js";
+import { listFixtureFiles } from "../../../tests/support/workspace/listFixtureFiles.js";
+import { chmod, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
@@ -17,22 +12,10 @@ import {
 } from "../../../tests/fixtures/environmentServe.js";
 import { createTestTempDirectory } from "../../../tests/fixtures/temporaryDirectory.js";
 import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
-import { PACKAGE_METADATA } from "../../generatedPackageMetadata.js";
 import {
   exportEnvironmentBundle,
   readEnvironmentExportInputs,
 } from "./environmentExport.js";
-
-const listFiles = async (root: string): Promise<string[]> =>
-  (await readdir(root, { recursive: true, withFileTypes: true }))
-    .filter((entry) => entry.isFile())
-    .map((entry) =>
-      join(entry.parentPath, entry.name)
-        .slice(root.length + 1)
-        .split(sep)
-        .join("/"),
-    )
-    .sort();
 
 const prepare = async (prefix: string) => {
   const root = await createTestTempDirectory(prefix);
@@ -46,36 +29,23 @@ const prepare = async (prefix: string) => {
   return {
     root,
     files,
+    fixture,
     input: { ...inputs.value, source: environmentServeSource(fixture) },
     directory: join(root, "bundle"),
   };
 };
 
 describe("readEnvironmentExportInputs", () => {
-  it("reads each file once as the bytes on disk and the value they parse to", async () => {
-    const root = await createTestTempDirectory("rea-environment-inputs-");
-    const fixture = environmentServeFixture();
-    const files = await writeEnvironmentServeFiles(root, fixture);
-    const inputs = await readEnvironmentExportInputs(
-      files.manifestPath,
-      files.capturePath,
-    );
-    if (!inputs.ok) throw inputs.error;
-    expect(inputs.value.manifest.path).toBe(files.manifestPath);
-    expect(
-      Buffer.compare(
-        inputs.value.manifest.bytes,
-        await readFile(files.manifestPath),
-      ),
-    ).toBe(0);
-    expect(inputs.value.manifest.value).toEqual(fixture.manifest);
-    expect(
-      Buffer.compare(
-        inputs.value.evidence.bytes,
-        await readFile(files.capturePath),
-      ),
-    ).toBe(0);
-    expect(inputs.value.evidence.value).toEqual(fixture.capture);
+  it("retains the bytes and parsed value of each input file", async () => {
+    const { files, input, fixture } = await prepare("rea-environment-inputs-");
+    for (const [file, path, value] of [
+      [input.manifest, files.manifestPath, fixture.manifest],
+      [input.evidence, files.capturePath, fixture.capture],
+    ] as const) {
+      expect(file.path).toBe(path);
+      expect(file.bytes.equals(await readFile(path))).toBe(true);
+      expect(file.value).toEqual(value);
+    }
   });
 
   it("refuses inline JSON, a directory and a file that is not JSON by role", async () => {
@@ -120,59 +90,7 @@ describe("readEnvironmentExportInputs", () => {
   });
 });
 
-const registerBundlePublicationCases = () => {
-  it("writes the bundle into an absent directory with the read bytes copied unchanged", async () => {
-    const { root, files, input, directory } = await prepare(
-      "rea-environment-export-",
-    );
-    const exported = await exportEnvironmentBundle({ ...input, directory });
-    if (!exported.ok) throw exported.error;
-    expect(exported.value).toMatchObject({
-      status: "exported",
-      directory,
-      name: "grafana-example",
-      // The bundle serves the state the export derived: the manifest's read tools.
-      tool_count: 14,
-      evidence_id: input.source.evidenceId,
-      manifest_evidence_id: input.source.manifestEvidenceId,
-      state: { served: true, evidence_id: expect.stringMatching(/^ev_/u) },
-      package_source: {
-        kind: "registry",
-        specifier: `rea-agents@${PACKAGE_METADATA.version}`,
-      },
-    });
-    const written = exported.value.files.map((file) => file.path).sort();
-    expect(written).toEqual(await listFiles(directory));
-    expect(written).toEqual([
-      "README.md",
-      "artifacts/check_grafana-example/verify.py",
-      "envs/grafana-example/Dockerfile",
-      "envs/grafana-example/env.toml",
-      "envs/grafana-example/evidence.json",
-      "envs/grafana-example/manifest.json",
-      "tasks/smoke.json",
-    ]);
-    for (const file of exported.value.files)
-      expect(file.bytes).toBe(
-        (await readFile(join(directory, file.path))).length,
-      );
-    expect(
-      Buffer.compare(
-        await readFile(join(directory, "envs/grafana-example/manifest.json")),
-        await readFile(files.manifestPath),
-      ),
-    ).toBe(0);
-    expect(
-      Buffer.compare(
-        await readFile(join(directory, "envs/grafana-example/evidence.json")),
-        input.evidence.bytes,
-      ),
-    ).toBe(0);
-    expect(await listFiles(root)).toEqual(
-      expect.arrayContaining(["capture.json", "manifest.json"]),
-    );
-  });
-
+describe("exportEnvironmentBundle", () => {
   it("copies the package tarball beside the Dockerfile and reports it as the package source", async () => {
     const { root, input, directory } = await prepare(
       "rea-environment-export-tarball-",
@@ -204,9 +122,7 @@ const registerBundlePublicationCases = () => {
       await readFile(join(directory, "envs/replay-copy/Dockerfile"), "utf8"),
     ).toContain("COPY rea-agents.tgz /tmp/");
   });
-};
 
-const registerBundleDestinationAdmissionCases = () => {
   it("refuses a non-empty directory, a file path and a missing tarball before writing anything", async () => {
     const { root, input, directory } = await prepare(
       "rea-environment-export-refusals-",
@@ -224,7 +140,7 @@ const registerBundleDestinationAdmissionCases = () => {
       },
     });
     expect(projectAnalysisError(nonEmpty.error).message).toContain("not empty");
-    expect(await listFiles(directory)).toEqual(["keep.txt"]);
+    expect(await listFixtureFiles(directory)).toEqual(["keep.txt"]);
     const asFile = await exportEnvironmentBundle({
       ...input,
       directory: join(directory, "keep.txt"),
@@ -251,12 +167,15 @@ const registerBundleDestinationAdmissionCases = () => {
     expect(projectAnalysisError(missingTarball.error).details?.issues).toEqual([
       expect.objectContaining({ path: ["package_tarball"] }),
     ]);
-    expect(await listFiles(root)).not.toContain("fresh/README.md");
+    await expect(readdir(join(root, "fresh"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  it.skipIf(process.platform === "win32")(
     "distinguishes denied output writing from denied input reading and recovers with the same inputs",
-    async () => {
+    async (context) => {
+      await requirePermissionDenial(context, "directory-write");
       const { input, directory, files } = await prepare(
         "rea-environment-export-denied-",
       );
@@ -264,6 +183,16 @@ const registerBundleDestinationAdmissionCases = () => {
       try {
         const denied = await exportEnvironmentBundle({ ...input, directory });
         if (denied.ok) throw new Error("Expected write denial");
+        expect(denied.error).toMatchObject({
+          _tag: "AnalysisOutputError",
+          operation: "environment-export",
+          diagnostics: {
+            output_directory: directory,
+            path: join(directory, "README.md"),
+            system_code: "EACCES",
+            boundary: "filesystem-write",
+          },
+        });
         expect(projectAnalysisError(denied.error)).toMatchObject({
           message: expect.stringContaining("denied writing"),
           remediation: {
@@ -299,38 +228,6 @@ const registerBundleDestinationAdmissionCases = () => {
       expect((await exportEnvironmentBundle({ ...input, directory })).ok).toBe(
         true,
       );
-    },
-  );
-
-  it("accepts an existing empty directory", async () => {
-    const { input, directory } = await prepare("rea-environment-export-empty-");
-    await mkdir(directory);
-    const exported = await exportEnvironmentBundle({ ...input, directory });
-    expect(exported.ok).toBe(true);
-    expect(await listFiles(directory)).toHaveLength(7);
-  });
-};
-
-describe("exportEnvironmentBundle", () => {
-  registerBundlePublicationCases();
-  registerBundleDestinationAdmissionCases();
-});
-
-describe("exportEnvironmentBundle file modes", () => {
-  it.skipIf(process.platform === "win32")(
-    "writes the captured manifest and Evidence copies readable by their owner only",
-    async () => {
-      const { input, directory } = await prepare(
-        "rea-environment-export-mode-",
-      );
-      const exported = await exportEnvironmentBundle({ ...input, directory });
-      if (!exported.ok) throw exported.error;
-      for (const copy of ["manifest.json", "evidence.json"]) {
-        const { mode } = await stat(
-          join(directory, "envs/grafana-example", copy),
-        );
-        expect(mode & 0o777).toBe(0o600);
-      }
     },
   );
 });

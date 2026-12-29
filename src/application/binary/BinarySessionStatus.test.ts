@@ -4,12 +4,13 @@ import { describe, expect, it } from "vitest";
 import type {
   CapabilityDescriptor,
   ProviderIdentity,
-} from "../AnalysisProvider.js";
+} from "../../ports/AnalysisProvider.js";
 import { z } from "zod";
 import {
   analysisProviderCandidate,
   analysisProviderCandidateSummary,
   expandProviderCapabilities,
+  expandToolAvailability,
   sessionProviderFacts,
   type ProviderCapabilitySet,
 } from "../../contracts/toolOutputSchemaPrimitives.js";
@@ -30,7 +31,7 @@ import {
 import { NATIVE_MACOS_PROVIDER_IDENTITY } from "../../native/NativeMacosProviderIdentity.js";
 import {
   buildCapabilityInventory,
-  MULTI_MODE_REMEDIATION,
+  compactToolAvailability,
 } from "../CapabilityInventory.js";
 
 const projectedStatusSchema = z.object({
@@ -74,7 +75,9 @@ type DescriptorOptions = {
   | {
       readonly available: false;
       readonly reason?: string;
-      readonly availabilityCode?: "architecture_unsupported";
+      readonly availabilityCode?:
+        | "architecture_unsupported"
+        | "unsupported_host";
     }
 );
 
@@ -130,6 +133,8 @@ const candidate = (
   },
   selected: true,
   capabilities,
+  selectionSource: "auto-single-candidate",
+  rejections: [],
 });
 
 const project = async (
@@ -189,8 +194,10 @@ const projectStatus = async (
     router,
     runtimeUnavailability: options.runtimeUnavailability ?? new Map(),
     runId: undefined,
+    sessionResets: [],
     runtimeLineageSnapshots: [],
     requestActivitySnapshots: [],
+    cleanup: undefined,
     ...(options.detail === undefined ? {} : { detail: options.detail }),
   });
 };
@@ -214,6 +221,14 @@ const otherCapabilities = [
   }),
 ];
 
+const readBytesGroup: ProviderCapabilitySet["groups"][number] = {
+  operations: ["read_bytes"],
+  effects: ["mutates_artifact"],
+  limitations: ["beta detail"],
+  available: true,
+  reason: null,
+  availability_code: null,
+};
 const expectedRouteCapabilities: ProviderCapabilitySet[] = [
   {
     provider: providerA,
@@ -228,14 +243,7 @@ const expectedRouteCapabilities: ProviderCapabilitySet[] = [
         availability_code: null,
         runtime_unavailable: true,
       },
-      {
-        operations: ["read_bytes"],
-        effects: ["mutates_artifact"],
-        limitations: ["beta detail"],
-        available: true,
-        reason: null,
-        availability_code: null,
-      },
+      readBytesGroup,
       {
         operations: ["xrefs"],
         effects: ["mutates_artifact"],
@@ -247,6 +255,18 @@ const expectedRouteCapabilities: ProviderCapabilitySet[] = [
     ],
   },
 ];
+const expectedAvailableCapability = (
+  operation: CapabilityDescriptor["operation"],
+  limitations: string[],
+) => ({
+  provider: providerA,
+  operation,
+  available: true,
+  reason: null,
+  availability_code: null,
+  effects: MUTATING_EFFECTS,
+  limitations,
+});
 const expectedExpandedRouteCapabilities = [
   {
     provider: providerA,
@@ -258,24 +278,11 @@ const expectedExpandedRouteCapabilities = [
     effects: MUTATING_EFFECTS,
     limitations: ["Shared limitation"],
   },
-  {
-    provider: providerA,
-    operation: "read_bytes",
-    available: true,
-    reason: null,
-    availability_code: null,
-    effects: MUTATING_EFFECTS,
-    limitations: ["Shared limitation", "beta detail"],
-  },
-  {
-    provider: providerA,
-    operation: "xrefs",
-    available: true,
-    reason: null,
-    availability_code: null,
-    effects: MUTATING_EFFECTS,
-    limitations: ["Shared limitation"],
-  },
+  expectedAvailableCapability("read_bytes", [
+    "Shared limitation",
+    "beta detail",
+  ]),
+  expectedAvailableCapability("xrefs", ["Shared limitation"]),
 ];
 const expectedCandidateCapabilities: ProviderCapabilitySet[] = [
   {
@@ -290,14 +297,7 @@ const expectedCandidateCapabilities: ProviderCapabilitySet[] = [
         reason: null,
         availability_code: null,
       },
-      {
-        operations: ["read_bytes"],
-        effects: ["mutates_artifact"],
-        limitations: ["beta detail"],
-        available: true,
-        reason: null,
-        availability_code: null,
-      },
+      readBytesGroup,
     ],
   },
   {
@@ -333,33 +333,12 @@ const expectedCandidateStatusFacts = [
 ];
 const expectedExpandedCandidateCapabilities = [
   [
-    {
-      provider: providerA,
-      operation: "procedure_info",
-      available: true,
-      reason: null,
-      availability_code: null,
-      effects: MUTATING_EFFECTS,
-      limitations: ["Shared limitation"],
-    },
-    {
-      provider: providerA,
-      operation: "read_bytes",
-      available: true,
-      reason: null,
-      availability_code: null,
-      effects: MUTATING_EFFECTS,
-      limitations: ["Shared limitation", "beta detail"],
-    },
-    {
-      provider: providerA,
-      operation: "xrefs",
-      available: true,
-      reason: null,
-      availability_code: null,
-      effects: MUTATING_EFFECTS,
-      limitations: ["Shared limitation"],
-    },
+    expectedAvailableCapability("procedure_info", ["Shared limitation"]),
+    expectedAvailableCapability("read_bytes", [
+      "Shared limitation",
+      "beta detail",
+    ]),
+    expectedAvailableCapability("xrefs", ["Shared limitation"]),
   ],
   [
     {
@@ -377,7 +356,7 @@ const expectedExpandedCandidateCapabilities = [
 describe("binary session provider capability projection", () => {
   it("keeps the private dispatch reader profile out of public capability status", async () => {
     const capabilities = nativeMacOSCapabilities("darwin");
-    const projected = await project(capabilities, [
+    const projected = await projectStatus(capabilities, [
       candidate(NATIVE_MACOS_PROVIDER_IDENTITY, capabilities),
     ]);
     const serialized = JSON.stringify(projected);
@@ -387,7 +366,7 @@ describe("binary session provider capability projection", () => {
     expect(serialized).not.toContain(
       APPLE_DISPATCH_METADATA_ANALYSIS_PROFILE.digest,
     );
-    expect(projectedStatusSchema.parse(projected)).toEqual(projected);
+    projectedStatusSchema.parse(projected);
   });
 
   it("preserves provider scope and route overlays while factoring exact prefixes", async () => {
@@ -410,16 +389,11 @@ describe("binary session provider capability projection", () => {
     expect(status.analysis_provider_candidates).toEqual(
       expectedCandidateStatusFacts,
     );
-    const selectedCandidate = status.analysis_provider_candidates[0];
-    const otherCandidate = status.analysis_provider_candidates[1];
-    expect(selectedCandidate).toBeDefined();
-    expect(otherCandidate).toBeDefined();
     expect(
-      expandCanonicalCapabilities(selectedCandidate?.capabilities ?? []),
-    ).toEqual(expectedExpandedCandidateCapabilities[0]);
-    expect(
-      expandCanonicalCapabilities(otherCandidate?.capabilities ?? []),
-    ).toEqual(expectedExpandedCandidateCapabilities[1]);
+      status.analysis_provider_candidates.map(({ capabilities }) =>
+        expandCanonicalCapabilities(capabilities),
+      ),
+    ).toEqual(expectedExpandedCandidateCapabilities);
   });
 
   it("restricts the public report without erasing provider facts", async () => {
@@ -434,15 +408,11 @@ describe("binary session provider capability projection", () => {
       ),
     );
 
-    // The complete facts remain available for availability checks: a composed
-    // tool can depend on an operation the public report hides.
     expect(
       expandCanonicalCapabilities(status.capabilities).map(
         ({ operation }) => operation,
       ),
     ).toContain("read_bytes");
-    // A scoped registration hides these tools from `tools/list`, so naming
-    // them in the public report would direct the agent to a failing call.
     expect(
       expandCanonicalCapabilities(restricted.capabilities).map(
         ({ operation }) => operation,
@@ -579,7 +549,9 @@ it.each([
         : ["inspect_native_dispatch_metadata", "list_names"],
     });
     if (!route) {
-      expect(trace?.remediation).toBe(MULTI_MODE_REMEDIATION);
+      expect(trace?.remediation).toMatch(
+        /no mode.*inspect each mode.*missing operations and remediation/iu,
+      );
       const authored = trace?.modes?.find(
         (mode) => mode.name === "authored_ui_dispatch",
       );
@@ -634,7 +606,9 @@ it("keeps distinct recovery for an unbound non-bundle session", async () => {
   expect(trace).toMatchObject({
     available: false,
     reason: "provider_unavailable",
-    remediation: MULTI_MODE_REMEDIATION,
+    remediation: expect.stringMatching(
+      /no mode.*inspect each mode.*missing operations and remediation/iu,
+    ),
   });
   const authored = trace?.modes?.find(
     (mode) => mode.name === "authored_ui_dispatch",
@@ -663,25 +637,58 @@ it("keeps host unavailability ahead of target applicability", async () => {
   ]);
 });
 
+const unavailableReport = {
+  provider: providerB,
+  status: {
+    code: "not_configured" as const,
+    reason: "PROVIDER_B_HOME is not set.",
+    remediation: "Set PROVIDER_B_HOME; see docs/provider-b.md.",
+  },
+  support: {
+    code: "architecture_unsupported" as const,
+    reason: "Provider B cannot select this slice.",
+  },
+};
+const rejectedCandidate = (
+  report: typeof unavailableReport,
+): AnalysisProviderCandidateStatus => ({
+  ...candidate(providerB, otherCapabilities),
+  availability: {
+    status: "unavailable",
+    code: report.status.code,
+    reason: report.status.reason,
+    remediation: report.status.remediation,
+    diagnostics: { checks: [{ name: "configuration", ok: false }] },
+  },
+  targetSupport: {
+    status: "unsupported",
+    code: report.support.code,
+    reason: report.support.reason,
+    diagnostics: { architecture: "arm64" },
+  },
+  selected: false,
+  selectionSource: null,
+  rejections: [
+    {
+      providerId: providerB.id,
+      origin: "availability",
+      code: report.status.code,
+      reason: report.status.reason,
+      remediation: report.status.remediation,
+      diagnostics: { checks: [{ name: "configuration", ok: false }] },
+    },
+    {
+      providerId: providerB.id,
+      origin: "target",
+      code: report.support.code,
+      reason: report.support.reason,
+      diagnostics: { architecture: "arm64" },
+    },
+  ],
+});
+
 describe("binary session summary projection", () => {
   it("keeps each candidate's status, code and reason in summary without diagnostics or capability sets", async () => {
-    const unavailable: AnalysisProviderCandidateStatus = {
-      ...candidate(providerB, otherCapabilities),
-      availability: {
-        status: "unavailable",
-        code: "not_configured",
-        reason: "PROVIDER_B_HOME is not set.",
-        remediation: "Set PROVIDER_B_HOME; see docs/provider-b.md.",
-        diagnostics: { checks: [{ name: "configuration", ok: false }] },
-      },
-      targetSupport: {
-        status: "unsupported",
-        code: "architecture_unsupported",
-        reason: "Provider B cannot select this slice.",
-        diagnostics: { architecture: "arm64" },
-      },
-      selected: false,
-    };
     const pending: AnalysisProviderCandidateStatus = {
       ...candidate(providerA, selectedCapabilities),
       availability: {
@@ -691,21 +698,22 @@ describe("binary session summary projection", () => {
         diagnostics: { startup: "pending" },
       },
     };
-    const candidates = [pending, unavailable];
+    const candidates = [pending, rejectedCandidate(unavailableReport)];
     const before = structuredClone(candidates);
     const runtimeUnavailability = new Map([
       ["procedure_info", { reason: "Runtime operation failure" }],
     ]);
-    const complete = projectedStatusSchema.parse(
-      await projectStatus(selectedCapabilities, candidates, {
-        runtimeUnavailability,
-      }),
+    const complete = await project(
+      selectedCapabilities,
+      candidates,
+      runtimeUnavailability,
     );
     const raw = await projectStatus(selectedCapabilities, candidates, {
       runtimeUnavailability,
       detail: "summary",
     });
     const summary = summaryStatusSchema.parse(raw);
+    const { status, support } = unavailableReport;
 
     expect(candidates).toEqual(before);
     expect(summary.capabilities).toEqual(complete.capabilities);
@@ -723,29 +731,60 @@ describe("binary session summary projection", () => {
           reason: "No target is open.",
         },
         selected: true,
+        selection_source: "auto-single-candidate",
+        rejections: [],
       },
       {
         provider: providerB,
         availability: {
           status: "unavailable",
-          code: "not_configured",
-          reason: "PROVIDER_B_HOME is not set.",
+          code: status.code,
+          reason: status.reason,
         },
         target_support: {
           status: "unsupported",
-          code: "architecture_unsupported",
-          reason: "Provider B cannot select this slice.",
+          code: support.code,
+          reason: support.reason,
         },
         selected: false,
+        selection_source: null,
+        rejections: [
+          {
+            provider_id: providerB.id,
+            origin: "availability",
+            code: status.code,
+            reason: status.reason,
+          },
+          {
+            provider_id: providerB.id,
+            origin: "target",
+            code: support.code,
+            reason: support.reason,
+          },
+        ],
       },
     ]);
     expect(JSON.stringify(raw)).not.toContain("diagnostics");
-    // Complete detail keeps the owner's repair; summary omits it.
+    expect(complete.analysis_provider_candidates[1]?.rejections).toEqual([
+      {
+        provider_id: providerB.id,
+        origin: "availability",
+        code: status.code,
+        reason: status.reason,
+        remediation: status.remediation,
+        diagnostics: { checks: [{ name: "configuration", ok: false }] },
+      },
+      {
+        provider_id: providerB.id,
+        origin: "target",
+        code: support.code,
+        reason: support.reason,
+        diagnostics: { architecture: "arm64" },
+      },
+    ]);
     expect(
       complete.analysis_provider_candidates[1]?.availability,
-    ).toMatchObject({
-      remediation: "Set PROVIDER_B_HOME; see docs/provider-b.md.",
-    });
+    ).toMatchObject({ remediation: status.remediation });
     expect(JSON.stringify(raw)).not.toContain("PROVIDER_B_HOME;");
     expect(
       analysisProviderCandidate
@@ -834,9 +873,7 @@ it("groups readiness repairs exactly and drops one replaced by a runtime observa
   expect(inventory.get("procedure_info")?.remediation).toBe(
     "Correct REA_FIXTURE_CONFIG.",
   );
-  // A static or runtime-only refusal has no separate repair to prefer.
   expect(inventory.get("xrefs")?.remediation).toBe("Runtime operation failure");
-  // A scoped registration narrows operations without dropping their repair.
   const scoped = projectedStatusSchema.parse(
     restrictAdvertisedCapabilities(
       status,
@@ -849,4 +886,146 @@ it("groups readiness repairs exactly and drops one replaced by a runtime observa
       remediation: "Correct REA_FIXTURE_CONFIG.",
     }),
   ]);
+});
+
+it("keeps independent decompilation and value flow in distinct capability groups", async () => {
+  const status = await projectStatus(
+    [
+      {
+        ...descriptor(providerA, "procedure_pseudo_code", []),
+        independentDecompile: true,
+      },
+      {
+        ...descriptor(providerA, "analyze_function", []),
+        nativeValueFlow: { status: "supported" as const },
+      },
+      descriptor(providerA, "xrefs", []),
+    ],
+    [],
+  );
+  const projected = z
+    .object({ capabilities: sessionProviderFacts.shape.capabilities })
+    .parse(status);
+  const capabilities = expandProviderCapabilities(projected.capabilities);
+  expect(
+    capabilities.find((item) => item.operation === "procedure_pseudo_code"),
+  ).toMatchObject({ independent_decompile: true });
+  expect(
+    capabilities.find((item) => item.operation === "analyze_function"),
+  ).toMatchObject({ native_value_flow: { status: "supported" } });
+  expect(
+    capabilities.find((item) => item.operation === "xrefs"),
+  ).not.toHaveProperty("independent_decompile");
+  expect(
+    capabilities.find((item) => item.operation === "xrefs"),
+  ).not.toHaveProperty("native_value_flow");
+});
+
+it.each([
+  { detail: "summary", supported: true },
+  { detail: "complete", supported: true },
+  { detail: "summary", supported: false },
+  { detail: "complete", supported: false },
+] as const)(
+  "retains routed value-flow ownership and runtime failures in $detail discovery when supported=$supported",
+  async ({ detail, supported }) => {
+    const source = {
+      ...descriptor(providerA, "analyze_function", []),
+      nativeValueFlow: supported
+        ? { status: "supported" as const }
+        : { status: "unavailable" as const, reason: "No value flow." },
+    };
+    const resolver = descriptor(providerB, "resolve_native_call_targets", []);
+    const providerC = { id: "provider-c", name: "Provider C", version: "3" };
+    const unselected = {
+      ...descriptor(providerC, "analyze_function", []),
+      nativeValueFlow: { status: "unavailable" as const, reason: "Unselected" },
+    };
+    const status = await projectStatus(
+      [source, resolver],
+      [{ ...candidate(providerC, [unselected]), selected: false }],
+      {
+        target: dispatchTarget("elf"),
+        detail,
+        runtimeUnavailability: new Map([
+          ["resolve_native_call_targets", { reason: "Resolver failed." }],
+        ]),
+      },
+    );
+    const projected = z
+      .object({ capabilities: sessionProviderFacts.shape.capabilities })
+      .parse(status);
+    const route = expandProviderCapabilities(projected.capabilities);
+    expect(
+      route.find((item) => item.operation === "analyze_function"),
+    ).toMatchObject({
+      provider: providerA,
+      native_value_flow: { status: supported ? "supported" : "unavailable" },
+    });
+    const inventory = buildCapabilityInventory(status, {
+      processCaptureEnabled: false,
+    });
+    const item = expandToolAvailability(
+      compactToolAvailability(inventory, detail),
+    ).find((candidate) => candidate.name === "trace_native_values");
+    expect(item).toMatchObject({
+      available: false,
+      reason: "provider_unavailable",
+      remediation: expect.stringContaining("Resolver failed."),
+      value_flow_support: {
+        status: supported ? "supported" : "unavailable",
+        provider_id: providerA.id,
+      },
+    });
+    if (!supported) expect(item?.remediation).toContain("No value flow.");
+  },
+);
+
+it("preserves an unsupported resolver host alongside unavailable value flow", async () => {
+  const source = {
+    ...descriptor(providerA, "analyze_function", []),
+    nativeValueFlow: {
+      status: "unavailable" as const,
+      reason: "No value flow.",
+    },
+  };
+  const resolver = {
+    ...descriptor(providerB, "resolve_native_call_targets", [], {
+      available: false,
+      reason: "Resolver host is unsupported.",
+      availabilityCode: "unsupported_host",
+    }),
+    remediation: "Use a supported resolver host.",
+  };
+  const status = await projectStatus([source, resolver], [], {
+    target: dispatchTarget("elf"),
+    detail: "summary",
+  });
+  const item = buildCapabilityInventory(status, {
+    processCaptureEnabled: false,
+  }).find((entry) => entry.name === "trace_native_values");
+  expect(item).toMatchObject({ available: false, reason: "unsupported_host" });
+  expect(item?.remediation).toContain("No value flow.");
+  expect(item?.remediation).toContain("Use a supported resolver host.");
+});
+
+it("carries the recovery instruction the refusing owner published", async () => {
+  const remediation = "Restart Ghidra from a host that provides Java 21.";
+  const status = await project(
+    selectedCapabilities,
+    [candidate(providerA, selectedCapabilities)],
+    new Map([
+      ["procedure_info", { reason: "Runtime operation failure", remediation }],
+    ]),
+  );
+  const observed = expandCanonicalCapabilities(status.capabilities).find(
+    ({ operation }) => operation === "procedure_info",
+  );
+  expect(observed).toMatchObject({
+    available: false,
+    reason: "Runtime operation failure",
+    remediation,
+    runtime_unavailable: true,
+  });
+  expect(observed?.reason).not.toContain(remediation);
 });

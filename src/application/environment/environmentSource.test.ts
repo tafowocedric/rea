@@ -1,3 +1,4 @@
+import { unknownTarget } from "../../domain/targetIdentity.js";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
@@ -98,7 +99,19 @@ const refusal = (manifest: unknown, evidence: unknown, operation?: string) => {
   return projectAnalysisError(loaded.error);
 };
 
-/** Authenticated Evidence whose payload is rewritten; createEvidence recomputes the digest. */
+const captureOperations =
+  "inspect_web_network_capture or capture_browser_scenario";
+const expectIssue = (
+  manifest: unknown,
+  evidence: unknown,
+  path: string[],
+  expected: string,
+) =>
+  expect(refusal(manifest, evidence)).toMatchObject({
+    code: "invalid_request",
+    details: { issues: [{ path, expected }] },
+  });
+
 const resealed = (
   evidence: Evidence,
   edit: (result: Record<string, unknown>) => void,
@@ -109,7 +122,7 @@ const resealed = (
     unknown
   >;
   edit(result);
-  return createEvidence(undefined, evidence.provider, {
+  return createEvidence(unknownTarget("not-observed"), evidence.provider, {
     operation,
     parameters: structuredClone(evidence.parameters),
     result: result as never,
@@ -117,7 +130,6 @@ const resealed = (
   });
 };
 
-/** Re-cite a manifest's parent so pairing passes and the capture parse alone decides. */
 const citing = (manifest: Evidence, capture: Evidence): Evidence =>
   resealed(manifest, (result) => {
     result.parent_evidence_id = capture.evidence_id;
@@ -126,9 +138,10 @@ const citing = (manifest: Evidence, capture: Evidence): Evidence =>
 const record = (value: unknown, key: string): Record<string, unknown> =>
   (value as Record<string, Record<string, unknown>>)[key] ?? {};
 
+const fixture = environmentServeFixture();
+
 describe("loadEnvironmentSource", () => {
   it("authenticates the pair and indexes every cited record as a replayable exchange", () => {
-    const fixture = environmentServeFixture();
     const source = environmentServeSource(fixture);
     expect(source.manifest.kind).toBe("environment-manifest");
     expect(source.manifest.name).toBe("grafana-example");
@@ -158,76 +171,38 @@ describe("loadEnvironmentSource", () => {
   });
 
   it("refuses capture Evidence in a format other than HAR before pairing it", () => {
-    const fixture = environmentServeFixture();
     for (const format of ["saz", "mitmproxy"] as const) {
       const evidence = analysisViewCaptureEvidence({
         ...analysisViewCaptureFixture(),
         format,
       });
-      expect(refusal(fixture.manifest, evidence)).toMatchObject({
-        code: "invalid_request",
-        details: {
-          issues: [
-            {
-              path: ["evidence", "normalized_result", "format"],
-              expected: "har",
-            },
-          ],
-        },
-      });
+      expectIssue(
+        fixture.manifest,
+        evidence,
+        ["evidence", "normalized_result", "format"],
+        "har",
+      );
     }
   });
 
-  it("refuses a manifest whose parent is not the supplied evidence with a typed invalid request", () => {
-    const fixture = environmentServeFixture();
-    const other = analysisViewCaptureEvidence(analysisViewCaptureFixture());
-    const projected = refusal(fixture.manifest, other);
-    expect(projected).toMatchObject({
-      code: "invalid_request",
-      category: "invalid_input",
-      details: {
-        operation: "environment-serve",
-        issues: [
-          {
-            path: ["evidence", "evidence_id"],
-            reason: "invalid_value",
-            expected: fixture.capture.evidence_id,
-          },
-        ],
-      },
-    });
-    expect(projected.message).toContain("different capture");
-  });
-
   it("refuses manifests of another view kind, non-capture evidence and non-Evidence JSON", async () => {
-    const fixture = environmentServeFixture();
     const surface = await inspectAnalysisView({
       source: { kind: "inline", evidence: fixture.capture },
       view: { kind: "api-surface" },
     });
     if (!surface.ok) throw surface.error;
-    expect(refusal(surface.value, fixture.capture)).toMatchObject({
-      code: "invalid_request",
-      details: {
-        issues: [
-          {
-            path: ["manifest", "normalized_result", "kind"],
-            expected: "environment-manifest",
-          },
-        ],
-      },
-    });
-    expect(refusal(fixture.manifest, fixture.manifest)).toMatchObject({
-      code: "invalid_request",
-      details: {
-        issues: [
-          {
-            path: ["evidence", "operation"],
-            expected: "inspect_web_network_capture or capture_browser_scenario",
-          },
-        ],
-      },
-    });
+    expectIssue(
+      surface.value,
+      fixture.capture,
+      ["manifest", "normalized_result", "kind"],
+      "environment-manifest",
+    );
+    expectIssue(
+      fixture.manifest,
+      fixture.manifest,
+      ["evidence", "operation"],
+      captureOperations,
+    );
     const malformed = refusal({ evidence_id: "ev_x" }, fixture.capture);
     expect(malformed.code).toBe("invalid_request");
     expect(malformed.details?.issues).toEqual(
@@ -237,8 +212,7 @@ describe("loadEnvironmentSource", () => {
     );
   });
 
-  it("indexes nothing for a manifest that cites no records and leaves tampered captures to authentication", async () => {
-    const fixture = environmentServeFixture();
+  it("accepts an empty capture only with its own manifest and refuses tampering", async () => {
     const capture = analysisViewCaptureEvidence({
       ...analysisViewCaptureFixture(),
       records: [],
@@ -252,8 +226,12 @@ describe("loadEnvironmentSource", () => {
     const empty = loadEnvironmentSource(manifest.value, capture);
     if (!empty.ok) throw empty.error;
     expect(empty.value.exchanges.size).toBe(0);
-    // Removing records changes the capture's semantic identity, so the pair is
-    // refused as an unauthenticated evidence file before any ordinal is looked up.
+    expectIssue(
+      fixture.manifest,
+      capture,
+      ["evidence", "evidence_id"],
+      fixture.capture.evidence_id,
+    );
     const tampered = structuredClone(fixture.capture);
     const result = tampered.normalized_result;
     if (typeof result !== "object" || result === null || Array.isArray(result))
@@ -274,23 +252,23 @@ describe("loadEnvironmentSource", () => {
 
 describe("loadEnvironmentSource payload attribution", () => {
   it("reports capture payload failures beneath normalized_result instead of the supported operation", () => {
-    const fixture = environmentServeFixture();
     for (const operation of [
       "inspect_web_network_capture",
       "capture_browser_scenario",
     ]) {
-      const capture = createEvidence(undefined, fixture.capture.provider, {
-        operation,
-        parameters: {},
-        result: {},
-        confidence: "observed",
-      });
+      const capture = createEvidence(
+        unknownTarget("not-observed"),
+        fixture.capture.provider,
+        {
+          operation,
+          parameters: {},
+          result: {},
+          confidence: "observed",
+        },
+      );
+      const manifest = citing(fixture.manifest, capture);
       for (const command of ["environment-serve", "environment-export"]) {
-        const loaded = loadEnvironmentSource(
-          citing(fixture.manifest, capture),
-          capture,
-          command,
-        );
+        const loaded = loadEnvironmentSource(manifest, capture, command);
         if (loaded.ok || !(loaded.error instanceof AnalysisInputError))
           throw new Error("Expected an input refusal");
         expect(loaded.error.issues.length).toBeGreaterThan(0);
@@ -310,7 +288,6 @@ describe("loadEnvironmentSource payload attribution", () => {
   });
 
   it("reports the full path of a nested capture payload field", () => {
-    const fixture = environmentServeFixture();
     const har = resealed(fixture.capture, (result) => {
       record(result, "artifact").sha256 = 42;
     });
@@ -336,26 +313,22 @@ describe("loadEnvironmentSource payload attribution", () => {
   });
 
   it("still blames the operation of Evidence no capture schema owns", () => {
-    const fixture = environmentServeFixture();
     const other = resealed(fixture.capture, () => {}, "inspect_other_capture");
-    expect(
-      refusal(citing(fixture.manifest, other), other).details?.issues,
-    ).toEqual([
-      expect.objectContaining({
-        path: ["evidence", "operation"],
-        expected: "inspect_web_network_capture or capture_browser_scenario",
-      }),
-    ]);
+    expectIssue(
+      citing(fixture.manifest, other),
+      other,
+      ["evidence", "operation"],
+      captureOperations,
+    );
   });
 
   it("separates the manifest operation, view kind and view payload failures", () => {
-    const fixture = environmentServeFixture();
-    expect(refusal(fixture.capture, fixture.capture).details?.issues).toEqual([
-      expect.objectContaining({
-        path: ["manifest", "operation"],
-        expected: "inspect_analysis_view",
-      }),
-    ]);
+    expectIssue(
+      fixture.capture,
+      fixture.capture,
+      ["manifest", "operation"],
+      "inspect_analysis_view",
+    );
     const malformed = resealed(fixture.manifest, (result) => {
       result.name = 7;
     });
@@ -368,12 +341,12 @@ describe("loadEnvironmentSource payload attribution", () => {
     const unknownKind = resealed(fixture.manifest, (result) => {
       result.kind = "not-a-view";
     });
-    expect(refusal(unknownKind, fixture.capture).details?.issues).toEqual([
-      expect.objectContaining({
-        path: ["manifest", "normalized_result", "kind"],
-        expected: "environment-manifest",
-      }),
-    ]);
+    expectIssue(
+      unknownKind,
+      fixture.capture,
+      ["manifest", "normalized_result", "kind"],
+      "environment-manifest",
+    );
   });
 });
 

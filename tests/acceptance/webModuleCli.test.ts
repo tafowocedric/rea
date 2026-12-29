@@ -1,10 +1,8 @@
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { providerlessMcp } from "../support/mcp/providerlessMcp.js";
 import { mkdir, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect, onTestFinished } from "vitest";
+import { expect } from "vitest";
 import { createWebModuleTraceService } from "../../src/composition/webModules.js";
-import { createServer } from "../../src/server/createServer.js";
-import { createTestBinarySession } from "../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../fixtures/temporaryDirectory.js";
 import { webModuleArtifactsFixture } from "../fixtures/webModuleTrace.js";
 import { cliTest } from "../support/cli/cliFixture.js";
@@ -24,7 +22,7 @@ cliTest(
       join(root, "files", "modules", "main.js"),
       artifacts.source,
     );
-    let manifestPath = join(root, "manifest.json").replaceAll("\\", "/");
+    let manifestPath = join(root, "manifest.json");
     await writeFile(manifestPath, JSON.stringify(manifest));
     if (process.platform !== "win32") {
       await mkdir(join(root, "lexical"));
@@ -37,13 +35,19 @@ cliTest(
       REA_BROWSER_EXECUTABLE: "relative-missing-browser",
     };
     const cliResponse = await cli.run({
-      arguments: ["trace-web-module-imports", manifestPath, "0", "--json"],
+      arguments: [
+        "trace-web-module-imports",
+        process.platform === "win32"
+          ? "manifest.json"
+          : "lexical/link/../manifest.json",
+        "0",
+        "--json",
+      ],
+      cwd: root,
       environment: {
         ...environment,
-        // This single CLI invocation cannot reuse a newly written cache.
         NODE_DISABLE_COMPILE_CACHE: "1",
       },
-      timeoutMs: 15000,
     });
     expect(cliResponse.exitCode, cliResponse.stdout + cliResponse.stderr).toBe(
       0,
@@ -61,25 +65,9 @@ cliTest(
         ],
       },
     });
-    const session = createTestBinarySession(() => {
-      throw new Error("no binary acquisition");
+    const { client } = await providerlessMcp({
+      webModuleTrace: createWebModuleTraceService(environment),
     });
-    const server = createServer(
-      { kind: "session", session },
-      {
-        webModuleTrace: createWebModuleTraceService(environment),
-      },
-    );
-    const client = new Client({ name: "module-cli-parity", version: "1" });
-    onTestFinished(async () => {
-      await client.close();
-      await server.close();
-      await session.close();
-    });
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
     const response = await client.callTool({
       name: "trace_web_module_imports",
       arguments: { manifest_path: manifestPath, script_index: 0 },
@@ -87,6 +75,22 @@ cliTest(
     expect(response.isError).not.toBe(true);
     const expected = cliResponse.json;
     expect(response.structuredContent).toEqual(expected);
+    const forwardSlash = manifestPath.replaceAll("\\", "/");
+    if (forwardSlash === manifestPath) return;
+    const forward = await client.callTool({
+      name: "trace_web_module_imports",
+      arguments: { manifest_path: forwardSlash, script_index: 0 },
+    });
+    expect(forward.isError, JSON.stringify(forward)).not.toBe(true);
+    const { manifest: _manifest, ...cliRest } = (
+      expected as { normalized_result: Record<string, unknown> }
+    ).normalized_result;
+    expect(forward.structuredContent).toMatchObject({
+      normalized_result: {
+        ...cliRest,
+        manifest: { path: forwardSlash, reported_output_directory: root },
+      },
+    });
   },
 );
 

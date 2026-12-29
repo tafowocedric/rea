@@ -5,12 +5,10 @@ import { parseBinaryTarget } from "../../../src/application/BinaryTargetResolver
 import { JadxSession } from "../../../src/android/JadxSession.js";
 import { ProviderAdapterError } from "../../../src/domain/providerAdapterError.js";
 import { OwnedFileHandle } from "../../../src/filesystem/OwnedFileHandle.js";
-import {
-  createJadxProtocolFixture,
-  verifyJadxFixtureCleanup,
-} from "../../fixtures/android/jadx.js";
+import { expectProviderLaunchCleanup } from "../../support/process/expectProviderLaunchCleanup.js";
+import { createJadxProtocolFixture } from "../../fixtures/android/jadx.js";
+import { interceptFileCloses } from "../../support/interceptFileCloses.js";
 
-/** Warm the real protocol fixture, then fail only the selected mapping owner. */
 const mappingCloseFailure = async (cleanupFailure?: () => boolean) => {
   const fixture = await createJadxProtocolFixture("normal", cleanupFailure);
   const mapping = join(dirname(fixture.apk), "mapping.txt");
@@ -27,21 +25,18 @@ const mappingCloseFailure = async (cleanupFailure?: () => boolean) => {
   const cause = new Error(
     "controlled selected mapping descriptor close failure",
   );
-  const original = OwnedFileHandle.prototype.close;
   const attempts: OwnedFileHandle[] = [];
   let allowClose = false;
-  const close = vi
-    .spyOn(OwnedFileHandle.prototype, "close")
-    .mockImplementation(async function (this: OwnedFileHandle) {
-      if (this.handle.fd >= 0) {
-        const observed = await this.handle.stat();
-        if (observed.dev === identity.dev && observed.ino === identity.ino) {
-          attempts.push(this);
-          if (!allowClose) throw cause;
-        }
+  const close = interceptFileCloses(async ({ owner, close }) => {
+    if (owner.handle.fd >= 0) {
+      const observed = await owner.handle.stat();
+      if (observed.dev === identity.dev && observed.ino === identity.ino) {
+        attempts.push(owner);
+        if (!allowClose) throw cause;
       }
-      await original.call(this);
-    });
+    }
+    await close();
+  });
   return {
     ...fixture,
     target: target.value,
@@ -57,7 +52,6 @@ const mappingCloseFailure = async (cleanupFailure?: () => boolean) => {
 it("retries a retained mapping descriptor before a request without mapping can reuse the warm engine", async () => {
   const fixture = await mappingCloseFailure();
   const { apk, provider, target, mapping, launches } = fixture;
-  // Observe the actual session boundary without replacing its implementation.
   const execute = vi.spyOn(JadxSession.prototype, "execute");
   try {
     const first = await provider.execute(target, {
@@ -106,7 +100,7 @@ it("retries a retained mapping descriptor before a request without mapping can r
     fixture.allowClose();
     try {
       await provider.close();
-      await verifyJadxFixtureCleanup(launches);
+      await expectProviderLaunchCleanup(launches);
     } finally {
       fixture.close.mockRestore();
       execute.mockRestore();
@@ -120,8 +114,6 @@ it.each([false, true])(
     let engineCleanupFails = mixed;
     let engineCleanupAttempts = 0;
     let fixture: Awaited<ReturnType<typeof mappingCloseFailure>> | undefined;
-    // Only control the provider's idle clock; restore real timers before polling
-    // the actual subprocess, filesystem and retained cleanup lease completion.
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       fixture = await mappingCloseFailure(() => {
@@ -148,13 +140,10 @@ it.each([false, true])(
       vi.advanceTimersByTime(60_000);
       vi.useRealTimers();
       await expect
-        .poll(
-          () => ({
-            fd: owner.handle.fd,
-            cleanupIncomplete: failed.error.cleanupIncomplete,
-          }),
-          { timeout: 5_000 },
-        )
+        .poll(() => ({
+          fd: owner.handle.fd,
+          cleanupIncomplete: failed.error.cleanupIncomplete,
+        }))
         .toEqual({ fd: -1, cleanupIncomplete: false });
       expect(failed.error.cause).toBe(originalCause);
       expect(fixture.attempts.every((attempt) => attempt === owner)).toBe(true);
@@ -166,7 +155,7 @@ it.each([false, true])(
           throw new Error("Missing retained workspace");
         await expect(access(workspace)).resolves.toBeUndefined();
       } else {
-        await verifyJadxFixtureCleanup(launches);
+        await expectProviderLaunchCleanup(launches);
       }
     } finally {
       vi.useRealTimers();
@@ -175,7 +164,7 @@ it.each([false, true])(
         fixture.allowClose();
         try {
           await fixture.provider.close();
-          await verifyJadxFixtureCleanup(fixture.launches);
+          await expectProviderLaunchCleanup(fixture.launches);
         } finally {
           fixture.close.mockRestore();
         }

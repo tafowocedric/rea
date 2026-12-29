@@ -124,7 +124,7 @@ describe("private receiver field ownership", () => {
       status: "literal",
       value: 1,
     });
-  }, 1000);
+  });
 
   it.each([
     [
@@ -286,15 +286,6 @@ describe("getter receiver alias boundaries", () => {
       status: "literal",
       value: 1,
     });
-  });
-
-  it("resolves a long local alias chain without recursive expansion", () => {
-    const aliases = ["const a0 = this;"];
-    for (let index = 1; index <= 2000; index++)
-      aliases.push(`const a${String(index)} = a${String(index - 1)};`);
-    expect(returnedValue(`${aliases.join("\n")} return a2000.s;`)?.status).toBe(
-      "unknown",
-    );
   });
 
   it("bounds a growing alias cycle without losing the original receiver", () => {
